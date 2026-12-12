@@ -580,6 +580,8 @@ struct FgSwapState {
   bool activeStacked224 = false;
   bool activeUltra448 = false;
   bool activeUltraZL288 = false;
+  bool zlHighFpsLatched = false;
+  double lastUltraSwapMs = 0.0;
   std::string fusedSockName;
   bool useMv64 = false;
   bool gameMvResReady = false;
@@ -704,6 +706,7 @@ struct FgSwapState {
   std::atomic<bool> swapchainInvalid{false};
   std::mutex swapMu; // External synchronization of VkSwapchainKHR across acquireNextImage & queuePresent (Vulkan VUID-01285/01292)
   double sumHoldMs = 0.0;
+  double emaTotalHoldMs = 0.0;
   uint64_t holdCnt = 0;
   double sumFgHoldMs = 0.0;
   double emaFgHoldMs = 0.0;
@@ -2767,7 +2770,7 @@ static void presenterLoop(FgSwapState* s) {
         (effCut ? 1 : 0) | (s->isHdrFloat ? 2 : 0) | (hasGm ? 4 : 0) | (s->hudGuardEnabled ? 8 : 0) |
         (updHud ? 16 : 0) | (passResetHud ? 32 : 0) | (isUnbiased ? 64 : 0) | (isRife ? 128 : 0) |
         (weightsNativeT ? 256 : 0) | (useSplatOcc ? 512 : 0) | ((s->isPq && !s->isHdrFloat) ? 1024 : 0) |
-        ((tFrac > 1.01f && !flowNativeT && !hasGm) ? 2048 : 0),
+        (((!flowNativeT && !hasGm) && (fabsf(tFrac - 0.5f) > 0.01f || tFrac > 1.01f)) ? 2048 : 0),
         tFrac, effMvW, effMvH
       };
       bool is3xSpec = ((!flowNativeT) && (fabsf(tFrac - 0.5f) > 0.01f)) || (tFrac > 1.01f);
@@ -3834,6 +3837,7 @@ static void outPresenterLoop(FgSwapState* s) {
         double holdDur = presDoneMs - job.frameEntryMs;
         s->sumHoldMs += holdDur;
         s->holdCnt++;
+        s->emaTotalHoldMs = (s->holdCnt == 1) ? holdDur : (s->emaTotalHoldMs * 0.85 + holdDur * 0.15);
         double fgH = job.zeroLagReal ? 0.0 : std::max(0.0, presDoneMs - job.gpuDoneMs);
         s->sumFgHoldMs += fgH;
         s->fgHoldCnt++;
@@ -3851,7 +3855,9 @@ static double waitPresSlotFree(FgSwapState* s, int slot) {
   if (!s || !s->presThread.joinable()) return 0.0;
   double t0 = now_ms();
   std::unique_lock<std::mutex> lk(s->presMu);
-  int maxQueuedReal = std::clamp((int)s->realImgs.size() - 4, 1, s->packRingDepth);
+  int maxQueuedReal = (s->fgLatencyMode != 2 && s->fgMult >= 3)
+      ? 1
+      : std::clamp((int)s->realImgs.size() - 4, 1, s->packRingDepth);
   int cap = std::clamp(maxQueuedReal, 1, FgSwapState::kPresQCap);
   auto slotAndHistFree = [&]() {
     return !s->presSlotBusy[slot] && s->presCnt < cap && (s->presCnt + (s->presBusy ? 1 : 0) < 3);
@@ -4696,7 +4702,7 @@ static void teardownFgResources(DevData* d, FgSwapState* s) {
   s->lastSubmittedPid2.store(0, std::memory_order_relaxed);
   s->lastPresErr.store((int)VK_SUCCESS, std::memory_order_relaxed);
   s->swapchainInvalid.store(false, std::memory_order_relaxed);
-  s->sumHoldMs = 0.0; s->holdCnt = 0; s->sumFgHoldMs = 0.0; s->emaFgHoldMs = 0.0; s->fgHoldCnt = 0; s->sumGenHoldMs = 0.0; s->genHoldCnt = 0; s->sumPresWait = 0.0;
+  s->sumHoldMs = 0.0; s->emaTotalHoldMs = 0.0; s->holdCnt = 0; s->sumFgHoldMs = 0.0; s->emaFgHoldMs = 0.0; s->fgHoldCnt = 0; s->sumGenHoldMs = 0.0; s->genHoldCnt = 0; s->sumPresWait = 0.0;
   s->emaWarpMs = 1.5; s->warpSubmitMs[0] = s->warpSubmitMs[1] = 0.0;
   s->frameAppWaitMs.store(0.0, std::memory_order_relaxed);
   s->prevPresentedLayerPid2 = 0; s->lastScanoutNs = 0; s->loggedPid2Scanout = false;
@@ -5334,8 +5340,16 @@ static bool initFgNpu(DevData* d, FgSwapState* s, bool allowShortWait = true) {
                         (srStacked && wantQualityTier == 1 && (s->fgMult >= 3 || s->autoMult || s->targetFps >= 90));
   if (autoStacked224) wantQualityTier = 3;
   bool wantFusedFast = (wantQualityTier == 0 || wantQualityTier == 3);
+  bool allowZlFps288 = !(s->baseFpsCap > 0 && s->baseFpsCap <= 45);
+  if (!allowZlFps288) {
+    s->zlHighFpsLatched = false;
+  } else if (s->realFrames >= 60 && s->emaFrameMs > 1.0) {
+    double estFps = 1000.0 / s->emaFrameMs;
+    if (!s->zlHighFpsLatched && estFps > 54.0) s->zlHighFpsLatched = true;
+    else if (s->zlHighFpsLatched && estFps < 38.0) s->zlHighFpsLatched = false;
+  }
   bool ultraZLStacked288 = (wantQualityTier == 2) && (s->fgLatencyMode == 1) &&
-                           (srStacked || (s->emaFrameMs > 1.0 && (1000.0 / s->emaFrameMs) > 45.0));
+                           (srStacked || (allowZlFps288 && s->zlHighFpsLatched));
   bool ultraUse448 = (wantQualityTier == 2) &&
                      (s->fgLatencyMode == 1 || srStacked || s->fgMult >= 3 || s->autoMult || s->targetFps >= 90);
   s->activeLiveFgQuality = s->liveFgQuality;
@@ -5649,8 +5663,8 @@ static bool initFgNpu(DevData* d, FgSwapState* s, bool allowShortWait = true) {
   if (allocCpuBridgeBufs) s->flowCpu.resize(240 * 135 * 4);
 
   uint32_t hudW = (s->W + 1u) >> 1, hudH = (s->H + 1u) >> 1;
-  /* High-Res Ultra RIFE (>= 448x256): keep full native flow resolution (576x320 / 448x256), skip 480x270 downscale & 120x68 splat blur! */
-  s->useHiresRifeFlow = s->hasFusedNpu && s->fusedIsRife && (s->fusedS1W >= 448u || s->fusedS1H >= 256u);
+  /* Native RIFE flow decode (>= 224x128): keep full native RIFE flow resolution (224..576), skip 120x68 splat jelly blur! */
+  s->useHiresRifeFlow = s->hasFusedNpu && s->fusedIsRife && (s->fusedS1W >= 224u && s->fusedS1H >= 128u);
   s->flowW = s->useHiresRifeFlow ? s->fusedS1W : 480u;
   s->flowH = s->useHiresRifeFlow ? s->fusedS1H : 270u;
   /* FrameGen 2.2: disable splat_flow in Fast quality mode (-0.45..-0.75 ms GPU) and in High-Res Ultra mode, keep in Quality mode (env overrides!) */
@@ -6851,6 +6865,13 @@ static void applyBaseCapOrJit(FgSwapState* s, double wMs) {
         targetMs = snapped;
       }
     }
+    /* Closed-loop FIFO queue-drain trim for Microlag/Zero-Lag when mult*cap slightly exceeds physical/compositor scanout */
+    double effHold = std::max(s->emaFgHoldMs, s->emaTotalHoldMs * 0.72);
+    if (s->fgLatencyMode != 2 && s->realFrames > 30 && (wMs > 0.5 || effHold > targetMs * 1.38)) {
+      double holdExcess = std::max(0.0, effHold - targetMs * 1.25);
+      double drainTrim = std::clamp(holdExcess * 0.055 + ((wMs > 0.5) ? std::min(1.6, 0.25 + wMs * 0.08) : 0.0), 0.15, 2.20);
+      targetMs += drainTrim;
+    }
     double nowC = now_ms();
     if (s->lastCapWakeMs <= 0.0 || (nowC - s->lastCapWakeMs) > targetMs * 2.5) {
       s->lastCapWakeMs = nowC;
@@ -7450,7 +7471,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
   if (s->liveMode) {
     bool want = pollLiveFg(s, false);
     if (want && !s->active) {
-      if (!s->createdWithFg && !s->recreateRequested && !s->isUpscaledSwap) {
+      if (!s->createdWithFg && !s->recreateRequested && (!s->isUpscaledSwap || s->cw != nullptr)) {
         s->recreateRequested = true;
         if (s->cw) s->cw->fgRecreatePending.store(1u, std::memory_order_release);
         LOGF("LIVE ON from standby swapchain -> requesting 1-shot OUT_OF_DATE recreate for direct-warp & full buffer pool");
@@ -7484,7 +7505,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
         writeFgStatus(s->statusPath, "standby", s->W, s->H, s->fgMult, 0.0, 0.0, 0.0, false);
         s->standbyStatusWritten = true;
       }
-      if (s->createdWithFg && !s->offRecreateRequested && !s->isUpscaledSwap) {
+      if (s->createdWithFg && !s->offRecreateRequested && (!s->isUpscaledSwap || s->cw != nullptr)) {
         s->offRecreateRequested = true;
         if (s->cw) s->cw->fgRecreatePending.store(1u, std::memory_order_release);
         LOGF("LIVE OFF from FG swapchain -> requesting 1-shot OUT_OF_DATE recreate to restore app native presentMode & pool");
@@ -7506,8 +7527,16 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
                                  (s->fgMult >= 3 || s->autoMult || s->targetFps >= 90));
       bool needStackedSwap = s->hasFusedNpu && s->fusedIsRife && !(fusedEnvLive && fusedEnvLive[0]) &&
                              (wantStacked224Live != s->activeStacked224);
+      bool allowZlFps288Live = !(s->baseFpsCap > 0 && s->baseFpsCap <= 45);
+      if (!allowZlFps288Live) {
+        s->zlHighFpsLatched = false;
+      } else if (s->realFrames >= 60 && s->emaFrameMs > 1.0 && (now_ms() - s->lastUltraSwapMs) > 2000.0) {
+        double estFpsLive = 1000.0 / s->emaFrameMs;
+        if (!s->zlHighFpsLatched && estFpsLive > 54.0) s->zlHighFpsLatched = true;
+        else if (s->zlHighFpsLatched && estFpsLive < 38.0) s->zlHighFpsLatched = false;
+      }
       bool wantUltraZL288Live = (s->liveFgQuality == 2) && (s->fgLatencyMode == 1) &&
-                                (srStackedLive || (s->emaFrameMs > 1.0 && (1000.0 / s->emaFrameMs) > 45.0));
+                                (srStackedLive || (allowZlFps288Live && s->zlHighFpsLatched));
       bool wantUltra448Live = (s->liveFgQuality == 2) &&
                               (s->fgLatencyMode == 1 || srStackedLive || s->fgMult >= 3 || s->autoMult || s->targetFps >= 90);
       bool needUltraSwap = s->hasFusedNpu && s->fusedIsRife && !(fusedEnvLive && fusedEnvLive[0]) &&
@@ -7515,6 +7544,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
                            ((wantUltra448Live != s->activeUltra448) || (wantUltraZL288Live != s->activeUltraZL288));
       if (s->live1FrameOpt >= 0 && !need1FReconnect) s->appliedLive1FrameOpt = s->live1FrameOpt;
       if (need1FReconnect || needQualReconnect || need4xGraphSwap || needStackedSwap || needUltraSwap) {
+        if (needUltraSwap) s->lastUltraSwapMs = now_ms();
         teardownFgResources(d, s);
         if (initFgNpu(d, s, true)) {
           LOGF("LIVE RECONNECT: oneframe=%d mult=%dx target=%d quality=%s (%s)", (int)s->use1Frame.load(std::memory_order_relaxed),
@@ -9383,7 +9413,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
         (readyCut ? 1 : 0) | (s->isHdrFloat ? 2 : 0) | (readyHasGameMv ? 4 : 0) | (s->hudGuardEnabled ? 8 : 0) |
         (updHud ? 16 : 0) | (passResetHud ? 32 : 0) |
         (isUnbiased ? 64 : 0) | (isRife ? 128 : 0) | (isNativeT ? 256 : 0) | (useSplatOcc ? 512 : 0) |
-        ((s->isPq && !s->isHdrFloat) ? 1024 : 0),
+        ((s->isPq && !s->isHdrFloat) ? 1024 : 0) | ((is3xWarp && !readyHasGameMv) ? 2048 : 0),
         tFrac, effMvW2, effMvH2
       };
       if (doDir) {

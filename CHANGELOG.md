@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.27.0 (2026-12-12)
+
+- **Cleaner Frame Generation in fast motion and high-contrast scenes:**
+  - Eliminated white background holes, torn character silhouettes, and broken arena lines or board logos when characters and objects move rapidly across bright, flat surfaces such as ice, snow, sand, or sky in 2x, 3x, and 4x Frame Generation.
+  - Upgraded motion tracking detail in Quality and Ultra modes so moving character indicators, thin sticks, weapons, and UI markers stay solid and sharp without jelly warping or faint gray halos.
+  - Improved 3x and 4x multi-frame motion prediction and cut 4x input delay by more than half when playing with a 30 FPS cap on 120 Hz screens, giving noticeably tighter controls alongside smoother 120 FPS motion.
+  - Fixed torn object edges and repeated 150 ms stutter loops in Instant (0 ms) response mode so zero-delay Frame Generation holds a steady 60 FPS cleanly.
+  - Fixed turning Frame Generation on or off live mid-game while Universal Upscaling is active so full smoothness kicks in right away without restarting the game.
+- **Sharper, shimmer-free Universal Upscaling (without Frame Generation and combined):**
+  - Fixed the Anti-Shimmer option in Enhance mode so it actively stabilizes sub-pixel flicker when upscaling lower game resolutions to your screen, not only at native resolution.
+  - Improved automatic scaling for intermediate 16:9 game resolutions (such as 576p and 600p on 1080p displays) in NPU Upscaling so fine cartoon outlines, arena markings, and small text upscale cleanly instead of losing every sixteenth pixel to moire patterns.
+  - Upgraded diagonal and curved contour smoothing across Enhance and NPU Upscaling so dark ink outlines, circles, and thin details stay smooth and steady in motion without staircase jaggies or shimmering.
+- *Uses NPU Package 41 (no NPU reinstall needed if you already have Package 41; available via the in-panel NPU updater or `install-vela-npu.sh`).*
+
 ## 0.26.0 (2026-12-12, with NPU Package 41)
 
 - **Three live Frame Generation Response Modes (Fast ~8 ms default, Instant 0 ms, and Max Smooth):**

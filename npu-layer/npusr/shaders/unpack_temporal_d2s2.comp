@@ -162,28 +162,53 @@ uint resolveApronPixel(ivec2 pos, uint rawPacked, f16vec3 adjYcc, vec2 mv, float
 }
 
 f16vec3 applyPostRcas(f16vec3 e, f16vec3 b, f16vec3 d, f16vec3 f, f16vec3 h,
+                      f16vec3 nw, f16vec3 ne, f16vec3 sw, f16vec3 se,
                       float16_t le, float16_t lb, float16_t ld, float16_t lf, float16_t lh,
                       float16_t lb2, float16_t ld2, float16_t lf2, float16_t lh2,
                       float16_t minLobe, float16_t thinMul, float16_t normMul, float16_t wAA) {
-    // Phase C local edge AA modulated by packed 2-bit wAA (zero extra fetches, skips flat & locked HUD)
-    if (wAA > float16_t(0.05)) {
-        float16_t dH = abs(ld - le) + abs(lf - le);
-        float16_t dV = abs(lb - le) + abs(lh - le);
-        f16vec3 edgeNb = (dV >= dH) ? float16_t(0.5) * (d + f) : float16_t(0.5) * (b + h);
-        float16_t crossRange = max(max(lb, lh), max(ld, lf)) - min(min(lb, lh), min(ld, lf));
-        if (crossRange > float16_t(0.06) && crossRange < float16_t(0.45)) {
-            e = mix(e, edgeNb, wAA * float16_t(0.28));
-            le = dot(e, kLuma);
-        }
-    }
     float16_t mn4 = min(min(lb, ld), min(lf, lh));
     float16_t mx4 = max(max(lb, ld), max(lf, lh));
     float16_t mn = min(mn4, le);
     float16_t mx = max(mx4, le);
+    float16_t lRange = mx - mn;
+
+    float16_t uiProtect = float16_t(0.0);
+    if (lRange > float16_t(0.28)) {
+        float16_t mid = float16_t(0.5) * (mn + mx), thr = lRange * float16_t(0.18);
+        int nx = ((abs(le - mid) > thr) ? 1 : 0) + ((abs(lb - mid) > thr) ? 1 : 0)
+               + ((abs(ld - mid) > thr) ? 1 : 0) + ((abs(lf - mid) > thr) ? 1 : 0) + ((abs(lh - mid) > thr) ? 1 : 0);
+        uiProtect = smoothsteph(float16_t(2.5), float16_t(4.8), float16_t(nx)) * smoothsteph(float16_t(0.28), float16_t(0.60), lRange);
+    }
+
+    // Phase C 4-direction iso-luminance contour AA (0 extra fetches from sTile, full contrast range incl. black ink outlines!)
+    if (wAA > float16_t(0.04) && lRange > float16_t(0.045)) {
+        float16_t lnw = dot(nw, kLuma), lne = dot(ne, kLuma), lsw = dot(sw, kLuma), lse = dot(se, kLuma);
+        float16_t vH  = abs(ld - lf)   + float16_t(0.5) * abs(ld + lf - float16_t(2.0) * le);
+        float16_t vV  = abs(lb - lh)   + float16_t(0.5) * abs(lb + lh - float16_t(2.0) * le);
+        float16_t vD1 = abs(lne - lsw) + float16_t(0.5) * abs(lne + lsw - float16_t(2.0) * le);
+        float16_t vD2 = abs(lnw - lse) + float16_t(0.5) * abs(lnw + lse - float16_t(2.0) * le);
+
+        float16_t bestV = vH;
+        f16vec3 edgeNb = float16_t(0.5) * (d + f);
+        if (vV  < bestV) { bestV = vV;  edgeNb = float16_t(0.5) * (b + h); }
+        if (vD1 < bestV) { bestV = vD1; edgeNb = float16_t(0.5) * (ne + sw); }
+        if (vD2 < bestV) { bestV = vD2; edgeNb = float16_t(0.5) * (nw + se); }
+
+        float16_t worstV = max(max(vH, vV), max(vD1, vD2));
+        float16_t dirConf = smoothsteph(float16_t(0.15), float16_t(0.55), (worstV - bestV) / max(lRange, float16_t(1e-3)));
+        float16_t aaGain = wAA * dirConf * float16_t(0.36) * (float16_t(1.0) - uiProtect * float16_t(0.55));
+        if (aaGain > float16_t(0.01)) {
+            e = mix(e, edgeNb, aaGain);
+            le = dot(e, kLuma);
+            mn = min(mn4, le);
+            mx = max(mx4, le);
+            lRange = mx - mn;
+        }
+    }
+
     float16_t hitMin = mn / max(float16_t(4.0) * mx4, float16_t(1e-3));
     float16_t hitMax = (float16_t(1.0) - mx) / min(float16_t(4.0) * mn4 - float16_t(4.0), float16_t(-1e-3));
     float16_t lobe = clamp(max(-hitMin, hitMax), minLobe, float16_t(0.0));
-    float16_t lRange = mx - mn;
     float16_t dH0 = ld - le, dH1 = lf - le;
     float16_t dV0 = lb - le, dV1 = lh - le;
     // Q4: CuNNy 2x2 / 3x3 D2S checkerboard micro-grid suppressor (leaves bright stars/HUD dots > 0.08 untouched)
@@ -202,15 +227,9 @@ f16vec3 applyPostRcas(f16vec3 e, f16vec3 b, f16vec3 d, f16vec3 f, f16vec3 h,
         ((dV0 * (lh2 - le) > float16_t(0.0)) && (abs(dV1) < float16_t(0.20) * lRange) && (min(abs(dV0), abs(lh2 - le)) > float16_t(0.25) * lRange)) ||
         ((dV1 * (lb2 - le) > float16_t(0.0)) && (abs(dV0) < float16_t(0.20) * lRange) && (min(abs(dV1), abs(lb2 - le)) > float16_t(0.25) * lRange)));
     bool isThinDiag = (abs(float16_t(4.0) * le - (lb + ld + lf + lh)) > float16_t(0.65) * lRange);
-    float16_t uiProtect = float16_t(0.0);
-    if (lRange > float16_t(0.28)) {
-        float16_t mid = float16_t(0.5) * (mn + mx), thr = lRange * float16_t(0.18);
-        int nx = ((abs(le - mid) > thr) ? 1 : 0) + ((abs(lb - mid) > thr) ? 1 : 0)
-               + ((abs(ld - mid) > thr) ? 1 : 0) + ((abs(lf - mid) > thr) ? 1 : 0) + ((abs(lh - mid) > thr) ? 1 : 0);
-        uiProtect = smoothsteph(float16_t(2.5), float16_t(4.8), float16_t(nx)) * smoothsteph(float16_t(0.28), float16_t(0.60), lRange);
-    }
     float16_t contrastGate = smoothsteph(float16_t(0.024), float16_t(0.070), lRange);
-    lobe *= ((isThin1 || isThin2 || isThinDiag) ? thinMul : normMul) * contrastGate * (float16_t(1.0) - uiProtect * float16_t(0.75));
+    float16_t shimmerDamp = float16_t(1.0) - wAA * float16_t(0.55);
+    lobe *= ((isThin1 || isThin2 || isThinDiag) ? thinMul : normMul) * contrastGate * shimmerDamp * (float16_t(1.0) - uiProtect * float16_t(0.75));
     float16_t lSharp = (lobe * (lb + ld + lf + lh) + le) / max(float16_t(4.0) * lobe + float16_t(1.0), float16_t(1e-3));
     lSharp = clamp(lSharp, mn, mx);
     f16vec3 mnRGB = min(min(min(b, d), min(f, h)), e);
@@ -435,6 +454,8 @@ void main() {
             float16_t gamma = (pc.hasFlow != 0) ? mix(float16_t(1.15), float16_t(0.90), motionFac) : float16_t(1.0);
             bool smoothPanBlk = (pc.hasFlow != 0 && flowGradPx < float16_t(0.6) && blkSpeedPx < float16_t(3.0));
             bool fgLive = ((pc.histValid & 4) != 0);
+            int edgeAaLv = (pc.histValid >> 3) & 3;
+            float16_t baseSpatialAA = (edgeAaLv >= 2) ? float16_t(0.65) : ((edgeAaLv == 1) ? float16_t(0.38) : float16_t(0.0));
             blkAlpha = float16_t(pc.baseAlpha) + float16_t(0.22) * motionFac
                      + float16_t(0.15) * smoothsteph(float16_t(12.0), float16_t(32.0), blkSpeedPx);
             if (fgLive) blkAlpha = max(blkAlpha, float16_t(0.28));
@@ -446,7 +467,7 @@ void main() {
                     int px = ox + dx, py = oy + dy;
                     int k = dy * 2 + dx;
                     f16vec3 outRgb = unpackRgb(sTile[sy + dy][sx + dx]);
-                    float16_t wAA = float16_t(0.0);
+                    float16_t wAA = baseSpatialAA;
                     if (px < pc.outW && py < pc.outH) {
                         vec2 uv = (vec2(float(px), float(py)) + 0.5) * invSize;
                         vec2 mv = blkMv + vec2(dMvX) * ((float(dx) - 0.5) * 0.5) + vec2(dMvY) * fyOff;
@@ -466,19 +487,32 @@ void main() {
                             }
                             f16vec3 mu = m1 * kInv9;
                             f16vec3 sigma = sqrt(max(m2 * kInv9 - mu * mu, f16vec3(0.0)));
-                            // Q1: Widen gamma slightly on textured smooth pans to damp foliage/water shimmer
-                            float16_t gammaPx = (smoothPanBlk && sigma.x > float16_t(0.05)) ? max(gamma, float16_t(1.25)) : gamma;
-                            f16vec3 gammaV = f16vec3(gammaPx, gammaPx * float16_t(0.85), gammaPx * float16_t(0.85));
-                            f16vec3 bLo = max((mn + mn5) * float16_t(0.5), mu - gammaV * sigma);
-                            f16vec3 bHi = min((mx + mx5) * float16_t(0.5), mu + gammaV * sigma);
-                            f16vec3 boxMin = min(bLo, min(curYcc, mn5));
-                            f16vec3 boxMax = max(bHi, max(curYcc, mx5));
 
                             float16_t speedPx = float16_t(length(mv * texSize));
                             uint hpk = (k == 0) ? histP.x : ((k == 1) ? histP.y : ((k == 2) ? histP.z : histP.w));
                             f16vec3 rawHistYcc = rgbToYCoCg((pc.hasFlow != 0)
                                 ? unpackRgb10(hpk)
                                 : f16vec3(textureLod(uHistPrev, uv, 0.0).rgb));
+
+                            // Subpixel phase-shimmer detector: coherent optical flow + high local 3x3 contrast + warped history inside 3x3 hull [mn, mx]
+                            f16vec3 hullEx = max(max(mn - rawHistYcc, rawHistYcc - mx), f16vec3(0.0));
+                            float16_t hullDist = hullEx.x + float16_t(0.5) * (hullEx.y + hullEx.z);
+                            float16_t lSpan = mx.x - mn.x;
+                            float16_t shimmerConf = (pc.hasFlow != 0)
+                                ? (flowConf * smoothsteph(float16_t(0.045), float16_t(0.16), lSpan)
+                                            * smoothsteph(float16_t(0.08),  float16_t(0.65), speedPx)
+                                            * (float16_t(1.0) - smoothsteph(float16_t(0.015), float16_t(0.065), hullDist)))
+                                : float16_t(0.0);
+
+                            float16_t gammaPx = (smoothPanBlk && sigma.x > float16_t(0.05)) ? max(gamma, float16_t(1.25)) : gamma;
+                            gammaPx = mix(gammaPx, max(gammaPx, float16_t(1.48)), shimmerConf);
+                            f16vec3 gammaV = f16vec3(gammaPx, gammaPx * float16_t(0.85), gammaPx * float16_t(0.85));
+                            f16vec3 loClamp = mix((mn + mn5) * float16_t(0.5), mn, shimmerConf);
+                            f16vec3 hiClamp = mix((mx + mx5) * float16_t(0.5), mx, shimmerConf);
+                            f16vec3 bLo = max(loClamp, mu - gammaV * sigma);
+                            f16vec3 bHi = min(hiClamp, mu + gammaV * sigma);
+                            f16vec3 boxMin = min(bLo, min(curYcc, mn5));
+                            f16vec3 boxMax = max(bHi, max(curYcc, mx5));
 
                             float16_t wrpLumaDiff = abs(curYcc.x - rawHistYcc.x);
                             float16_t wrpDiff = max(wrpLumaDiff, float16_t(0.5) * (abs(curYcc.y - rawHistYcc.y) + abs(curYcc.z - rawHistYcc.z)));
@@ -489,7 +523,7 @@ void main() {
                                 float16_t stLumaDiff = abs(curYcc.x - stHistYcc.x);
                                 float16_t stChromaDiff = abs(curYcc.y - stHistYcc.y) + abs(curYcc.z - stHistYcc.z);
                                 float16_t stDiff = max(stLumaDiff, float16_t(0.5) * stChromaDiff);
-                                if (stLumaDiff < float16_t(0.014) && stChromaDiff < float16_t(0.025) &&
+                                if (lSpan > float16_t(0.030) && stLumaDiff < float16_t(0.014) && stChromaDiff < float16_t(0.025) &&
                                     wrpDiff > stDiff * float16_t(2.0) + float16_t(0.012)) {
                                     rawHistYcc = stHistYcc; lockedStaticHud = true;
                                 } else if (sigma.x > float16_t(0.035) && stLumaDiff < float16_t(0.024) && stChromaDiff < float16_t(0.035) &&
@@ -505,6 +539,7 @@ void main() {
                             float16_t reject;
                             if (lockedStaticHud) {
                                 reject = float16_t(0.0);
+                                wAA = float16_t(0.0);
                             } else if (pc.hasFlow != 0) {
                                 float16_t sigmaNorm = max(sigma.x + float16_t(0.5) * (sigma.y + sigma.z), float16_t(0.015));
                                 float16_t rLuma  = smoothsteph(float16_t(0.06),  float16_t(0.22), lumaDiff);
@@ -512,22 +547,24 @@ void main() {
                                 float16_t rEdge  = smoothsteph(float16_t(1.2),   float16_t(5.0),  flowGradPx);
                                 float16_t rClipZ = smoothsteph(float16_t(1.2),   float16_t(3.2),  clipDist / sigmaNorm)
                                                  * smoothsteph(float16_t(0.018), float16_t(0.055), clipDist) * subpixAtten;
-                                // Q1: Attenuate subpixel rClipZ oscillation on rigid smooth pans (keeps rLuma instant)
                                 if (flowGradPx < float16_t(0.6) && speedPx < float16_t(3.0) && lumaDiff < float16_t(0.055)) {
                                     rClipZ *= float16_t(0.50);
                                 }
                                 reject = max(max(rLuma, rClip), max(rEdge * float16_t(0.70), rClipZ * float16_t(0.90)));
+                                reject *= (float16_t(1.0) - float16_t(0.80) * shimmerConf);
                                 if (speedPx < float16_t(0.15) && lumaDiff < float16_t(0.012) && sigma.x > float16_t(0.04)) reject *= float16_t(0.25);
-                                wAA = clamp(reject * (float16_t(1.0) - flowConf * float16_t(0.4)) + motionFac * float16_t(0.35), float16_t(0.0), float16_t(1.0));
+                                wAA = clamp(max(baseSpatialAA, reject * (float16_t(1.0) - flowConf * float16_t(0.4)) + motionFac * float16_t(0.35) + shimmerConf * float16_t(0.55)),
+                                            float16_t(0.0), float16_t(1.0));
                             } else {
                                 reject = max(smoothsteph(float16_t(0.025), float16_t(0.11), lumaDiff),
                                              smoothsteph(float16_t(0.020), float16_t(0.09), clipDist));
-                                wAA = clamp(reject * float16_t(0.5), float16_t(0.0), float16_t(1.0));
+                                wAA = clamp(max(baseSpatialAA, reject * float16_t(0.5)), float16_t(0.0), float16_t(1.0));
                             }
                             vec2 borderPx = min(prevUv, vec2(1.0) - prevUv) * texSize;
                             float16_t edgeRamp = float16_t(1.0) - smoothsteph(float16_t(0.0), float16_t(1.5), float16_t(min(borderPx.x, borderPx.y)));
+                            float16_t effBlkA = mix(blkAlpha, max(float16_t(pc.baseAlpha) * float16_t(0.85), float16_t(0.18)), shimmerConf * float16_t(0.75));
                             float16_t alpha = lockedStaticHud ? hudAlpha
-                                : clamp(mix(mix(blkAlpha, float16_t(1.0), reject), float16_t(1.0), edgeRamp), float16_t(0.05), float16_t(1.0));
+                                : clamp(mix(mix(effBlkA, float16_t(1.0), reject), float16_t(1.0), edgeRamp), float16_t(0.05), float16_t(1.0));
                             outRgb = yCoCgToRgb(mix(clippedHistYcc, curYcc, alpha));
                         }
                         float ign = fract(52.9829189 * fract(dot(vec2(float(px), float(py)) + float(pc.histValid & 2) * 5.588238, vec2(0.06711056, 0.00583715)))) - 0.5;
@@ -584,6 +621,10 @@ void main() {
                 : packRgb10(unpackRgb(rawA));
         }
     }
+    if (lx == 0  && ly == 0) sTile[0][0]   = packRgb10(unpackRgb(sTile[0][0]));
+    if (lx == 15 && ly == 0) sTile[0][33]  = packRgb10(unpackRgb(sTile[0][33]));
+    if (lx == 0  && ly == 7) sTile[17][0]  = packRgb10(unpackRgb(sTile[17][0]));
+    if (lx == 15 && ly == 7) sTile[17][33] = packRgb10(unpackRgb(sTile[17][33]));
     barrier();
 
     if (!inBounds) return;
@@ -607,7 +648,11 @@ void main() {
                 f16vec3 d = unpackRgb10(sTile[ty][tx - 1]);
                 f16vec3 f = unpackRgb10(sTile[ty][tx + 1]);
                 f16vec3 h = unpackRgb10(sTile[ty + 1][tx]);
-                e = applyPostRcas(e, b, d, f, h,
+                f16vec3 nw = unpackRgb10(sTile[ty - 1][tx - 1]);
+                f16vec3 ne = unpackRgb10(sTile[ty - 1][tx + 1]);
+                f16vec3 sw = unpackRgb10(sTile[ty + 1][tx - 1]);
+                f16vec3 se = unpackRgb10(sTile[ty + 1][tx + 1]);
+                e = applyPostRcas(e, b, d, f, h, nw, ne, sw, se,
                     dot(e, kLuma), dot(b, kLuma), dot(d, kLuma), dot(f, kLuma), dot(h, kLuma),
                     unpackLuma10(sTile[tyU2][tx]), unpackLuma10(sTile[ty][max(tx - 2, 0)]),
                     unpackLuma10(sTile[ty][min(tx + 2, 33)]), unpackLuma10(sTile[tyD2][tx]),

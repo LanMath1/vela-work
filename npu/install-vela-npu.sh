@@ -15,8 +15,8 @@ set -u
 umask 022
 export LC_ALL=C
 VER=41
-# TAG: the release that carries vela-npu-sysext-41.raw (Vela 0.26.0; the image is attached to that release as an asset)
-TAG=v0.26.0
+# TAG: the release that carries vela-npu-sysext-41.raw (Vela 0.27.0; the image is attached to that release as an asset)
+TAG=v0.27.0
 BASE_URL="https://github.com/zrprod9-cmyk/vela/releases/download/$TAG"
 IMAGE=vela-npu-sysext-$VER.raw
 IMAGE_SHA256=1b79b363ab48acecac5ccd410cc5dd3c93947206b6390aaec4012f940200ca91

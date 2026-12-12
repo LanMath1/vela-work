@@ -308,7 +308,7 @@ void main() {
         vec2 srcSize = vec2(srcSz);
         vec2 invSrcSize = 1.0 / srcSize;
         uint c0 = 0u, c1 = 0u, c2 = 0u;
-        bool doDownFootprint = (srcSize.x > float(W) * 1.15);
+        bool doDownFootprint = (srcSize.x > float(W) * 1.01 || srcSize.y > float(H) * 1.01);
         vec2 fpOff = doDownFootprint ? (0.36 * (srcSize / vec2(float(W), float(H))) * invSrcSize) : vec2(0.0);
         [[dont_unroll]] for (int dy = 0; dy < 4; dy++) {
             float uvY = (float(y0 + dy) + 0.5) * invSize.y;

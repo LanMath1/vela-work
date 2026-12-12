@@ -1451,7 +1451,7 @@ static bool initTemporalResources(DevData* d, SwapState* s) {
     }
   }
 
-  bool needLegacy = (!s->isD2s2 && !s->isD2s3);
+  bool needLegacy = (!s->isD2s2 && !s->isD2s3) || (!s->hasNpuPipe) || (s->srModel == "enhance") || s->is900SsaaCapable;
   if (needLegacy) {
     VkFormat curFmt = (s->isHdr10Pq && !s->hasNpuPipe && d->hasWriteWithoutFmt &&
                        hasFormatFeature(d, VK_FORMAT_A2B10G10R10_UNORM_PACK32, kRwFeat))
@@ -1462,7 +1462,7 @@ static bool initTemporalResources(DevData* d, SwapState* s) {
     }
     s->srCurInited = false;
     s->hasLegacySrCur = true;
-    if (!s->hasNpuPipe && !initEnhancePipelines(d, s)) {
+    if (!initEnhancePipelines(d, s)) {
       destroyTemporalResources(d, s); return false;
     }
   }
@@ -1484,7 +1484,7 @@ static bool initTemporalResources(DevData* d, SwapState* s) {
   uint32_t nPackFused = (s->packLumaMode != 0 && s->hasNpuPipe && s->dslPackFast != VK_NULL_HANDLE) ? (4u * nVirt) : 0u;
   uint32_t nUnpSets = s->hasNpuPipe ? ((!s->canDirectUnpack ? 32u : 0u) + (s->canDirectUnpack ? (16u * nReal) : 0u)) : 0u;
   uint32_t nUnpSsaaSets = (s->is900SsaaCapable && s->ssaaView[0] != VK_NULL_HANDLE && (s->isD2s2 || s->isD2s3)) ? 64u : 0u;
-  uint32_t nLegSets = needLegacy ? ((!s->canDirectUnpack ? 16u : 0u) + (s->canDirectUnpack ? (8u * nReal) : 0u) + (!s->hasNpuPipe ? nVirt : 0u)) : 0u;
+  uint32_t nLegSets = needLegacy ? ((!s->canDirectUnpack ? 16u : 0u) + (s->canDirectUnpack ? (8u * nReal) : 0u) + nVirt) : 0u;
   uint32_t maxSets  = nPackFused + 2u * nVirt + 64u + nUnpSets + nUnpSsaaSets + (needLegacy ? (2u + nLegSets) : 0u) + 16u;
   VkDescriptorPoolSize dps[] = {
     {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2u * nPackFused + 2u * nVirt + 180u + 3u * (nUnpSets + nUnpSsaaSets) + 4u * nLegSets + 32u},
@@ -1798,7 +1798,8 @@ static bool initTemporalResources(DevData* d, SwapState* s) {
         };
         d->updateDs(d->dev, 3, w, 0, nullptr);
       }
-    } else if (!s->hasNpuPipe && s->dslEnhance != VK_NULL_HANDLE) {
+    }
+    if (s->dslEnhance != VK_NULL_HANDLE && s->netOutW == s->outW && s->netOutH == s->outH) {
       s->dsEnhanceToSrCur.resize(nVirt);
       VkDescriptorImageInfo diSr{VK_NULL_HANDLE, s->srCurView, VK_IMAGE_LAYOUT_GENERAL};
       for (uint32_t i = 0; i < nVirt; i++) {
@@ -2616,8 +2617,8 @@ static std::vector<SrGraphCand> buildSrCandidates(const SwapState* s, const std:
     add540();
   } else if (s->outW >= 1800 && s->outH >= 1150) {
     /* 16:10 1200p (1920x1200): if input is 16:9, prefer 16:9 graphs (+ clean letterbox); else native 16:10 600p/800p->1200p */
-    bool prefer15x1200 = (effInW >= 1120 && effInH >= 700);
-    bool prefer15x1080 = (effInW >= 1120 && effInH >= 630);
+    bool prefer15x1200 = (effInW > 968 && effInH > 604);
+    bool prefer15x1080 = (effInW > 968 && effInH > 544);
     if (is16x9In) {
       if (prefer15x1080) { add720(); add540(); }
       else               { add540(); add720(); }
@@ -2635,8 +2636,8 @@ static std::vector<SrGraphCand> buildSrCandidates(const SwapState* s, const std:
       add720();
     }
   } else {
-    /* 1080p / ultrawide display: pick 1.5x (1280x720 -> 1920x1080) when input >= 648p, else 2x (960x540 -> 1920x1080) */
-    bool prefer15x = (effInW >= 1120 && effInH >= 630);
+    /* 1080p / ultrawide display: pick 1.5x (1280x720 -> 1920x1080) whenever input > 540p (e.g. 576p/648p/720p) to avoid Moire beat downscale! */
+    bool prefer15x = (effInW > 968 && effInH > 544);
     if (prefer15x) {
       add720();
       add540();
@@ -3060,7 +3061,9 @@ static bool initSwapNpu(DevData* d, SwapState* s, const VkSwapchainCreateInfoKHR
   bool exact2x = (s->hasNpuPipe && s->inW == s->netInW && s->inH == s->netInH && s->netOutW == s->netInW * 2 && s->netOutH == s->netInH * 2);
   bool ov2x    = (s->hasNpuPipe && s->sameExtentOverride && s->netOutW == s->netInW * 2 && s->netOutH == s->netInH * 2);
   bool isCunny = (s->hasNpuPipe && (s->srModel == "cunny" || s->srModel == "cunny_hq"));
-  s->edgeAA = (s->hasNpuPipe && !s->is900SsaaCapable) ? (((exact2x || ov2x) && isCunny) ? 2 : (exact2x ? 1 : 0)) : 0;
+  s->edgeAA = (s->hasNpuPipe && !s->is900SsaaCapable)
+      ? (((exact2x || ov2x) && isCunny) ? 2 : (exact2x ? 1 : (isCunny ? 2 : 0)))
+      : ((s->srModel == "enhance" && s->inW < s->outW) ? 2 : 0);
   s->edgeAAExplicit = false;
   s->preAAExplicit = false;
   if (const char* eaEnv = getenv("VELA_NPUSR_EDGEAA"); eaEnv && eaEnv[0]) {
@@ -3343,7 +3346,7 @@ static bool initSwapNpu(DevData* d, SwapState* s, const VkSwapchainCreateInfoKHR
     LOGF("Enhance resolve pipeline init failed -> passthrough");
     return false;
   }
-  if (s->edgeAA >= 2 && !initPostAaResources(d, s)) {
+  if (s->hasNpuPipe && s->edgeAA >= 2 && !initPostAaResources(d, s)) {
     LOGF("Post-AA init failed -> falling back to Pre-AA only");
     s->edgeAA = 1;
   }
@@ -4131,7 +4134,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
           }
           if (lc.edgeAA >= 0 && lc.edgeAA != s->edgeAA) {
             int wantEa = lc.edgeAA;
-            if (wantEa >= 2 && !s->postAaInited) {
+            if (s->hasNpuPipe && wantEa >= 2 && !s->postAaInited) {
               waitSrAsync(s);
               if (d->devWaitIdle) d->devWaitIdle(d->dev);
               s->packInFlight[0] = s->packInFlight[1] = false;
@@ -4262,8 +4265,20 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
               s->pendingGraphReload = false;
               s->srModel = "enhance";
               s->activeSock = (s->inW == s->outW && s->inH == s->outH) ? "enhance_0ms" : "ewa_jinc2_0ms";
-              if (!s->edgeAAExplicit) { s->edgeAA = 0; s->preAA = 0; }
-              LOGF("LIVE SWITCH %ux%u -> %s (0ms NPU)", s->inW, s->inH, s->activeSock.c_str());
+              if (!s->edgeAAExplicit) {
+                s->edgeAA = (s->inW < s->outW) ? 2 : 0;
+                s->preAA = (s->edgeAA >= 1) ? 1 : 0;
+              }
+              if (s->temporalEnabled && (!s->temporalInited || !s->hasLegacySrCur || s->dsEnhanceToSrCur.empty())) {
+                if (d->devWaitIdle) d->devWaitIdle(d->dev);
+                s->packInFlight[0] = s->packInFlight[1] = false;
+                s->unpackInFlight[0] = s->unpackInFlight[1] = false;
+                s->flowInFlight[0] = s->flowInFlight[1] = false;
+                destroyTemporalResources(d, s);
+                if (!initTemporalResources(d, s)) s->temporalEnabled = false;
+              }
+              resetTemporalHistory(s);
+              LOGF("LIVE SWITCH %ux%u -> %s (0ms NPU, temporal=%d edgeAA=%d)", s->inW, s->inH, s->activeSock.c_str(), (int)s->temporalEnabled, s->edgeAA);
             } else if (newEn && nm != s->srModel) {
               if (!s->hasNpuPipe) {
                 if (s->inW < s->outW && s->inH < s->outH) {
@@ -4483,7 +4498,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
   if (s->cw) {
     s->cw->srActiveNow.store(s->srEnabled ? 1u : 0u, std::memory_order_release);
     s->cw->srUsingNpu.store((s->srEnabled && !useGpuEnhance && !s->npuDisconnected) ? 1u : 0u, std::memory_order_release);
-    s->cw->srTemporalOn.store((s->temporalEnabled && s->temporalInited && !useGpuEnhance) ? 1u : 0u, std::memory_order_release);
+    s->cw->srTemporalOn.store((s->temporalEnabled && s->temporalInited) ? 1u : 0u, std::memory_order_release);
   }
   if (s->srEnabled && s->hasNpuPipe && !useGpuEnhance && s->npuDisconnected) {
     double nowR = now_ms();
@@ -4716,7 +4731,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
 
     bool doDir = s->canDirectOut && idx < s->realViews.size();
     VkImage dstImg = doDir ? rImg : s->outTmpImg[p];
-    bool doTempEnh = (s->inW == s->outW && s->inH == s->outH && s->temporalEnabled && s->temporalInited &&
+    bool doTempEnh = (s->inW <= s->outW && s->inH <= s->outH && s->netOutW == s->outW && s->netOutH == s->outH &&
+                      s->temporalEnabled && s->temporalInited &&
                       s->hasLegacySrCur && s->pTempRes[0] != VK_NULL_HANDLE &&
                       s->pPyrLuma0 != VK_NULL_HANDLE && vIdx < s->dsEnhanceToSrCur.size());
 
@@ -4742,8 +4758,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
       d->cmdPushConst(cb, s->plPyr, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, &pcL0);
       d->cmdDispatch(cb, (s->pyrW[0] + 15) / 16, (s->pyrH[0] + 7) / 8, 1);
 
-      int pcEn[8] = {(int)s->outW, (int)s->outH, (int)s->inW, (int)s->inH, 0, 0, 0, 0};
-      d->cmdBindPipe(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->pEnhance[0][0]);
+      int enhMode = (s->inW == s->outW && s->inH == s->outH) ? 0 : 1;
+      int pcEn[8] = {(int)s->outW, (int)s->outH, (int)s->inW, (int)s->inH, 0, 0, std::clamp(s->edgeAA, 0, 2), 0};
+      d->cmdBindPipe(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->pEnhance[enhMode][0]);
       d->cmdBindDs(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->plEnhance, 0, 1, &s->dsEnhanceToSrCur[vIdx], 0, nullptr);
       d->cmdPushConst(cb, s->plEnhance, VK_SHADER_STAGE_COMPUTE_BIT, 0, 32, pcEn);
       d->cmdDispatch(cb, (s->outW + 15) / 16, (s->outH + 7) / 8, 1);
@@ -4781,7 +4798,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
       d->cmdBindDs(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->plTempRes, 0, 1, &tDs, 0, nullptr);
       struct { int outW, outH, swapRB, hasFlow, histValid; float baseAlpha, flowScale; int rcas; } pcTr = {
         (int)s->outW, (int)s->outH, doDir ? s->swapRB : 0, (runLk && s->histValid) ? 1 : 0,
-        (s->histValid ? 1 : 0) | (fgLive ? 4 : 0), s->temporalAlpha, s->temporalFlowScale, s->rcas
+        (s->histValid ? 1 : 0) | (fgLive ? 4 : 0) | (std::clamp(s->edgeAA, 0, 2) << 3), s->temporalAlpha, s->temporalFlowScale, s->rcas
       };
       d->cmdPushConst(cb, s->plTempRes, VK_SHADER_STAGE_COMPUTE_BIT, 0, 32, &pcTr);
       d->cmdDispatch(cb, (s->outW + 15) / 16, (s->outH + 7) / 8, 1);
@@ -4809,7 +4826,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
       int mode = (s->inW == s->outW && s->inH == s->outH) ? 0 : 1;
       int rOn = (s->rcas > 0) ? 1 : 0;
       VkDescriptorSet eDs = doDir ? s->dsEnhanceVirtDir[vIdx][idx] : s->dsEnhanceVirtTmp[p][vIdx];
-      int pcEn[8] = {(int)s->outW, (int)s->outH, (int)s->inW, (int)s->inH, doDir ? s->swapRB : 0, s->rcas, 0, 0};
+      int pcEn[8] = {(int)s->outW, (int)s->outH, (int)s->inW, (int)s->inH, doDir ? s->swapRB : 0, s->rcas, std::clamp(s->edgeAA, 0, 2), 0};
       d->cmdBindPipe(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->pEnhance[mode][rOn]);
       d->cmdBindDs(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->plEnhance, 0, 1, &eDs, 0, nullptr);
       d->cmdPushConst(cb, s->plEnhance, VK_SHADER_STAGE_COMPUTE_BIT, 0, 32, pcEn);
@@ -5201,7 +5218,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
         } pcUt = {
           (int)blkW, (int)blkH, (int)s->netOutW, (int)s->netOutH,
           effSwapFlags, effRcas, useFlow ? 1 : 0,
-          (s->histValid ? 1 : 0) | ((int)(s->frames & 1u) << 1) | (fgLive ? 4 : 0),
+          (s->histValid ? 1 : 0) | ((int)(s->frames & 1u) << 1) | (fgLive ? 4 : 0) | (std::clamp(s->edgeAA, 0, 2) << 3),
           s->temporalAlpha, s->temporalFlowScale
         };
         d->cmdPushConst(s->cbUnpack[p], s->plUnpackTemp, VK_SHADER_STAGE_COMPUTE_BIT, 0, 40, &pcUt);
@@ -5223,7 +5240,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
           int rcas;
         } pcTr = {
           (int)s->netOutW, (int)s->netOutH, effSwapFlags, useFlow ? 1 : 0,
-          (s->histValid ? 1 : 0) | (fgLive ? 4 : 0),
+          (s->histValid ? 1 : 0) | (fgLive ? 4 : 0) | (std::clamp(s->edgeAA, 0, 2) << 3),
           s->temporalAlpha, s->temporalFlowScale, s->rcas
         };
         d->cmdPushConst(s->cbUnpack[p], s->plTempRes, VK_SHADER_STAGE_COMPUTE_BIT, 0, 32, &pcTr);

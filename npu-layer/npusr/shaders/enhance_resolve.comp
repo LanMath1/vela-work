@@ -29,7 +29,7 @@ layout(push_constant) uniform PC {
     int srcH;   // logical source crop height (e.g. 900, 1350, 1080)
     int swapRB; // bit 0: R<->B swap, bit 1: ST.2084 HDR10 PQ inverse, bit 2: luma in .a
     int rcas;   // 0..3
-    int pad0;
+    int edgeAA; // 0 = Off, 1 = Pre/Aniso EWA AA, 2 = Aniso EWA + 4-dir Contour Post-AA
     int pad1;
 } pc;
 
@@ -189,46 +189,100 @@ f16vec3 sampleEwaResample(ivec2 ox, float radius, out float16_t uiProtect) {
     vec2 f = srcPos - vec2(base);
     float invR2 = 1.0 / (radius * radius);
 
-    f16vec3 posAcc = f16vec3(0.0), negAcc = f16vec3(0.0);
-    float16_t posW = float16_t(0.0), negW = float16_t(0.0);
-    f16vec3 mnC = f16vec3(1.0), mxC = f16vec3(0.0);
+    // Prefetch all 12 taps of the 4x4 EWA disk once (0 extra fetches for structure-tensor anisotropic AA!)
+    f16vec3 c0N = fetchClampSrc(base + ivec2( 0, -1));
+    f16vec3 c1N = fetchClampSrc(base + ivec2( 1, -1));
+    f16vec3 cW0 = fetchClampSrc(base + ivec2(-1,  0));
+    f16vec3 c00 = fetchClampSrc(base + ivec2( 0,  0));
+    f16vec3 c10 = fetchClampSrc(base + ivec2( 1,  0));
+    f16vec3 cE0 = fetchClampSrc(base + ivec2( 2,  0));
+    f16vec3 cW1 = fetchClampSrc(base + ivec2(-1,  1));
+    f16vec3 c01 = fetchClampSrc(base + ivec2( 0,  1));
+    f16vec3 c11 = fetchClampSrc(base + ivec2( 1,  1));
+    f16vec3 cE1 = fetchClampSrc(base + ivec2( 2,  1));
+    f16vec3 c0S = fetchClampSrc(base + ivec2( 0,  2));
+    f16vec3 c1S = fetchClampSrc(base + ivec2( 1,  2));
 
-    // Inner 2x2 tracking for fast bimodal HUD detection + clamping
-    f16vec3 c00 = fetchClampSrc(base + ivec2(0, 0));
-    f16vec3 c10 = fetchClampSrc(base + ivec2(1, 0));
-    f16vec3 c01 = fetchClampSrc(base + ivec2(0, 1));
-    f16vec3 c11 = fetchClampSrc(base + ivec2(1, 1));
     float16_t lc = dot(c00, kLuma), lr = dot(c10, kLuma), lb = dot(c01, kLuma), lbr = dot(c11, kLuma);
     float16_t lMin4 = min(min(lc, lr), min(lb, lbr));
     float16_t lMax4 = max(max(lc, lr), max(lb, lbr));
     uiProtect = smoothsteph(float16_t(0.28), float16_t(0.62), lMax4 - lMin4);
-    mnC = min(min(c00, c10), min(c01, c11));
-    mxC = max(max(c00, c10), max(c01, c11));
+    f16vec3 mnC = min(min(c00, c10), min(c01, c11));
+    f16vec3 mxC = max(max(c00, c10), max(c01, c11));
 
-    // 12-tap EWA disk (4x4 minus 4 corners at distance > 1.8)
-    [[dont_unroll]] for (int dy = -1; dy <= 2; dy++) {
-        [[dont_unroll]] for (int dx = -1; dx <= 2; dx++) {
-            if ((dx == -1 || dx == 2) && (dy == -1 || dy == 2)) continue;
-            f16vec3 tap;
-            if (dx >= 0 && dx <= 1 && dy >= 0 && dy <= 1) {
-                tap = (dy == 0) ? ((dx == 0) ? c00 : c10) : ((dx == 0) ? c01 : c11);
-            } else {
-                tap = fetchClampSrc(base + ivec2(dx, dy));
-            }
-            vec2 d = vec2(float(dx) - f.x, float(dy) - f.y);
-            float r2 = dot(d, d);
-            float16_t w = radialWeight(float16_t(r2), float16_t(invR2));
-            if (w >= float16_t(0.0)) {
-                posAcc += tap * w;
-                posW += w;
-            } else {
-                negAcc += tap * w;
-                negW += w;
-            }
+    // Structure-tensor eigenvector for Anisotropic Edge-Directed EWA (handles both step edges & 1px cartoon outlines!)
+    vec2 tang = vec2(1.0, 0.0);
+    vec2 norm = vec2(0.0, 1.0);
+    float invStretch = 1.0;
+    float orthoPinch = 1.0;
+    float edgeStr = 0.0;
+    if (kMode == 1 && pc.edgeAA >= 1) {
+        float l0N = float(dot(c0N, kLuma)), l1N = float(dot(c1N, kLuma));
+        float lW0 = float(dot(cW0, kLuma)), lE0 = float(dot(cE0, kLuma));
+        float lW1 = float(dot(cW1, kLuma)), lE1 = float(dot(cE1, kLuma));
+        float l0S = float(dot(c0S, kLuma)), l1S = float(dot(c1S, kLuma));
+        float f00 = float(lc), f10 = float(lr), f01 = float(lb), f11 = float(lbr);
+
+        float gx00 = f10 - lW0, gy00 = f01 - l0N;
+        float gx10 = lE0 - f00, gy10 = f11 - l1N;
+        float gx01 = f11 - lW1, gy01 = l0S - f00;
+        float gx11 = lE1 - f01, gy11 = l1S - f10;
+
+        float jxx = gx00 * gx00 + gx10 * gx10 + gx01 * gx01 + gx11 * gx11;
+        float jyy = gy00 * gy00 + gy10 * gy10 + gy01 * gy01 + gy11 * gy11;
+        float jxy = gx00 * gy00 + gx10 * gy10 + gx01 * gy01 + gx11 * gy11;
+        float tr  = jxx + jyy;
+        float dx2 = jxx - jyy;
+        float dy2 = 2.0 * jxy;
+        float len2 = sqrt(dx2 * dx2 + dy2 * dy2 + 1e-8);
+        float aniso = len2 / (tr + 1e-4);
+        edgeStr = clamp(aniso * smoothstep(0.012, 0.075, tr), 0.0, 1.0);
+        if (edgeStr > 0.02) {
+            norm = (dx2 >= 0.0) ? normalize(vec2(dx2 + len2, dy2))
+                                : normalize(vec2(dy2, len2 - dx2));
+            tang = vec2(-norm.y, norm.x);
+            float maxStretch = (pc.edgeAA >= 2) ? 1.05 : 0.70;
+            invStretch = 1.0 / (1.0 + maxStretch * edgeStr);
+            orthoPinch = 1.0 + 0.16 * edgeStr;
         }
     }
-    // Suppress negative ringing lobes strongly on bimodal HUD/text edges
-    float16_t negScale = (float16_t(1.0) - uiProtect) * ((kMode == 2) ? float16_t(0.80) : float16_t(0.85));
+
+    f16vec3 posAcc = f16vec3(0.0), negAcc = f16vec3(0.0);
+    float16_t posW = float16_t(0.0), negW = float16_t(0.0);
+
+    const f16vec3 taps[12] = f16vec3[12](
+        c0N, c1N,
+        cW0, c00, c10, cE0,
+        cW1, c01, c11, cE1,
+        c0S, c1S
+    );
+    const ivec2 offs[12] = ivec2[12](
+        ivec2( 0, -1), ivec2( 1, -1),
+        ivec2(-1,  0), ivec2( 0,  0), ivec2( 1,  0), ivec2( 2,  0),
+        ivec2(-1,  1), ivec2( 0,  1), ivec2( 1,  1), ivec2( 2,  1),
+        ivec2( 0,  2), ivec2( 1,  2)
+    );
+    [[dont_unroll]] for (int i = 0; i < 12; i++) {
+        vec2 d = vec2(offs[i]) - f;
+        float r2;
+        if (kMode == 1 && edgeStr > 0.02) {
+            float dt = dot(d, tang) * invStretch;
+            float dn = dot(d, norm) * orthoPinch;
+            r2 = dt * dt + dn * dn;
+        } else {
+            r2 = dot(d, d);
+        }
+        float16_t w = radialWeight(float16_t(r2), float16_t(invR2));
+        if (w >= float16_t(0.0)) {
+            posAcc += taps[i] * w;
+            posW += w;
+        } else {
+            negAcc += taps[i] * w;
+            negW += w;
+        }
+    }
+    // Suppress negative ringing lobes strongly on bimodal HUD/text & high-contrast cartoon edges
+    float16_t negScale = (float16_t(1.0) - max(uiProtect, float16_t(edgeStr * 0.65))) * ((kMode == 2) ? float16_t(0.80) : float16_t(0.85));
     f16vec3 res = (posAcc + negAcc * negScale) / max(posW + negW * negScale, float16_t(1e-3));
     return clamp(res, mnC, mxC);
 }
