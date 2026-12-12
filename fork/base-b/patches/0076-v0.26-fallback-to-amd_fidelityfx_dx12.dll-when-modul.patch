@@ -1,0 +1,109 @@
+From 49558e1131bc3b97ecbf00f3aced4ff147197e91 Mon Sep 17 00:00:00 2001
+From: Vela <noreply@localhost>
+Date: Sat, 12 Dec 2026 20:06:12 +0100
+Subject: [PATCH] v0.26: fallback to amd_fidelityfx_dx12.dll when modular FFX
+ loader lacks upscaler, stop FSR21 retry loop
+
+---
+ OptiScaler/proxies/FfxApi_Proxy.h             | 14 ++++++++++
+ OptiScaler/upscalers/FeatureProvider_Dx12.cpp | 28 +++++++++++++++++--
+ 2 files changed, 40 insertions(+), 2 deletions(-)
+
+diff --git a/OptiScaler/proxies/FfxApi_Proxy.h b/OptiScaler/proxies/FfxApi_Proxy.h
+index aa9ce23b..f4c40727 100644
+--- a/OptiScaler/proxies/FfxApi_Proxy.h
++++ b/OptiScaler/proxies/FfxApi_Proxy.h
+@@ -465,7 +465,11 @@ class FfxApiProxy
+             {
+                 // If we are hooking Opti's dlls then we need to use original method ptrs
+                 if (main_dx12_hooked.dll == main_dx12.dll)
++                {
++                    main_dx12_hooked.filePath = main_dx12.filePath;
++                    main_dx12_hooked.isLoader = main_dx12.isLoader;
+                     main_dx12 = main_dx12_hooked;
++                }
+ 
+                 main_dx12_hooked.hooked = true;
+                 State::Instance().fsrHooks = true;
+@@ -511,6 +515,13 @@ class FfxApiProxy
+         {
+             // Try new api first
+             std::vector<std::wstring> dllNames = { L"amd_fidelityfx_upscaler_dx12.dll" };
++            // Vela 0076: games with modular SDK 2.0 loader + denoiser but no upscaler DLL
++            // (e.g. Black Myth: Wukong) still have Vela's monolithic amd_fidelityfx_dx12.dll
++            // (SDK 1.1.4 FSR 3.1.4) next to OptiScaler.dll. Load it for SR without touching
++            // main_dx12 (game loader) or denoiser_dx12; skip if main_dx12 is already monolithic
++            // so we never double-hook the same module handle.
++            if (main_dx12.dll != nullptr && main_dx12.isLoader)
++                dllNames.push_back(L"amd_fidelityfx_dx12.dll");
+ 
+             auto optiPath = Config::Instance()->MainDllPath.value();
+ 
+@@ -627,7 +638,10 @@ class FfxApiProxy
+             else
+             {
+                 if (upscaling_dx12.dll == upscaling_dx12_hooked.dll)
++                {
++                    upscaling_dx12_hooked.filePath = upscaling_dx12.filePath;
+                     upscaling_dx12 = upscaling_dx12_hooked;
++                }
+ 
+                 upscaling_dx12_hooked.hooked = true;
+                 State::Instance().fsrHooks = true;
+diff --git a/OptiScaler/upscalers/FeatureProvider_Dx12.cpp b/OptiScaler/upscalers/FeatureProvider_Dx12.cpp
+index 9730c87e..431a05ad 100644
+--- a/OptiScaler/upscalers/FeatureProvider_Dx12.cpp
++++ b/OptiScaler/upscalers/FeatureProvider_Dx12.cpp
+@@ -289,6 +289,11 @@ bool FeatureProvider_Dx12::ChangeFeature(Upscaler upscaler, ID3D12Device* device
+         {
+             LOG_ERROR("init failed with {0} feature", UpscalerDisplayName(backend));
+ 
++            const auto activeType =
++                contextData->feature ? contextData->feature->GetUpscalerType() : Upscaler::Reset;
++            const bool isFsr21 = (backend == Upscaler::FSR21) || (activeType == Upscaler::FSR21);
++            const bool isSgsr2 = (backend == Upscaler::SGSR2) || (activeType == Upscaler::SGSR2);
++
+             if (rayReconstruction)
+             {
+                 // The FSR fallback isn't retried
+@@ -298,16 +303,35 @@ bool FeatureProvider_Dx12::ChangeFeature(Upscaler upscaler, ID3D12Device* device
+                     return false;
+                 }
+             }
+-            else if (cfg.Dx12Upscaler == Upscaler::DLSS)
++            else if (cfg.Dx12Upscaler == Upscaler::DLSS && backend != Upscaler::XeSS && !isFsr21 && !isSgsr2)
+             {
+                 backend = Upscaler::XeSS;
+                 ImGui::InsertNotification({ ImGuiToastType::Warning, 10000, "Falling back to XeSS" });
+             }
+-            else
++            else if (!isFsr21 && !isSgsr2)
+             {
+                 backend = Upscaler::FSR21;
+                 ImGui::InsertNotification({ ImGuiToastType::Warning, 10000, "Falling back to FSR 2.1.2" });
+             }
++            else if (!isSgsr2)
++            {
++                // Vela 0076: prevent an infinite per-frame FSR 2.1.2 retry loop if FSR 2.1.2 init fails
++                backend = Upscaler::SGSR2;
++                ImGui::InsertNotification({ ImGuiToastType::Warning, 10000, "Falling back to SGSR 2" });
++            }
++            else
++            {
++                LOG_ERROR("all upscaler fallbacks failed for handle {}, stopping retries", handleId);
++                contextData->feature.reset();
++                backend = Upscaler::Reset;
++                state.changeBackend[handleId] = false;
++
++                if (!contextData->createParamsFromGame)
++                    TryDestroyNGXParameters(contextData->createParams, NVNGXProxy::D3D12_DestroyParameters());
++
++                contextData->createParams = nullptr;
++                return false;
++            }
+ 
+             state.changeBackend[handleId] = true;
+ 
+-- 
+2.54.0.windows.1
+

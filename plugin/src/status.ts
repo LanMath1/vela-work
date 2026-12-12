@@ -27,6 +27,7 @@ export type TargetInfo = {
   proxy_dll: string;
   proxy_override: string | null;
   proxy_options: string[];
+  nvidia_spoof?: "auto" | "on" | "off";
   candidates: TargetCandidate[];
   static_fsr2: boolean;
 };
@@ -36,7 +37,7 @@ export type S3State = {
 };
 export type Check = { kind: string; reason: string | null; pending?: string | null; dx11_only?: boolean };
 export type NpuExtraBrief = {
-  sr: "off" | "cunny" | "cunny_hq" | "qsr" | "sesr" | "quality" | "ultra" | "performance";
+  sr: "off" | "enhance" | "cunny" | "cunny_hq" | "qsr" | "sesr" | "quality" | "ultra" | "performance";
   fg: boolean;
   fg_mult?: number | "auto";
   sr_ready?: boolean;

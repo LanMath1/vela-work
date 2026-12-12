@@ -1,0 +1,74 @@
+#version 450
+// Native High-Res MIT Practical-RIFE v4.15-lite flow decoder (448x256 / 576x320 -> native flowImg).
+// Preserves full NPU spatial resolution without 480x270 downscaling or 120x68 splat blurring:
+//   - Bitmask FP16 NaN/Inf guard + normalized UV scaling (flow_px / s1Dims)
+//   - Spike-only 4-neighbor cross clamp in 1,440 B LDS (0% edge blur, kills isolated INT8 spikes)
+//   - 16x8 WG (single THREAD128 wave on Adreno 740, 2x Wave64 on Adreno 830, 0 texture fetches)
+layout(local_size_x = 16, local_size_y = 8) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer RifeFlowBuf {
+    uvec2 data[];
+} uFlowIn;
+layout(set = 0, binding = 1, rgba16f) writeonly uniform image2D uFlowOut;
+
+layout(push_constant) uniform PC {
+    int s1W;
+    int s1H;
+    float invW;
+    float invH;
+} pc;
+
+shared uvec2 sFl[10][18];
+
+vec4 unpackFlowSafe(uvec2 raw, vec4 invScale) {
+    bool bad = ((raw.x & 0x7C00u) == 0x7C00u) || ((raw.x & 0x7C000000u) == 0x7C000000u) ||
+               ((raw.y & 0x7C00u) == 0x7C00u) || ((raw.y & 0x7C000000u) == 0x7C000000u);
+    if (bad) return vec4(0.0);
+    vec4 fl = vec4(unpackHalf2x16(raw.x), unpackHalf2x16(raw.y));
+    return clamp(fl * invScale, vec4(-0.40), vec4(0.40));
+}
+
+vec4 unpackShared(uvec2 pk) {
+    return vec4(unpackHalf2x16(pk.x), unpackHalf2x16(pk.y));
+}
+
+void main() {
+    ivec2 wgOrigin = ivec2(gl_WorkGroupID.xy) * ivec2(16, 8) - ivec2(1, 1);
+    ivec2 maxCoord = ivec2(pc.s1W - 1, pc.s1H - 1);
+    vec4 invScale = vec4(pc.invW, pc.invH, pc.invW, pc.invH);
+
+    uint tid = gl_LocalInvocationIndex;
+    for (uint k = tid; k < 180u; k += 128u) {
+        int ty = int(k / 18u);
+        int tx = int(k - uint(ty) * 18u);
+        ivec2 p = clamp(wgOrigin + ivec2(tx, ty), ivec2(0), maxCoord);
+        vec4 fl = unpackFlowSafe(uFlowIn.data[uint(p.y) * uint(pc.s1W) + uint(p.x)], invScale);
+        sFl[ty][tx] = uvec2(packHalf2x16(fl.xy), packHalf2x16(fl.zw));
+    }
+    barrier();
+
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= pc.s1W || gid.y >= pc.s1H) return;
+
+    int lx = int(gl_LocalInvocationID.x) + 1;
+    int ly = int(gl_LocalInvocationID.y) + 1;
+
+    vec4 c = unpackShared(sFl[ly][lx]);
+    vec4 l = unpackShared(sFl[ly][lx - 1]);
+    vec4 r = unpackShared(sFl[ly][lx + 1]);
+    vec4 u = unpackShared(sFl[ly - 1][lx]);
+    vec4 d = unpackShared(sFl[ly + 1][lx]);
+
+    vec4 lo = min(min(l, r), min(u, d));
+    vec4 hi = max(max(l, r), max(u, d));
+    vec4 avg4 = 0.25 * (l + r + u + d);
+    vec2 d0 = c.xy - avg4.xy;
+    vec2 d1 = c.zw - avg4.zw;
+    float dev2 = max(dot(d0, d0), dot(d1, d1));
+    float ref2 = max(dot(avg4.xy, avg4.xy), dot(avg4.zw, avg4.zw));
+    float lim2 = max(0.30 * ref2, 36.0 * pc.invW * pc.invW);
+    if (dev2 > lim2) {
+        c = clamp(c, lo, hi);
+    }
+    imageStore(uFlowOut, gid, c);
+}

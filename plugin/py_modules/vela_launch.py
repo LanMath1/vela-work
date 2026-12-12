@@ -597,6 +597,39 @@ NPUFG_MANIFEST = NPUFG_MANIFESTS[0]
 NPUFG_LIVE_DIR = "/tmp/vela-live"
 
 
+def apply_anti_lag_env(env, appid=None, kits=None, args=None, game_dir=None):
+    """Inject Proton Anti-Lag runtime pacing defaults when FrameGen Anti-Lag is enabled.
+    Never modifies anti-cheat games, never injects when DISABLE_VELA_NPUFG=1, and preserves user overrides."""
+    if env.get("DISABLE_VELA_NPUFG") == "1":
+        return env
+    if is_anticheat(args, env, game_dir=game_dir):
+        return env
+    aid = appid or app_id(env, kits)
+    enabled = env.get("VELA_ANTI_LAG") == "1"
+    if not enabled and aid:
+        try:
+            settings_dir = os.path.dirname(os.path.normpath(kits or KITS))
+            nx_path = os.path.join(settings_dir, "npu_extra", f"{aid}.json")
+            with open(nx_path, encoding="utf-8") as f:
+                st = json.load(f)
+            if isinstance(st, dict) and bool(st.get("fg")) and bool(st.get("fg_anti_lag")):
+                enabled = True
+        except (OSError, ValueError):
+            pass
+    if not enabled:
+        return env
+    out = dict(env)
+    defaults = (
+        "dxgi.maxFrameLatency = 1; d3d9.maxFrameLatency = 1; "
+        "dxvk.latencySleep = True; dxvk.disableNvLowLatency2 = True; dxvk.enableNvLowLatency2 = False"
+    )
+    existing_dxvk = (out.get("DXVK_CONFIG") or "").strip().strip(";")
+    out["DXVK_CONFIG"] = f"{defaults}; {existing_dxvk}" if existing_dxvk else defaults
+    out.setdefault("VKD3D_SWAPCHAIN_LATENCY_FRAMES", "1")
+    out["VELA_ANTI_LAG"] = "1"
+    return out
+
+
 def inject_npufg_standby(env, home=None, live_dir=NPUFG_LIVE_DIR, args=None, game_dir=None, kits=None, vela_active=None):
     """Attach VK_LAYER_VELA_npufg in 0ms standby mode so FrameGen can be toggled live mid-game without restarting.
     Never injects into anti-cheat games or games where Vela is completely OFF (zero footprint)."""
@@ -679,6 +712,7 @@ def main(argv=None):
         try:
             gdir = _standby_game_dir(args, env, kits=KITS)
             env = inject_npufg_standby(env, args=args, game_dir=gdir, kits=KITS, vela_active=True)
+            env = apply_anti_lag_env(env, appid=app_id(env, KITS), kits=KITS, args=args, game_dir=gdir)
             os.execvpe(cmd[0], cmd, env)
         except (OSError, ValueError) as e:
             log(f"overlay launch failed: {e}", app_id(os.environ))
@@ -686,6 +720,7 @@ def main(argv=None):
     gdir = _standby_game_dir(args, base_env, kits=KITS)
     extra = inject_npufg_standby(base_env, args=args, game_dir=gdir, kits=KITS)
     aid = app_id(extra, kits=KITS)
+    extra = apply_anti_lag_env(extra, appid=aid, kits=KITS, args=args, game_dir=gdir)
     if not is_anticheat(args, extra, game_dir=gdir) and (
         extra.get("VELA_NPU") == "1"
         or any(k.startswith("OPTI_SGSR3_") for k in extra)
@@ -694,7 +729,7 @@ def main(argv=None):
     ):
         extra = inject_no_descriptor_heap(extra)
     for k, v in extra.items():
-        if k == "VKD3D_CONFIG" or k not in os.environ:
+        if k in ("VKD3D_CONFIG", "DXVK_CONFIG") or k not in os.environ:
             os.environ[k] = v
     os.execvp(args[0], args)
 

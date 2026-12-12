@@ -1,0 +1,148 @@
+From 5df855d5b1f992220fdd6e8b324a8629be63cf43 Mon Sep 17 00:00:00 2001
+From: zrprod9-cmyk <zrprod9-cmyk@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 02:49:47 +0100
+Subject: [PATCH] v0.26: guard ForceXeLL, Halo DX12 FeatureProvider and SGSR3
+ cleanups
+
+---
+ OptiScaler/Util.h                             | 41 ++++++++++++++++++-
+ OptiScaler/low_latency/input/input_common.cpp | 22 +++++++++-
+ OptiScaler/upscalers/FeatureProvider_Dx12.cpp |  2 +-
+ .../upscalers/sgsr3/SGSR3Feature_Dx12.cpp     |  3 ++
+ 4 files changed, 64 insertions(+), 4 deletions(-)
+
+diff --git a/OptiScaler/Util.h b/OptiScaler/Util.h
+index 2ef6d3ce..e84fbe98 100644
+--- a/OptiScaler/Util.h
++++ b/OptiScaler/Util.h
+@@ -71,9 +71,46 @@ uint64_t GetTimestamp();
+ 
+ void SetFlagEnvVar(const wchar_t* name, bool enabled);
+ 
+-template <typename T> void DelayedDestroy(std::unique_ptr<T> ptr)
++template <typename T> void DelayedDestroy(std::unique_ptr<T> ptr, ID3D12Device* device = nullptr, ID3D12CommandQueue* queue = nullptr)
+ {
+-    std::thread([p = std::move(ptr)]() mutable { std::this_thread::sleep_for(std::chrono::seconds(2)); }).detach();
++    ID3D12Fence* fence = nullptr;
++    UINT64 fenceVal = 1;
++    HANDLE evt = nullptr;
++    if (device != nullptr && queue != nullptr)
++    {
++        if (SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))))
++        {
++            evt = CreateEventW(nullptr, FALSE, FALSE, nullptr);
++            if (evt == nullptr || FAILED(queue->Signal(fence, fenceVal)))
++            {
++                if (evt != nullptr)
++                {
++                    CloseHandle(evt);
++                    evt = nullptr;
++                }
++                fence->Release();
++                fence = nullptr;
++            }
++        }
++    }
++    std::thread([p = std::move(ptr), fence, fenceVal, evt]() mutable {
++        if (fence != nullptr)
++        {
++            if (fence->GetCompletedValue() < fenceVal && evt != nullptr)
++            {
++                if (SUCCEEDED(fence->SetEventOnCompletion(fenceVal, evt)))
++                    WaitForSingleObject(evt, 5000);
++            }
++            if (evt != nullptr)
++                CloseHandle(evt);
++            fence->Release();
++            std::this_thread::sleep_for(std::chrono::milliseconds(1500));
++        }
++        else
++        {
++            std::this_thread::sleep_for(std::chrono::seconds(4));
++        }
++    }).detach();
+ }
+ 
+ }; // namespace Util
+diff --git a/OptiScaler/low_latency/input/input_common.cpp b/OptiScaler/low_latency/input/input_common.cpp
+index 062bdcf6..459b8baa 100644
+--- a/OptiScaler/low_latency/input/input_common.cpp
++++ b/OptiScaler/low_latency/input/input_common.cpp
+@@ -78,9 +78,19 @@ bool InputCommon::init_tech(IUnknown* pDevice, API api, LowLatencyMode desiredMo
+             return false;
+         };
+ 
++        const bool forceDisableNoLfx =
++            Config::Instance()->FN_ForceReflex.value_or_default() == ForceReflex::ForceDisable &&
++            !Config::Instance()->FN_ForceLatencyFlex.value_or_default() &&
++            !Config::Instance()->ForceXeLL.value_or_default();
++
+         if (desiredMode == LowLatencyMode::LatencyFlex &&
+             Config::Instance()->FN_ForceReflex.value_or_default() == ForceReflex::ForceDisable)
+         {
++            if (forceDisableNoLfx)
++            {
++                LOG_INFO("LowLatency disabled (ForceReflex=1, ForceLatencyFlex=false, ForceXeLL=false)");
++                return false;
++            }
+             desiredMode = LowLatencyMode::FpsLimiter;
+         }
+ 
+@@ -114,9 +124,12 @@ bool InputCommon::init_tech(IUnknown* pDevice, API api, LowLatencyMode desiredMo
+ 
+         const bool allowLfx = Config::Instance()->FN_ForceReflex.value_or_default() != ForceReflex::ForceDisable &&
+                               Config::Instance()->FN_ForceLatencyFlex.value_or_default();
++        const bool allowLimiterFallback =
++            Config::Instance()->FN_ForceReflex.value_or_default() != ForceReflex::ForceDisable ||
++            Config::Instance()->ForceXeLL.value_or_default();
+         const LowLatencyMode fallbackMode = allowLfx ? LowLatencyMode::LatencyFlex : LowLatencyMode::FpsLimiter;
+ 
+-        if (!isInitialized && desiredMode != fallbackMode)
++        if (!isInitialized && desiredMode != fallbackMode && (allowLfx || allowLimiterFallback))
+         {
+             failed_output = desiredMode;
+             failed_time = std::chrono::steady_clock::now();
+@@ -501,6 +514,13 @@ bool InputCommon::update_low_latency_tech(IUnknown* pDevice, API api, std::optio
+     if (!forced.has_value() && desiredMode == LowLatencyMode::LatencyFlex &&
+         Config::Instance()->FN_ForceReflex.value_or_default() == ForceReflex::ForceDisable)
+     {
++        if (!Config::Instance()->FN_ForceLatencyFlex.value_or_default() &&
++            !Config::Instance()->ForceXeLL.value_or_default())
++        {
++            deinit_current_tech();
++            activeOutput = LowLatencyMode::None;
++            return true;
++        }
+         desiredMode = LowLatencyMode::FpsLimiter;
+     }
+ 
+diff --git a/OptiScaler/upscalers/FeatureProvider_Dx12.cpp b/OptiScaler/upscalers/FeatureProvider_Dx12.cpp
+index 22f6f1a2..9730c87e 100644
+--- a/OptiScaler/upscalers/FeatureProvider_Dx12.cpp
++++ b/OptiScaler/upscalers/FeatureProvider_Dx12.cpp
+@@ -223,7 +223,7 @@ bool FeatureProvider_Dx12::ChangeFeature(Upscaler upscaler, ID3D12Device* device
+ 
+             State::Instance().currentFeature = nullptr;
+ 
+-            Util::DelayedDestroy(std::move(contextData->feature));
++            Util::DelayedDestroy(std::move(contextData->feature), device, State::Instance().currentCommandQueue);
+ 
+             // LOG_DEBUG("sleeping before reset of current feature for 1000ms");
+             // std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+diff --git a/OptiScaler/upscalers/sgsr3/SGSR3Feature_Dx12.cpp b/OptiScaler/upscalers/sgsr3/SGSR3Feature_Dx12.cpp
+index 5a465a53..57451771 100644
+--- a/OptiScaler/upscalers/sgsr3/SGSR3Feature_Dx12.cpp
++++ b/OptiScaler/upscalers/sgsr3/SGSR3Feature_Dx12.cpp
+@@ -1650,6 +1650,9 @@ bool SGSR3FeatureDx12::EvaluateInternal(ID3D12GraphicsCommandList* InCommandList
+ 
+ void SGSR3FeatureDx12::ReleaseResources()
+ {
++    _fsr4.Release();
++    _anf.Release();
++
+     auto release = [](auto*& p)
+     {
+         if (p != nullptr)
+-- 
+2.54.0.windows.1
+

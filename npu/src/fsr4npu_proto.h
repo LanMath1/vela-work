@@ -42,7 +42,7 @@
 #define FSR4NPU_ALIGN   64u           /* tensor offsets must be multiples of this */
 #define FSR4NPU_DEFAULT_NAME "fsr4npud"
 
-enum fsr4npu_type { M_HELLO = 1, M_INFO, M_SETUP, M_ALLOC, M_SETUP_OK, M_RUN, M_DONE, M_ERROR, M_BYE };
+enum fsr4npu_type { M_HELLO = 1, M_INFO, M_SETUP, M_ALLOC, M_SETUP_OK, M_RUN, M_DONE, M_ERROR, M_BYE, M_SET_PRIO };
 enum fsr4npu_flags { F_EFD = 1u, F_SYNCFD = 2u, F_REGDMA = 4u /* qnn: remote_register_dma_handle the client fds first */,
                      F_VERIFY = 8u /* stub RUN: return fnv of in/out0 (slow: CPU reads of uncached dma-buf memory, ~100 ms per 8.3 MB) */ };
 /* Ping-pong input: ALLOC flag; SETUP_OK v[4] = byte offset of input slot 1 (0 = not granted). Kick value KICK_IN1 or
@@ -66,6 +66,8 @@ enum { F_PINGPONG3 = 128u };
  * Kick bit 34 (OR into any eventfd kick value) or RUN flag F_NOCIVAC (also RUN F_PINGPONG + v[0] bit 2). Old daemons ignore bit 34. */
 enum { F_NOCIVAC = 256u };
 #define FSR4NPU_KICK_NOCIVAC (1ull << 34)
+/* High-priority real-time scheduling flag for active low-latency FrameGen clients (SETUP/ALLOC/M_SET_PRIO). */
+enum { F_FG_HIPRIO = 512u };
 enum fsr4npu_status {
   S_OK = 0, E_PROTO = -1, E_SIZE = -2, E_FD = -3, E_STATE = -4, E_EXEC = -5, E_BUSY = -6, E_FENCE = -7,
   E_PERM = -8, E_ALLOC = -9, E_DISCONNECTED = -10, E_TIMEOUT = -11, E_SYS = -12, E_REGISTER = -13

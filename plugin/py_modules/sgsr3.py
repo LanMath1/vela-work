@@ -296,6 +296,7 @@ def static_log_summary(path, since=0.0):
             "low_latency": None, "errors": len(re.findall(r"failed|error", text, re.I))}
 
 DEFAULT_PROXY_DLL = "dxgi.dll"
+NVIDIA_SPOOF_MODES = ("auto", "on", "off")
 # Exact proxy DLL names supported by OptiScaler's CheckWorkingMode() (dllmain.cpp).
 PROXY_DLLS = ("dxgi.dll", "version.dll", "winmm.dll", "dbghelp.dll", "wininet.dll", "winhttp.dll", "d3d12.dll")
 # 0.16.0..0.16.2 offered dinput8.dll, which OptiScaler does not support: keep its token in OUR_TOKENS for clean removal.
@@ -537,7 +538,8 @@ ANTICHEAT_APPIDS = {"393380": "Squad", "578080": "PUBG", "1172470": "Apex Legend
 SKIP_DIRS = {"_commonredist", "commonredist", "redist", "directx", "dotnet", "vcredist", "__installer",
              "installer", "crashreportclient", "_backup", "backup", "saves", STATE_DIR}
 SKIP_EXE = re.compile(r"(unins|setup|vcredist|dxsetup|dotnet|redist|crash|report|easyanticheat|battleye|beservice"
-                      r"|anticheat|helper|launcher|start_protected_game|ue4prereq|ueprereq|7z|python)", re.I)
+                      r"|anticheat|helper|launcher|start_protected_game|ue4prereq|ueprereq|7z|python"
+                      r"|vbsp|vvis|vrad|studiomdl|hlmv)", re.I)
 MAX_ENTRIES = 60000
 MAX_DEPTH = 10                  # UE plugins: Engine/Plugins/Runtime/Nvidia/DLSS/Binaries/ThirdParty/Win64
 LOG_TAIL = 2 * 1024 * 1024
@@ -1123,6 +1125,7 @@ def ini_values(opts):
         # never silently engages LatencyFleX in the background.
         ("fakenvapi", "ForceReflex"): "2" if lowlat else "1",
         ("fakenvapi", "ForceLatencyFlex"): "true" if lowlat else "false",
+        ("fakenvapi", "ForceXeLL"): "auto" if lowlat else "false",
         # frame-rate limit through Reflex / LatencyFleX: sleeps before the input is read (not a FIFO queue)
         ("Framerate", "FramerateLimit"): fps if fps in FPS_LIMITS and fps != "off" else "auto",
     }
@@ -1136,6 +1139,11 @@ def ini_values(opts):
         vals[("Spoofing", "Dxgi")] = "false"
     # per-game OptiScaler keys (profiles.py "ini") win over both, e.g. Cyberpunk's Dxgi=false, Control's Dxgi=true
     vals.update(profiles.ini_overrides(opts.get("appid", "")))
+    spoof_mode = str(opts.get("nvidia_spoof") or "auto").strip().lower()
+    if spoof_mode == "on":
+        vals[("Spoofing", "Dxgi")] = "true"
+    elif spoof_mode == "off":
+        vals[("Spoofing", "Dxgi")] = "false"
     if opts.get("log_file"):  # overlay setups: the log goes to the kit's folder, not into the game folder
         vals[("Log", "LogFileName")] = opts["log_file"]
     if opts.get("vela_live_path"):  # Heroic / copy-mode: pin live ini path so SteamAppId=0 never races on 0.ini
@@ -1823,11 +1831,14 @@ class Sgsr3:
         appid = str(appid)
         norm = self.validate_override(appid, exe=exe, proxy_dll=proxy_dll)
         data = self._load_overrides()
+        prev_spoof = (data.get(appid) or {}).get("nvidia_spoof") if isinstance(data.get(appid), dict) else None
         entry = {}
         if norm["exe"]:
             entry["exe"] = norm["exe"]
         if norm["proxy_dll"]:
             entry["proxy_dll"] = norm["proxy_dll"]
+        if prev_spoof in ("on", "off"):
+            entry["nvidia_spoof"] = prev_spoof
         if entry:
             data[appid] = entry
         else:
@@ -1837,6 +1848,46 @@ class Sgsr3:
         self._probes.pop(appid, None)
         self._stamps.pop(appid, None)
         return self.get_override(appid)
+
+    def get_nvidia_spoof(self, appid):
+        """Per-game NVIDIA DXGI spoofing override ('auto', 'on', or 'off')."""
+        raw = self._load_overrides().get(str(appid))
+        if not isinstance(raw, dict):
+            return "auto"
+        m = str(raw.get("nvidia_spoof") or "auto").strip().lower()
+        return m if m in NVIDIA_SPOOF_MODES else "auto"
+
+    def set_nvidia_spoof(self, appid, mode):
+        """Persist per-game NVIDIA DXGI spoofing ('auto'|'on'|'off') and rewrite OptiScaler.ini if installed."""
+        appid = str(appid)
+        m = str(mode or "auto").strip().lower()
+        if m not in NVIDIA_SPOOF_MODES:
+            raise ValueError(f"unsupported nvidia_spoof mode {mode}")
+        data = self._load_overrides()
+        cur = data.get(appid) if isinstance(data.get(appid), dict) else {}
+        entry = {}
+        if cur.get("exe"):
+            entry["exe"] = cur["exe"]
+        if cur.get("proxy_dll"):
+            entry["proxy_dll"] = cur["proxy_dll"]
+        if m in ("on", "off"):
+            entry["nvidia_spoof"] = m
+        if entry:
+            data[appid] = entry
+        else:
+            data.pop(appid, None)
+        self._save_overrides()
+        self._stamps.pop(appid, None)
+
+        sc = self.scan(appid)
+        d = self.where(appid, sc)
+        st = self.read_state(d) if d else None
+        if (st is not None and st.get("kind", "optiscaler") != "static_fsr2"
+                and not profiles.static_fsr2(appid) and os.path.isdir(d)):
+            ini = self._ini_text(sc, st.get("opts") or DEFAULT_OPTS, d)
+            _atomic_write(os.path.join(d, "OptiScaler.ini"), ini.encode("utf-8"))
+            return {"nvidia_spoof": m, "reapplied": True}
+        return {"nvidia_spoof": m, "reapplied": False}
 
     # -- what is where
 
@@ -2599,6 +2650,7 @@ class Sgsr3:
             extra["vela_live_path"] = wine_path(f"/tmp/vela-live/{sc['appid']}.ini")
         with open(os.path.join(self.assets, "OptiScaler.ini"), encoding="utf-8", newline="") as f:
             return make_ini(f.read(), {**opts, "appid": sc["appid"], "exe": sc.get("exe"), "inputs": sc.get("inputs"),
+                                       "nvidia_spoof": opts.get("nvidia_spoof") or self.get_nvidia_spoof(sc["appid"]),
                                        "fsr_pattern": fsr_pattern(sc),
                                        "fsr4_driver": self.fsr4_driver(),
                                        "live_model": live_model(sc["appid"]), **extra})
@@ -2741,6 +2793,7 @@ class Sgsr3:
             "proxy_dll": kit["proxy_dll"],
             "proxy_override": None if kit["static"] else ov.get("proxy_dll"),
             "proxy_options": [DEFAULT_PROXY_DLL] if kit["static"] else list(PROXY_DLLS),
+            "nvidia_spoof": "auto" if kit["static"] else self.get_nvidia_spoof(sc["appid"]),
             "candidates": sc.get("candidates") or [],
             "static_fsr2": bool(kit["static"]),
         }

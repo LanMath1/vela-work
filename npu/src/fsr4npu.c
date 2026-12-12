@@ -136,7 +136,7 @@ static int send_setup(fsr4npu* h) {
 }
 int fsr4npu_setup(fsr4npu* h, uint32_t nt, const fsr4npu_tensor* t, int use_efd) { return fsr4npu_setup_flags(h, nt, t, use_efd, 0); }
 int fsr4npu_setup_flags(fsr4npu* h, uint32_t nt, const fsr4npu_tensor* t, int use_efd, uint32_t extra_flags) {
-  h->xflags = extra_flags & F_REGDMA;
+  h->xflags = (h->xflags & F_FG_HIPRIO) | (extra_flags & (F_REGDMA | F_FG_HIPRIO));
   if (nt == 0 || nt > FSR4NPU_MAXT) return E_SIZE;
   for (uint32_t k = 0; k < h->nt; k++) { int dupd = 0; for (uint32_t j = 0; j < k; j++) dupd |= h->t[j].fd == h->t[k].fd; if (!dupd && h->t[k].fd >= 0) close(h->t[k].fd); }
   h->nt = nt; h->use_efd = use_efd; h->alloc_mode = 0;
@@ -151,7 +151,7 @@ int fsr4npu_setup_flags(fsr4npu* h, uint32_t nt, const fsr4npu_tensor* t, int us
   return r;
 }
 static int alloc_impl(fsr4npu* h, int use_efd, int* fd, uint64_t* total, uint64_t off[FSR4NPU_MAXT], uint32_t xf, uint64_t* in1, uint64_t* in2, uint64_t* out1) {
-  struct fsr4npu_msg m; msg_init(&m, M_ALLOC); m.flags |= xf; int fds[2], nfd = 0; h->use_efd = use_efd; h->alloc_mode = 1;
+  struct fsr4npu_msg m; msg_init(&m, M_ALLOC); m.flags |= xf | (h->xflags & F_FG_HIPRIO); int fds[2], nfd = 0; h->use_efd = use_efd; h->alloc_mode = 1;
   if (use_efd) { if (mk_efd(h)) return E_SYS; m.flags |= F_EFD; fds[0] = h->kick; fds[1] = h->done; nfd = 2; }
   int r = fsr4npu_raw_send(h, &m, fds, nfd); if (r) return r;
   int rf[FSR4NPU_MAXFD], rn = 0; r = fsr4npu_raw_recv(h, &m, rf, &rn, 5000); if (r) return r;
@@ -211,6 +211,17 @@ int fsr4npu_reconnect(fsr4npu* h, int timeout_ms) {
   int r = do_connect(h, timeout_ms, NULL); if (r) return r;
   if (h->alloc_mode) return E_STATE;
   return h->nt ? send_setup(h) : 0;
+}
+int fsr4npu_set_hiprio(fsr4npu* h, int on) {
+  if (!h) return E_STATE;
+  if (on) h->xflags |= F_FG_HIPRIO; else h->xflags &= ~F_FG_HIPRIO;
+  if (h->sock < 0) return S_OK;
+  struct fsr4npu_msg m; msg_init(&m, M_SET_PRIO); m.flags = on ? F_FG_HIPRIO : 0u;
+  int r = fsr4npu_raw_send(h, &m, NULL, 0); if (r) return r;
+  r = fsr4npu_raw_recv(h, &m, NULL, NULL, 250);
+  if (r == E_TIMEOUT) return S_OK; /* daemon may be busy or older version */
+  if (r) return r;
+  return m.type == M_DONE ? m.status : (m.type == M_ERROR ? m.status : S_OK);
 }
 void fsr4npu_set_verify(fsr4npu* h, int on) { h->verify = on ? 1u : 0u; }
 void fsr4npu_close(fsr4npu* h) {

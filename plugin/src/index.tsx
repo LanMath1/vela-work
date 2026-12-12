@@ -83,12 +83,13 @@ type NpuConflict = {
   detail: string;
   tokens: string[];
 };
-type SrModelId = "off" | "cunny" | "cunny_hq";
+type SrModelId = "off" | "enhance" | "cunny" | "cunny_hq";
 type SrResId = "game" | "480p" | "540p" | "600p" | "648p" | "720p" | "800p";
 type SrInResId = "auto" | "540p" | "600p" | "720p" | "800p" | "960p";
 type FgMultId = "auto" | 2 | 3 | 4;
 type FgQualityId = "ultra" | "quality" | "fast";
-type SrModelInfo = { id: "cunny" | "cunny_hq"; name: string; tag: string; ready: boolean };
+type FgLatencyId = "microlag" | "zerolag" | "buffered";
+type SrModelInfo = { id: "enhance" | "cunny" | "cunny_hq"; name: string; tag: string; ready: boolean };
 type NpuExtraState = {
   sr: SrModelId | "qsr" | "sesr" | "quality" | "ultra" | "performance";
   sr_res?: SrResId;
@@ -104,6 +105,9 @@ type NpuExtraState = {
   fg_quality?: FgQualityId;
   fg_quality_pinned?: boolean;
   fg_lowfps_guard?: boolean;
+  fg_anti_lag?: boolean;
+  fg_overlay?: number;
+  fg_latency?: FgLatencyId;
   fg_rife_ready?: boolean;
   fg_ultra_ready?: boolean;
   gs_fps_limit?: number;
@@ -204,8 +208,9 @@ const api = {
   setNpuExact: wrap<[appid: string, exact: boolean], { npuexact: number }>("set_npu_exact"),
   resetGame: wrap<[appid: string, launch: string | null], Switched>("reset_game"),
   setTargetOverride: wrap<[appid: string, exe: string | null, proxyDll: string | null, launch: string | null, resolution: string | null], { launch_options: string | null; resolution?: string | null; changed: boolean; reapplied: boolean }>("set_target_override"),
+  setNvidiaSpoof: wrap<[appid: string, mode: "auto" | "on" | "off"], { nvidia_spoof: "auto" | "on" | "off"; reapplied: boolean }>("set_nvidia_spoof"),
   applyNpuSr: wrap<[appid: string, mode: string | null, launch: string | null, res?: string | null, temporal?: boolean | null, sharp?: number | null, inRes?: SrInResId | null, edgeAa?: number | null], { launch_options: string | null; npu_extra: NpuExtraState; resolution?: string | null }>("apply_npu_sr"),
-  applyNpuFg: wrap<[appid: string, on: boolean, launch: string | null, mult?: FgMultId | null, cap?: number | null, quality?: FgQualityId | null, lowfpsGuard?: boolean | null, targetFps?: number | null], { launch_options: string | null; npu_extra: NpuExtraState }>("apply_npu_fg"),
+  applyNpuFg: wrap<[appid: string, on: boolean, launch: string | null, mult?: FgMultId | null, cap?: number | null, quality?: FgQualityId | null, lowfpsGuard?: boolean | null, targetFps?: number | null, antiLag?: boolean | null, overlay?: number | null, latency?: FgLatencyId | null], { launch_options: string | null; npu_extra: NpuExtraState }>("apply_npu_fg"),
   getSettings: wrap<[], UserSettings>("get_settings"),
   setLang: wrap<[code: LangPref], { lang: LangPref }>("set_lang"),
   setNpuPowerMode: wrap<[mode: NpuPowerMode, autoEco?: boolean | null], { npu_power_mode: NpuPowerMode; auto_eco_battery: boolean }>("set_npu_power_mode"),
@@ -244,7 +249,7 @@ const isShortcut = (appid: string) => Number(appid) >= 2 ** 31 || Number(appid) 
 // Short-lived cache of our own fire-and-forget SetAppLaunchOptions write so back-to-back mutations
 // (e.g. pickModel + toggleFg) never read a stale cached strLaunchOptions from SteamClient.
 const lastWrittenLaunch = new Map<string, { val: string; at: number }>();
-const LAUNCH_CACHE_MS = 2500;
+const LAUNCH_CACHE_MS = 5000;
 function setLaunchOptions(appid: string, o: string) {
   lastWrittenLaunch.set(appid, { val: o, at: Date.now() });
   if (isShortcut(appid)) SteamClient.Apps.SetShortcutLaunchOptions(Number(appid), o);
@@ -1213,10 +1218,10 @@ function Content() {
     if (typeof r.launch_options === "string" && r.launch_options !== launch) await setLaunch(r.launch_options);
     if (r.resolution) await setOverride(r.resolution);
   });
-  const toggleNpuFg = (fgOn: boolean, mult?: FgMultId, cap?: number, quality?: FgQualityId | null, lowfpsGuard?: boolean | null, targetFps?: number | null) => run(async () => {
+  const toggleNpuFg = (fgOn: boolean, mult?: FgMultId, cap?: number, quality?: FgQualityId | null, lowfpsGuard?: boolean | null, targetFps?: number | null, antiLag?: boolean | null, overlay?: number | null, latency?: FgLatencyId | null) => run(async () => {
     if (!game) return;
     const launch = await launchOptions(game.appid);
-    const r = await api.applyNpuFg(game.appid, fgOn, launch, mult ?? null, cap ?? null, quality ?? null, lowfpsGuard ?? null, targetFps ?? null);
+    const r = await api.applyNpuFg(game.appid, fgOn, launch, mult ?? null, cap ?? null, quality ?? null, lowfpsGuard ?? null, targetFps ?? null, antiLag ?? null, overlay ?? null, latency ?? null);
     if (typeof r.launch_options === "string" && r.launch_options !== launch) await setLaunch(r.launch_options);
   });
   const fixConflictTokens = (tokens: string[]) => run(async () => {
@@ -1231,6 +1236,10 @@ function Content() {
     const r = await api.setTargetOverride(game.appid, nextExe, nextProxy, launch, res);
     if (typeof r.launch_options === "string" && r.launch_options !== launch) await setLaunch(r.launch_options);
     if (r.resolution) await setOverride(r.resolution);
+  });
+  const updateNvidiaSpoof = (mode: "auto" | "on" | "off") => run(async () => {
+    if (!game) return;
+    await api.setNvidiaSpoof(game.appid, mode);
   });
 
   // ---- silent one-time fixes of what an older Vela left (run in useEffect, never during render) ----
@@ -1331,6 +1340,7 @@ function Content() {
     ];
     const hasConflict = allConflicts.length > 0 || launchWarnings.length > 0;
     const srModel: SrModelId = nx?.sr === "cunny_hq" ? "cunny_hq"
+      : nx?.sr === "enhance" ? "enhance"
       : nx?.sr && nx.sr !== "off" ? "cunny" : "off";
     const srRes: SrResId = (nx?.sr_res && nx.sr_res !== ("auto" as any)) ? nx.sr_res : "game";
     const srSurfCap = !!(ready && gs?.running && nx && srModel !== "off" && !srNeedsRestart && srTel && srTel.state === "surf_cap");
@@ -1359,9 +1369,11 @@ function Content() {
         srPillText = `${mName}${tag}`;
         srPillTone = kitNeedsRestart || status?.dot === YELLOW || status?.dot === RED ? "amber" : "green";
       } else if (nx && srModel !== "off") {
-        const srTitle = srModel === "cunny_hq" ? t("npu_extra.sr.cunnyHq") : srModel === "cunny" ? "CuNNy" : "QuickSRNet";
-        const srShort = srModel === "cunny_hq" ? "CuNNy HQ" : srModel === "cunny" ? "CuNNy" : "QSR";
-        const activeGraphShort = (srTel?.graph?.startsWith("cunny_8x32_") || srTel?.graph?.startsWith("cunny8x32_")) ? "CuNNy HQ"
+        const srTitle = srModel === "cunny_hq" ? t("npu_extra.sr.cunnyHq") : srModel === "enhance" ? t("npu_extra.sr.enhance") : srModel === "cunny" ? "CuNNy" : "QuickSRNet";
+        const srShort = srModel === "cunny_hq" ? "CuNNy HQ" : srModel === "enhance" ? t("npu_extra.sr.enhance") : srModel === "cunny" ? "CuNNy" : "QSR";
+        const activeGraphShort = srTel?.graph === "enhance_0ms" ? t("npu_extra.sr.enhance")
+          : srTel?.graph === "ewa_jinc2_0ms" ? "EWA 0ms"
+          : (srTel?.graph?.startsWith("cunny_8x32_") || srTel?.graph?.startsWith("cunny8x32_")) ? "CuNNy HQ"
           : (srTel?.graph?.startsWith("cunny_") || srTel?.graph?.startsWith("cunny4x32_")) ? "CuNNy"
           : srTel?.graph?.startsWith("qsr_") ? "QSR"
           : srTel?.graph?.startsWith("sesr_") ? "SESR" : srShort;
@@ -1575,8 +1587,9 @@ function Content() {
     const renderUniversalSr = (compact: boolean): ReactNode => {
       if (!nx) return null;
       const availModels: SrModelInfo[] = nx.sr_models && nx.sr_models.length > 0
-        ? nx.sr_models.filter((m): m is SrModelInfo => m.id === "cunny" || m.id === "cunny_hq")
+        ? nx.sr_models.filter((m): m is SrModelInfo => m.id === "enhance" || m.id === "cunny" || m.id === "cunny_hq")
         : [
+            { id: "enhance" as const, name: t("npu_extra.sr.enhance"), tag: t("npu_extra.sr.enhanceTag"), ready: !!nx.sr_layer },
             { id: "cunny" as const, name: "CuNNy", tag: t("npu_extra.sr.cunnyTag"), ready: !!nx.sr_cunny_ready },
             ...(nx.sr_cunny_hq_ready ? [{ id: "cunny_hq" as const, name: t("npu_extra.sr.cunnyHq"), tag: t("npu_extra.sr.cunnyHqTag"), ready: true }] : []),
           ];
@@ -1584,8 +1597,8 @@ function Content() {
         { id: "off", name: t("off_title"), tag: modelTag("off"), ok: true },
         ...availModels.map((m) => ({
           id: m.id as SrModelId,
-          name: m.id === "cunny_hq" ? t("npu_extra.sr.cunnyHq") : m.name,
-          tag: m.id === "cunny" ? t("npu_extra.sr.cunnyTag") : m.id === "cunny_hq" ? t("npu_extra.sr.cunnyHqTag") : m.tag,
+          name: m.id === "cunny_hq" ? t("npu_extra.sr.cunnyHq") : m.id === "enhance" ? t("npu_extra.sr.enhance") : m.name,
+          tag: m.id === "enhance" ? t("npu_extra.sr.enhanceTag") : m.id === "cunny" ? t("npu_extra.sr.cunnyTag") : m.id === "cunny_hq" ? t("npu_extra.sr.cunnyHqTag") : m.tag,
           ok: m.ready,
         })),
       ];
@@ -1669,7 +1682,7 @@ function Content() {
               </Focusable>
             </Focusable>
           )}
-          {srModel !== "off" && !nx.sr_temporal && (
+          {srModel !== "off" && srModel !== "enhance" && !nx.sr_temporal && (
             <Focusable style={{ display: "flex", flexDirection: "column", gap: 4 }} flow-children="column">
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "1px 2px 0" }}>
                 <span style={SECTION_LABEL}>{t("npu_extra.sr.edgeAa")}</span>
@@ -1689,7 +1702,7 @@ function Content() {
               </Focusable>
             </Focusable>
           )}
-          {srModel !== "off" && (
+          {srModel !== "off" && srModel !== "enhance" && (
             <Focusable style={{ display: "flex", flexDirection: "column", gap: 4 }} flow-children="column">
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "1px 2px 0" }}>
                 <span style={SECTION_LABEL}>{t("npu_extra.sr.inRes")}</span>
@@ -1753,7 +1766,7 @@ function Content() {
             </Focusable>
           ) : gs.running && srModel !== "off" && srTel?.state === "active" ? (
             <div style={{ ...HINT_LINE, color: "#6ee7b7", fontWeight: 500 }}>
-              ● {t("npu_extra.sr.active")} · {(srTel.graph?.startsWith("cunny_8x32_") || srTel.graph?.startsWith("cunny8x32_")) ? t("npu_extra.sr.cunnyHq") : (srTel.graph?.startsWith("cunny_") || srTel.graph?.startsWith("cunny4x32_")) ? "CuNNy" : srTel.graph?.startsWith("qsr_") ? "QuickSRNet" : srModel === "cunny_hq" ? t("npu_extra.sr.cunnyHq") : srModel === "cunny" ? "CuNNy" : "QuickSRNet"} · {srTel.inW}×{srTel.inH} → {srTel.outW}×{srTel.outH} · {srTel.npuMs.toFixed(1)} ms
+              ● {t("npu_extra.sr.active")} · {srTel.graph === "enhance_0ms" ? t("npu_extra.sr.enhance") : srTel.graph === "ewa_jinc2_0ms" ? "EWA 0ms" : (srTel.graph?.startsWith("cunny_8x32_") || srTel.graph?.startsWith("cunny8x32_")) ? t("npu_extra.sr.cunnyHq") : (srTel.graph?.startsWith("cunny_") || srTel.graph?.startsWith("cunny4x32_")) ? "CuNNy" : srTel.graph?.startsWith("qsr_") ? "QuickSRNet" : srModel === "cunny_hq" ? t("npu_extra.sr.cunnyHq") : srModel === "enhance" ? t("npu_extra.sr.enhance") : srModel === "cunny" ? "CuNNy" : "QuickSRNet"} · {srTel.inW}×{srTel.inH} → {srTel.outW}×{srTel.outH} · {srTel.npuMs.toFixed(1)} ms
             </div>
           ) : srModel !== "off" ? (
             <div style={HINT_LINE}>
@@ -1770,14 +1783,22 @@ function Content() {
       if (!tg || blocked) return null;
       const cands = tg.candidates ?? [];
       const hasDllChoices = !tg.static_fsr2 && (tg.proxy_options?.length ?? 0) > 1;
-      if (!cands.length && !hasDllChoices) return null;
-      const custom = !!(tg.exe_override || tg.proxy_override);
+      const hasSpoofChoice = !tg.static_fsr2;
+      if (!cands.length && !hasDllChoices && !hasSpoofChoice) return null;
+      const spoofMode: "auto" | "on" | "off" = tg.nvidia_spoof === "on" || tg.nvidia_spoof === "off" ? tg.nvidia_spoof : "auto";
+      const custom = !!(tg.exe_override || tg.proxy_override || spoofMode !== "auto");
       const exeShort = tg.exe ? (tg.exe.split("/").pop() ?? tg.exe) : t("target.none");
-      const summary = tg.static_fsr2 ? exeShort : `${exeShort} · ${tg.proxy_dll}`;
+      const spoofTag = spoofMode === "on" ? ` · NVIDIA ${t("target.spoofOn")}` : spoofMode === "off" ? ` · NVIDIA ${t("target.spoofOff")}` : "";
+      const summary = (tg.static_fsr2 ? exeShort : `${exeShort} · ${tg.proxy_dll}`) + spoofTag;
       const autoCand = cands.find((c) => c.auto);
       const dllChoices: { id: string | null; label: string }[] = [
         { id: null, label: `${t("pic.auto")} (dxgi.dll)` },
         ...(tg.proxy_options ?? []).filter((d) => d !== "dxgi.dll").map((d) => ({ id: d, label: d })),
+      ];
+      const spoofChoices: { id: "auto" | "on" | "off"; label: string }[] = [
+        { id: "auto", label: t("pic.auto") },
+        { id: "on", label: t("target.spoofOn") },
+        { id: "off", label: t("target.spoofOff") },
       ];
       const fmtSize = (sz: number) => sz >= 1024 * 1024 ? `${Math.round(sz / (1024 * 1024))} MB` : `${Math.max(1, Math.round(sz / 1024))} KB`;
       const locked = !!gs.running;
@@ -1873,6 +1894,32 @@ function Content() {
                       })}
                     </Focusable>
                   ))}
+                </Focusable>
+              )}
+              {hasSpoofChoice && (
+                <Focusable style={{ display: "flex", flexDirection: "column", gap: 4 }} flow-children="column">
+                  <div style={SECTION_LABEL}>{t("target.nvidiaSpoof")}</div>
+                  <Focusable style={{ display: "flex", gap: 5 }} flow-children="row">
+                    {spoofChoices.map((s) => {
+                      const lit = spoofMode === s.id;
+                      return (
+                        <VelaBtn
+                          key={s.id}
+                          variant="tile"
+                          active={lit}
+                          busy={busy}
+                          onClick={() => !lit && updateNvidiaSpoof(s.id)}
+                          style={{ padding: "6px 8px", flex: 1 }}
+                        >
+                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 4 }}>
+                            <span style={{ fontSize: 11, fontWeight: 700, color: "#fff", ...ELLIPSIS }}>{s.label}</span>
+                            {lit && <span style={{ fontSize: 10.5, fontWeight: 700, color: "#7dd3fc", flexShrink: 0 }}>✓</span>}
+                          </div>
+                        </VelaBtn>
+                      );
+                    })}
+                  </Focusable>
+                  <div style={{ fontSize: 10, color: "#94a3b8", lineHeight: 1.3 }}>{t("target.nvidiaSpoofHint")}</div>
                 </Focusable>
               )}
             </Focusable>
@@ -2104,6 +2151,9 @@ function Content() {
     const curMultNum = curMult === "auto" ? (fgTel?.mult && fgTel.mult >= 2 ? fgTel.mult : 2) : curMult;
     const curCap = nx.fg_cap ?? 0;
     const curTargetFps = nx.fg_target_fps ?? 0;
+    const curAntiLag = Boolean(nx.fg_anti_lag);
+    const curOverlay = nx.fg_overlay ?? 0;
+    const curLatency: FgLatencyId = nx.fg_latency === "zerolag" ? "zerolag" : nx.fg_latency === "buffered" ? "buffered" : "microlag";
     const curQual: FgQualityId = nx.fg_quality === "fast" ? "fast" : nx.fg_quality === "ultra" ? "ultra" : "quality";
     const capOpts: readonly number[] = [0, 30, 36, 40, 45, 60];
     const targetFpsOpts: readonly number[] = [0, 60, 90, 120, 144];
@@ -2112,6 +2162,11 @@ function Content() {
       ...(showUltra ? [{ id: "ultra" as const, title: t("npu_extra.fg.ultra"), note: t("npu_extra.fg.ultraNote") }] : []),
       { id: "quality", title: t("npu_extra.fg.quality"), note: t("npu_extra.fg.qualityNote") },
       { id: "fast", title: t("npu_extra.fg.fast"), note: t("npu_extra.fg.fastNote") },
+    ];
+    const latOpts: readonly { id: FgLatencyId; title: string; note: string }[] = [
+      { id: "microlag", title: t("npu_extra.fg.latMicrolag"), note: t("npu_extra.fg.latMicrolagNote") },
+      { id: "zerolag", title: t("npu_extra.fg.latZerolag"), note: t("npu_extra.fg.latZerolagNote") },
+      { id: "buffered", title: t("npu_extra.fg.latBuffered"), note: t("npu_extra.fg.latBufferedNote") },
     ];
     const multOpts: readonly { id: FgMultId; title: string; note: string }[] = [
       { id: "auto", title: t("npu_extra.fg.multAuto"), note: (nx.gs_refresh ?? 0) >= 120 ? t("npu_extra.fg.multAutoHz") : t("npu_extra.fg.multAutoNote") },
@@ -2184,6 +2239,29 @@ function Content() {
         )}
         {nx.fg && (
           <Focusable style={{ display: "flex", flexDirection: "column", gap: 4 }} flow-children="column">
+            <div style={SECTION_LABEL}>{t("npu_extra.fg.latLabel")}</div>
+            <Focusable style={{ display: "flex", gap: 4 }} flow-children="row">
+              {latOpts.map((l) => {
+                const lit = curLatency === l.id;
+                return (
+                  <VelaBtn key={l.id} variant="tile" active={lit} busy={busy}
+                    onClick={() => !lit && toggleNpuFg(true, curMult, curCap, curQual, nx.fg_lowfps_guard ?? true, curTargetFps, curAntiLag, curOverlay, l.id)}
+                    style={{ flex: 1, padding: "6px 7px" }}>
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 3 }}>
+                      <span style={{ fontSize: 11.5, fontWeight: 700, color: "#fff", ...ELLIPSIS }}>{l.title}</span>
+                      {lit && <span style={{ fontSize: 10.5, fontWeight: 700, color: "#7dd3fc", flexShrink: 0 }}>✓</span>}
+                    </div>
+                    <div style={{ fontSize: 9.5, color: lit ? "#e0f2fe" : "#94a3b8", marginTop: 1, lineHeight: 1.2, ...ELLIPSIS }}>
+                      {l.note}
+                    </div>
+                  </VelaBtn>
+                );
+              })}
+            </Focusable>
+          </Focusable>
+        )}
+        {nx.fg && (
+          <Focusable style={{ display: "flex", flexDirection: "column", gap: 4 }} flow-children="column">
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "1px 2px 0" }}>
               <span style={SECTION_LABEL}>{t("npu_extra.fg.baseCap")}</span>
               <span style={{ fontSize: 11, color: curCap > 0 ? "#7dd3fc" : "#94a3b8", fontWeight: curCap > 0 ? 600 : 400 }}>
@@ -2233,6 +2311,38 @@ function Content() {
               {t("npu_extra.fg.targetFpsHint")}
             </div>
           </Focusable>
+        )}
+        {nx.fg && (
+          <Focusable style={{ display: "flex", flexDirection: "column", gap: 4 }} flow-children="column">
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "1px 2px 0" }}>
+              <span style={SECTION_LABEL}>{t("npu_extra.fg.overlay")}</span>
+              <span style={{ fontSize: 11, color: curOverlay > 0 ? "#7dd3fc" : "#94a3b8", fontWeight: curOverlay > 0 ? 600 : 400 }}>
+                {curOverlay === 2 ? t("npu_extra.fg.overlayGraph") : curOverlay === 1 ? t("npu_extra.fg.overlayCompact") : t("npu_extra.fg.overlayOff")}
+              </span>
+            </div>
+            <Focusable style={{ display: "flex", gap: 3 }} flow-children="row">
+              {([0, 1, 2] as const).map((ov) => {
+                const lit = curOverlay === ov;
+                const lbl = ov === 2 ? t("npu_extra.fg.overlayGraph") : ov === 1 ? t("npu_extra.fg.overlayCompact") : t("npu_extra.fg.overlayOff");
+                return (
+                  <VelaBtn key={ov} variant="tile" active={lit} busy={busy}
+                    onClick={() => !lit && toggleNpuFg(true, curMult, curCap, curQual, nx.fg_lowfps_guard ?? true, curTargetFps, curAntiLag, ov)}
+                    style={{ flex: 1, padding: "6px 2px", textAlign: "center", fontSize: 11, fontWeight: lit ? 700 : 600, ...ELLIPSIS }}>
+                    {lbl}
+                  </VelaBtn>
+                );
+              })}
+            </Focusable>
+          </Focusable>
+        )}
+        {nx.fg && (
+          <VelaToggleRow
+            label={t("npu_extra.fg.antiLag")}
+            description={t("npu_extra.fg.antiLagDesc")}
+            checked={curAntiLag}
+            busy={busy}
+            onChange={(v: boolean) => toggleNpuFg(true, curMult, curCap, curQual, nx.fg_lowfps_guard ?? true, curTargetFps, v, curOverlay)}
+          />
         )}
         {fgSteamCap && (
           <div style={AMBER_PILL}>

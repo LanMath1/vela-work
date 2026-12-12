@@ -15,7 +15,8 @@ SPECS = [
     ("pack_rife",       "pack_rife_spv"),
     ("decode_mlfi_s1",  "decode_mlfi_s1_spv"),
     ("decode_mlfi_s3",  "decode_mlfi_s3_spv"),
-    ("decode_rife",     "decode_rife_spv"),
+    ("decode_rife",       "decode_rife_spv"),
+    ("decode_rife_hires", "decode_rife_hires_spv"),
     ("splat_flow",      "splat_flow_spv"),
     ("bridge_mlfi",     "kBridgeMlfiSpv"),
     ("bridge_gamemv",   "bridge_gamemv_spv"),
@@ -25,6 +26,8 @@ SPECS = [
     ("fg10_mv",         "fg10_mv_spv"),
     ("fg10_mv64",       "fg10_mv64_spv"),
     ("fg10_mv64_jfa",   "fg10_mv64_jfa_spv"),
+    ("edge_snap480",    "edge_snap480_spv"),
+    ("overlay_mini",    "overlay_mini_spv"),
 ]
 
 for name, sym in SPECS:

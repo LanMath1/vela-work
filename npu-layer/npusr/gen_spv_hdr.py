@@ -26,6 +26,7 @@ SPECS = [
     ("unpack_temporal_d2s3",  "kUnpackTemporalD2s3Spv"),
     ("temporal_resolve",      "kTemporalResolveSpv"),
     ("post_aa",               "kPostAaSpv"),
+    ("enhance_resolve",       "kEnhanceResolveSpv"),
 ]
 
 for name, sym in SPECS:

@@ -50,6 +50,8 @@ PROFILES = {
     # Dxgi=true kept although upstream's control_dx12.exe quirk turns spoofing off (dxgi_quirks.py): Control runs with
     # true today and is not tested on the console (lead 2026-11-09)
     # note (NOMSG 2026-11-11: no game-specific message in the plugin): the game's HDR on (shadows flicker 2-3 times less), no HUD line locks, dark tones in sqrt encoding
+    # God of War (DX11 DLSS-only game needs DXGI spoofing to unlock DLSS on Adreno/Turnip)
+    "1593500": {"name": "God of War", "ini": {("Spoofing", "Dxgi"): "true"}},
     "870780": {"name": "Control", "nolock": True, "env": ["OPTI_SGSR3_SQ=1"], "ini": {("Spoofing", "Dxgi"): "true"},
                "game_cfg": {"file": "renderer.ini",
                             "keys": {"m_eAllowHDR": 1, "m_iOutputResolutionX": 1920, "m_iOutputResolutionY": 1080,
@@ -132,6 +134,7 @@ PROFILES = {
 EXES = {
     "brightmemoryinfinite-win64-shipping.exe": "1178830",
     "control_dx12.exe": "870780", "control_dx11.exe": "870780",
+    "gow.exe": "1593500",
     "manorlords-win64-shipping.exe": "1363080",
     "re4.exe": "2050650",
     "ghostrunner-win64-shipping.exe": "1139900",

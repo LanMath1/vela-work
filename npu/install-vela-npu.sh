@@ -14,12 +14,12 @@
 set -u
 umask 022
 export LC_ALL=C
-VER=40
-# TAG: the release that carries vela-npu-sysext-40.raw (Vela 0.25.1; the image is attached to that release as an asset)
-TAG=v0.25.1
+VER=41
+# TAG: the release that carries vela-npu-sysext-41.raw (Vela 0.26.0; the image is attached to that release as an asset)
+TAG=v0.26.0
 BASE_URL="https://github.com/zrprod9-cmyk/vela/releases/download/$TAG"
 IMAGE=vela-npu-sysext-$VER.raw
-IMAGE_SHA256=05834af383aeef5b697af795d7634755718bbe730e79e959b0e7cd6378d89a8c
+IMAGE_SHA256=1b79b363ab48acecac5ccd410cc5dd3c93947206b6390aaec4012f940200ca91
 EXT=/var/lib/extensions
 QDIR=/var/lib/extensions/armada-vela-npu-qnn
 # One daemon serves all graphs (one cDSP session). The graphs are loaded on first use, so the check below loads each one in turn.
@@ -124,7 +124,7 @@ say "== Vela NPU package $VER installer"
 DRY=${VELA_NPU_DRY:-0}   # 1 = test of steps 1-3 only (no root, nothing installed; VELA_NPU_PART = a dsp image file)
 [ $DRY = 1 ] && { ID=armada; VERSION_ID=44; } || . /etc/os-release
 [ $DRY = 1 ] || [ "$(id -u)" = 0 ] || fail "run it with sudo (it asks for your password once)"
-[ "${ID:-}" = armada ] || fail "this is for armadaOS (found ID=${ID:-?})"
+case "${ID:-}" in armada*) ;; *) case "${ID_LIKE:-}" in *armada*) ;; *) fail "this is for armadaOS (found ID=${ID:-?})" ;; esac ;; esac
 [ $DRY = 1 ] || [ "$(uname -m)" = aarch64 ] || fail "this is for ARM64 devices"
 # the chip, from the kernel's device tree (VELA_NPU_COMPATIBLE: a stand-in file for the dry run)
 DT=/proc/device-tree/compatible; [ $DRY = 1 ] && DT=${VELA_NPU_COMPATIBLE:-}
@@ -270,7 +270,11 @@ if [ -d /etc/sudoers.d ] && command -v visudo >/dev/null 2>&1; then
   fi
 fi
 systemctl daemon-reload
-systemctl enable $UNIT vela-npu-boot.service >/dev/null 2>&1 || fail "systemctl enable failed"
+systemctl enable vela-npu-boot.service >/dev/null 2>&1 || {
+  mkdir -p /etc/systemd/system/multi-user.target.wants &&
+  ln -sf /etc/systemd/system/vela-npu-boot.service /etc/systemd/system/multi-user.target.wants/vela-npu-boot.service
+} || fail "systemctl enable failed"
+systemctl enable $UNIT >/dev/null 2>&1 || true
 systemctl restart vela-npu-setup.service || fail "vela-npu-setup.service failed (journalctl -u vela-npu-setup)"
 # The daemon checks its graphs when it starts; when both graph sets give wrong results it ends with exit code 4 ("FAIL graph set: NONE")
 # and does not come back: a unit whose NPU computes wrongly. That is not an install error: Vela runs FSR 4 on the GPU there.
@@ -344,7 +348,7 @@ $g FAILED ${h:-none}"; fi
   if mkdir -p "$(dirname "$ANF_FILE")" 2>/dev/null && printf '%s\n' "$ANF_TXT" > "$ANF_FILE" 2>/dev/null; then chown "$USER_NAME" "$(dirname "$ANF_FILE")" "$ANF_FILE" 2>/dev/null || true; fi
 else say "  ANF graphs are not checked on $CHIP (Adreno Neural Fusion runs on the Snapdragon 8 Gen 2 and 8 Gen 3 only for now)"; fi
 say "  Universal NPU Upscaler & AMD FSR 4.0.2 ML FrameGen graphs (on-demand QNN HTP)"
-for g in cunny_m2x_540_d2s2 cunny_m2x_360_d2s2 cunny_m15x_720_d2s3 cunny_m2x_720_d2s2 cunny_m2x_800_d2s2 cunny_4x32_540_d2s2 cunny_8x32_540_d2s2 cunny4x32_m2x_600_d2s2 cunny8x32_m2x_600_d2s2 cunny4x32_m15x_800_d2s3 cunny8x32_m15x_800_d2s3 cunny4x32_m2x_720_d2s2 cunny8x32_m2x_720_d2s2 cunny4x32_m15x_720_d2s3 cunny8x32_m15x_720_d2s3 cunny_m15x_960_1712_d2s3 qsr_m2x_540_d2s2 qsr_m2x_360_d2s2 qsr_m15x_720_v2 sesr_m11_540_d2s2_fast mlfi_s3_320 mlfi_fused_320_w8a8 mlfi_fg2_192_s160_3lvl_u8 rife425_lite_288x160_pyr_gs16_b34 rife415_lite_288x160_pyr_gs16_b23 rife415_lite_256x160_pyr_gs16_b23 rife415_lite_224x128_pyr_gs16_b23; do s=fsr4npud_$g
+for g in cunny_m2x_540_d2s2 cunny_m2x_360_d2s2 cunny_m15x_720_d2s3 cunny_m2x_720_d2s2 cunny_m2x_800_d2s2 cunny_4x32_540_d2s2 cunny_8x32_540_d2s2 cunny4x32_m2x_600_d2s2 cunny8x32_m2x_600_d2s2 cunny4x32_m15x_800_d2s3 cunny8x32_m15x_800_d2s3 cunny4x32_m2x_720_d2s2 cunny8x32_m2x_720_d2s2 cunny4x32_m15x_720_d2s3 cunny8x32_m15x_720_d2s3 cunny_m15x_960_1712_d2s3 qsr_m2x_540_d2s2 qsr_m2x_360_d2s2 qsr_m15x_720_v2 sesr_m11_540_d2s2_fast mlfi_s3_320 mlfi_fused_320_w8a8 mlfi_fg2_192_s160_3lvl_u8 rife425_lite_288x160_pyr_gs16_b34 rife415_lite_288x160_pyr_gs16_b23 rife415_lite_256x160_pyr_gs16_b23 rife415_lite_224x128_pyr_gs16_b23 rife415_lite_448x256_pyr_gs16_b23 rife415_lite_576x320_pyr_gs16_b23; do s=fsr4npud_$g
   [ -e "/usr/lib64/vela-npu/$g.bin" ] || [ -e "/usr/lib64/vela-npu/v79/$g.bin" ] || [ -e "/usr/lib64/vela-npu/v81/$g.bin" ] || [ -e "/usr/lib64/vela-npu/packs/sr.wpack" ] || [ -e "/usr/lib64/vela-npu/packs/fg.wpack" ] || continue
   ok=0; tries=0; o=""
   while [ $tries -lt 3 ]; do tries=$((tries + 1))
@@ -359,7 +363,7 @@ for g in cunny_m2x_540_d2s2 cunny_m2x_360_d2s2 cunny_m15x_720_d2s3 cunny_m2x_720
   else
     reason=$(echo "$o" | grep -m1 "^FAIL" || echo "$o" | tail -n 1)
     jlog=$(journalctl -b -u "$UNIT" --no-pager -n 15 2>/dev/null | grep -E "rc 0x|FAIL|failed|timeout|timed out" | tail -n 1 | sed 's/.*fsr4npud\[[0-9]*\]: *//')
-    if { [ "$g" = "mlfi_fused_320_w8a8" ] || [ "$g" = "mlfi_fg2_192_s160_3lvl_u8" ] || [ "$g" = "rife425_lite_288x160_pyr_gs16_b34" ] || [ "$g" = "rife415_lite_288x160_pyr_gs16_b23" ] || [ "$g" = "rife415_lite_256x160_pyr_gs16_b23" ] || [ "$g" = "rife415_lite_224x128_pyr_gs16_b23" ]; } && { [ "$CHIP" = SM8750 ] || [ "$CHIP" = SM8850 ]; }; then
+    if { [ "$g" = "mlfi_fused_320_w8a8" ] || [ "$g" = "mlfi_fg2_192_s160_3lvl_u8" ] || [ "$g" = "rife425_lite_288x160_pyr_gs16_b34" ] || [ "$g" = "rife415_lite_288x160_pyr_gs16_b23" ] || [ "$g" = "rife415_lite_256x160_pyr_gs16_b23" ] || [ "$g" = "rife415_lite_224x128_pyr_gs16_b23" ] || [ "$g" = "rife415_lite_448x256_pyr_gs16_b23" ] || [ "$g" = "rife415_lite_576x320_pyr_gs16_b23" ]; } && { [ "$CHIP" = SM8750 ] || [ "$CHIP" = SM8850 ]; }; then
       say "  WARN $g (optional optical-flow FG skipped on experimental $CHIP; service $up${reason:+: $reason})"
       [ -n "$jlog" ] && say "       daemon log: $jlog"
     else

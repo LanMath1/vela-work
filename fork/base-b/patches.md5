@@ -72,3 +72,6 @@ bfd1157cb0f0f3f53bdaf8428d412990 *0070-Vulkan-skip-the-menu-swapchain-without-a-
 7c22bab113c8252f029b9280e66909ed *0071-D3D12-skip-12on7-shim-and-rehook-unloaded-d3d12-RDR2.patch
 12d2d82d921f4c8f6137ed6f8442664d *0072-base-b-sync-v0.22-v0.23-fork-changes-VelaVkPipeCache.patch
 67fa96f25e55892fd47758b5ba37d00c *0073-v0.24-Streamline-DLSS-G-guard-TU100-NoFG-DXGI-spoof-.patch
+366c89b60618f6c1ebe67935f53304ac *0074-v0.26-guard-ForceXeLL-Halo-DX12-FeatureProvider-and-.patch
+b9c459403718a5c2a45d7b72d6cc76ba *0075-v0.26-fix-FSR4-dynamic-res-resource-size-and-defer-r.patch
+96259d149b6c0ef1dd6da2eae7f7061a *0076-v0.26-fallback-to-amd_fidelityfx_dx12.dll-when-modul.patch

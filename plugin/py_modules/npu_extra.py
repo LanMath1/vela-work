@@ -62,9 +62,9 @@ SR_GRAPHS = SR_CUNNY_GRAPHS + ("qsr_m2x_540_d2s2.bin", "qsr_m2x_360_d2s2.bin", "
 SR_SOCKETS = SR_CUNNY_SOCKETS + ("fsr4npud_qsr_m2x_540_d2s2", "fsr4npud_qsr_m2x_360_d2s2", "fsr4npud_qsr_m2x_540_qat", "fsr4npud_qsr_m2x_360_qat", "fsr4npud_qsr_m15x_720_v2", "fsr4npud_qsr_m15x_720")
 SR_ULTRA_GRAPHS = ("sesr_m11_540_d2s2_fast.bin", "sesr_xl_540_aimet_c64.bin", "sesr_xl_540.bin", "qsr_l2x_360_qat.bin")
 SR_ULTRA_SOCKETS = ("fsr4npud_sesr_m11_540_d2s2_fast", "fsr4npud_sesr_xl_540_aimet_c64", "fsr4npud_sesr_xl_540", "fsr4npud_qsr_l2x_360_qat")
-SR_MODELS = ("off", "cunny", "cunny_hq")
+SR_MODELS = ("off", "enhance", "cunny", "cunny_hq")
 SR_LEGACY_MODES = ("off", "quality", "ultra", "performance", "sesr", "qsr")
-SR_MODES = ("off", "cunny", "cunny_hq", "qsr", "sesr", "quality", "ultra", "performance")
+SR_MODES = ("off", "enhance", "cunny", "cunny_hq", "qsr", "sesr", "quality", "ultra", "performance")
 SR_SHARP_LEVELS = (0, 1, 2, 3)
 SR_SHARP_DEFAULT = 0
 SR_EDGE_AA_LEVELS = (0, 1, 2)
@@ -157,6 +157,44 @@ def normalize_fg_target_fps(val):
     return t if t in FG_TARGET_FPS else 0
 
 
+def normalize_fg_overlay(val):
+    """Normalize FrameGen mini-overlay mode (0=Off, 1=Compact, 2=Graph)."""
+    if val is None or isinstance(val, bool):
+        return 0
+    if isinstance(val, str):
+        s = val.strip().lower()
+        if s in ("off", "none", "0", ""):
+            return 0
+        if s in ("compact", "pill", "1"):
+            return 1
+        if s in ("graph", "full", "2"):
+            return 2
+        return 0
+    try:
+        v = int(val)
+    except (TypeError, ValueError):
+        return 0
+    return v if v in FG_OVERLAY_MODES else (2 if v >= 2 else 0)
+
+
+def normalize_fg_latency(val):
+    """Normalize FrameGen latency pacing mode ('microlag'=~8ms default, 'zerolag'=0ms extrap, 'buffered'=1F smooth)."""
+    if val is None or isinstance(val, bool):
+        return FG_LATENCY_DEFAULT
+    if isinstance(val, int):
+        if val == 1:
+            return "zerolag"
+        if val == 2:
+            return "buffered"
+        return FG_LATENCY_DEFAULT
+    s = str(val).strip().lower()
+    if s in ("zerolag", "zero", "0ms", "1"):
+        return "zerolag"
+    if s in ("buffered", "1f", "classic", "2"):
+        return "buffered"
+    return FG_LATENCY_DEFAULT
+
+
 def normalize_sr_state(sr, sr_res=None):
     """Normalize legacy modes (qsr/performance/quality/ultra/sesr) into (model, sr_res). Default sr_res='game' (do not alter Steam resolution)."""
     raw = str(sr or "off").strip().lower()
@@ -225,11 +263,15 @@ FG_LIB = "libVkLayer_VELA_npufg.so"
 FG_MANIFEST = "VkLayer_VELA_npufg.json"
 FG_INSTALLED_MANIFEST = "VkLayer_VELA_npu_30_fg.json"
 FG_GRAPHS = ("mlfi_s1.bin", "mlfi_s3.bin")
-FG_ULTRA_GRAPHS = (
+FG_HIRES_ULTRA_GRAPHS = (
+    "rife415_lite_576x320_pyr_gs16_b23.bin",
+    "rife415_lite_448x256_pyr_gs16_b23.bin",
+)
+FG_ULTRA_GRAPHS = FG_HIRES_ULTRA_GRAPHS + (
     "rife425_lite_320_pyr_gs16_b34.bin",
     "rife425_lite_320_pyr_gs16.bin",
 )
-FG_RIFE_GRAPHS = (
+FG_RIFE_GRAPHS = FG_HIRES_ULTRA_GRAPHS + (
     "rife425_lite_320_pyr_gs16_b34.bin",
     "rife425_lite_320_pyr_gs16.bin",
     "rife415_lite_288x160_pyr_gs16_b23.bin",
@@ -250,11 +292,15 @@ FG_FUSED_GRAPHS = FG_RIFE_GRAPHS + (
 )
 FG_FAST_GRAPHS = ("mlfi_fused.bin", "mlfi_s3_320.bin")
 FG_SOCKETS = ("fsr4npud_mlfi_s1", "fsr4npud_mlfi_s3")
-FG_ULTRA_SOCKETS = (
+FG_HIRES_ULTRA_SOCKETS = (
+    "fsr4npud_rife415_lite_576x320_pyr_gs16_b23",
+    "fsr4npud_rife415_lite_448x256_pyr_gs16_b23",
+)
+FG_ULTRA_SOCKETS = FG_HIRES_ULTRA_SOCKETS + (
     "fsr4npud_rife425_lite_320_pyr_gs16_b34",
     "fsr4npud_rife425_lite_320_pyr_gs16",
 )
-FG_RIFE_SOCKETS = (
+FG_RIFE_SOCKETS = FG_HIRES_ULTRA_SOCKETS + (
     "fsr4npud_rife425_lite_320_pyr_gs16_b34",
     "fsr4npud_rife425_lite_320_pyr_gs16",
     "fsr4npud_rife415_lite_288x160_pyr_gs16_b23",
@@ -280,6 +326,9 @@ FG_QUALITY_DEFAULT = "quality"
 FG_MULTS = ("auto", 2, 3, 4)
 FG_CAPS = (0, 30, 36, 40, 45, 60)
 FG_TARGET_FPS = (0, 60, 90, 120, 144)
+FG_OVERLAY_MODES = (0, 1, 2)
+FG_LATENCY_MODES = ("microlag", "zerolag", "buffered")
+FG_LATENCY_DEFAULT = "microlag"
 LEGACY_FG_LATENCY_TOKENS = (
     "VKD3D_SWAPCHAIN_LATENCY_FRAMES=1",
     "DXVK_MAX_FRAME_LATENCY=1",
@@ -304,7 +353,7 @@ def _env_matches_appid(env, appid):
 
 def running_layer_state(appid, proc="/proc", check_maps=True):
     """Inspect /proc/<pid>/environ (and optionally /proc/<pid>/maps) of running processes for `appid` to see whether the FG / SR Vulkan layers are attached."""
-    out = {"fg_loaded": False, "fg_live": False, "sr_mode": "off", "sr_live": False, "sr_standby": False, "pid": None}
+    out = {"fg_loaded": False, "fg_live": False, "fg_anti_lag_loaded": False, "sr_mode": "off", "sr_live": False, "sr_standby": False, "pid": None}
     try:
         pids = [p for p in os.listdir(proc) if p.isdigit()]
     except OSError:
@@ -323,7 +372,7 @@ def running_layer_state(appid, proc="/proc", check_maps=True):
                 k, _, v = item.partition(b"=")
                 ks = k.decode("utf-8", "ignore")
                 if ks in ("STEAM_COMPAT_APP_ID", "SteamAppId", "SteamGameId", "STEAM_COMPAT_DATA_PATH",
-                          "VELA_NPUFG", "DISABLE_VELA_NPUFG", "VELA_NPUFG_LIVE_FILE",
+                          "VELA_NPUFG", "DISABLE_VELA_NPUFG", "VELA_NPUFG_LIVE_FILE", "VELA_ANTI_LAG",
                           "VELA_NPUSR", "DISABLE_VELA_NPUSR", "VELA_NPUSR_15X", "VELA_NPUSR_ULTRA",
                           "VELA_NPUSR_MODEL", "VELA_NPUSR_RES", "VELA_NPUSR_LIVE_FILE"):
                     env[ks] = v.decode("utf-8", "ignore")
@@ -335,6 +384,8 @@ def running_layer_state(appid, proc="/proc", check_maps=True):
             out["fg_loaded"] = True
             if env.get("VELA_NPUFG_LIVE_FILE"):
                 out["fg_live"] = True
+            if env.get("VELA_ANTI_LAG") == "1":
+                out["fg_anti_lag_loaded"] = True
         if env.get("DISABLE_VELA_NPUSR") != "1":
             if env.get("VELA_NPUSR") == "1":
                 if env.get("VELA_NPUSR_MODEL"):
@@ -634,8 +685,9 @@ class NpuExtra:
         return self._chip_ok() and self._svc_ok() and self.sr_layer_found() and self.sr_ultra_installed()
 
     def sr_models(self):
-        """Return list of Universal NPU SR neural models available for selection on this device."""
+        """Return list of Universal NPU SR / Enhance models available for selection on this device."""
         models = [
+            {"id": "enhance", "name": "Enhance", "tag": "0 ms NPU · Crisp AA", "ready": self.sr_layer_found()},
             {"id": "cunny", "name": "CuNNy", "tag": "Recommended · ~1.7 ms", "ready": self.sr_cunny_ready()},
         ]
         if self.sr_cunny_hq_installed():
@@ -655,13 +707,18 @@ class NpuExtra:
         )
 
     def fg_ultra_ready(self):
-        """True on v79/v81 chips when the 320p RIFE graph/socket is available (keeps v73 UI uncluttered)."""
-        graphs = self.chip.get("npu_graphs") if isinstance(self.chip, dict) else None
-        if graphs not in ("v79", "v81"):
-            return False
+        """True when High-Res Ultra RIFE (576x320 / 448x256, Pkg 41+) is available on any supported chip,
+        or legacy 320p RIFE on v79/v81."""
         if not (self._chip_ok() and self._svc_ok() and self.fg_layer_found()):
             return False
         socks = self._socks()
+        if any(s in socks for s in FG_HIRES_ULTRA_SOCKETS):
+            return True
+        if any(os.path.isfile(os.path.join(d, g)) for d in self._graph_dirs() for g in FG_HIRES_ULTRA_GRAPHS):
+            return True
+        graphs = self.chip.get("npu_graphs") if isinstance(self.chip, dict) else None
+        if graphs not in ("v79", "v81"):
+            return False
         if any(s in socks for s in FG_ULTRA_SOCKETS):
             return True
         return any(os.path.isfile(os.path.join(d, g)) for d in self._graph_dirs() for g in FG_ULTRA_GRAPHS)
@@ -693,13 +750,15 @@ class NpuExtra:
         except (OSError, ValueError, TypeError):
             return None
 
-    def write_live_fg(self, appid, on, mult=2, cap=0, quality=FG_QUALITY_DEFAULT, lowfps_guard=True, target_fps=0):
+    def write_live_fg(self, appid, on, mult=2, cap=0, quality=FG_QUALITY_DEFAULT, lowfps_guard=True, target_fps=0, overlay=0, latency=FG_LATENCY_DEFAULT):
         path = self.live_fg_path(appid)
         m = normalize_fg_mult(mult)
         c = normalize_fg_cap(cap)
         q = normalize_fg_quality(quality)
         lfg = 1 if (lowfps_guard is None or bool(lowfps_guard)) else 0
         tfps = normalize_fg_target_fps(target_fps)
+        ov = normalize_fg_overlay(overlay)
+        lat = normalize_fg_latency(latency)
         if tfps > 0 and c > 0:
             c = 0
         try:
@@ -713,6 +772,8 @@ class NpuExtra:
                     f.write(f"fg_quality={q}\n")
                     f.write(f"lowfps_guard={lfg}\n")
                     f.write(f"target_fps={tfps}\n")
+                    f.write(f"overlay={ov}\n")
+                    f.write(f"fg_latency={lat}\n")
             os.replace(tmp, path)
             return True
         except OSError as e:
@@ -757,6 +818,8 @@ class NpuExtra:
                         normalize_fg_quality(st.get("fg_quality")),
                         lowfps_guard=st.get("fg_lowfps_guard", True),
                         target_fps=normalize_fg_target_fps(st.get("fg_target_fps")),
+                        overlay=normalize_fg_overlay(st.get("fg_overlay")),
+                        latency=normalize_fg_latency(st.get("fg_latency")),
                     ):
                         did = True
             sr_m, sr_r = normalize_sr_state(st.get("sr", "off"), st.get("sr_res"))
@@ -872,7 +935,7 @@ class NpuExtra:
 
     def tokens_for(self, sr, fg, appid=None, fg_mult=2, sr_res="auto", sr_sharp=SR_SHARP_DEFAULT,
                    fg_quality=FG_QUALITY_DEFAULT, sr_in_res=SR_IN_RES_DEFAULT, fg_target_fps=0,
-                   sr_edge_aa=SR_EDGE_AA_DEFAULT):
+                   sr_edge_aa=SR_EDGE_AA_DEFAULT, fg_anti_lag=False, fg_overlay=0, fg_latency=FG_LATENCY_DEFAULT):
         out = []
         sr_m, sr_r = normalize_sr_state(sr, sr_res)
         sh = normalize_sr_sharp(sr_sharp)
@@ -880,6 +943,8 @@ class NpuExtra:
         ir = normalize_sr_in_res(sr_in_res)
         fq = normalize_fg_quality(fg_quality)
         tfps = normalize_fg_target_fps(fg_target_fps)
+        ov = normalize_fg_overlay(fg_overlay)
+        fl = normalize_fg_latency(fg_latency)
         if sr_m != "off":
             out.extend([
                 "ENABLE_GAMESCOPE_WSI=1",
@@ -913,6 +978,12 @@ class NpuExtra:
                 out.append(f"VELA_NPUFG_MULT={m}")
             if tfps > 0:
                 out.append(f"VELA_NPUFG_TARGET_FPS={tfps}")
+            if bool(fg_anti_lag):
+                out.append("VELA_ANTI_LAG=1")
+            if ov > 0:
+                out.append(f"VELA_NPUFG_OVERLAY={ov}")
+            if fl != FG_LATENCY_DEFAULT:
+                out.append(f"VELA_FG_LATENCY={fl}")
             if appid is not None:
                 out.append(f"VELA_NPUFG_LIVE_FILE={self.live_fg_path(appid)}")
                 out.append(f"VELA_NPUFG_LOG_FILE={os.path.join(self._live_dir, f'npufg-{appid}.log')}")
@@ -977,7 +1048,7 @@ class NpuExtra:
     def apply(self, appid, launch_options, sr=None, fg=None, fg_mult=None, fg_cap=None,
               sr_res=None, sr_temporal=None, sr_sharp=None, fg_quality=None,
               sr_in_res=None, fg_lowfps_guard=None, npu_upscaler_active=False, fg_target_fps=None,
-              sr_edge_aa=None):
+              sr_edge_aa=None, fg_anti_lag=None, fg_overlay=None, fg_latency=None):
         """Update per-game Universal NPU Upscaler (sr, sr_res, sr_temporal, sr_sharp=0..3, sr_edge_aa=0..2, sr_in_res) and/or NPU FrameGen (fg, fg_mult=auto|2|3|4, fg_cap=0|30|36|40|45|60, fg_quality=ultra|quality|fast, fg_lowfps_guard=bool, fg_target_fps=0|60|90|120|144)."""
         appid = str(appid)
         st = self.read(appid) or {}
@@ -1052,6 +1123,31 @@ class NpuExtra:
             new_fg_quality = normalize_fg_quality(st.get("fg_quality"))
         cur_lfg = bool(st.get("fg_lowfps_guard", True))
         new_lfg = cur_lfg if fg_lowfps_guard is None else bool(fg_lowfps_guard)
+        cur_al = bool(st.get("fg_anti_lag", False))
+        new_al = cur_al if fg_anti_lag is None else bool(fg_anti_lag)
+        if fg_overlay is not None:
+            if isinstance(fg_overlay, bool):
+                raise ValueError(f"unknown npu_fg overlay {fg_overlay}")
+            if isinstance(fg_overlay, str):
+                if fg_overlay.strip().lower() not in ("off", "none", "0", "compact", "pill", "1", "graph", "full", "2"):
+                    raise ValueError(f"unknown npu_fg overlay {fg_overlay}")
+            else:
+                try:
+                    ov_i = int(fg_overlay)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"unknown npu_fg overlay {fg_overlay}") from exc
+                if ov_i not in FG_OVERLAY_MODES:
+                    raise ValueError(f"unknown npu_fg overlay {fg_overlay}")
+        new_ov = normalize_fg_overlay(st.get("fg_overlay")) if fg_overlay is None else normalize_fg_overlay(fg_overlay)
+        if fg_latency is not None:
+            if isinstance(fg_latency, bool):
+                raise ValueError(f"unknown npu_fg latency {fg_latency}")
+            if isinstance(fg_latency, int):
+                if fg_latency not in (0, 1, 2):
+                    raise ValueError(f"unknown npu_fg latency {fg_latency}")
+            elif str(fg_latency).strip().lower() not in ("microlag", "micro", "0", "zerolag", "zero", "0ms", "1", "buffered", "1f", "classic", "2"):
+                raise ValueError(f"unknown npu_fg latency {fg_latency}")
+        new_lat = normalize_fg_latency(st.get("fg_latency")) if fg_latency is None else normalize_fg_latency(fg_latency)
         if new_sr != "off" and not self.sr_layer_found():
             raise RuntimeError(f"plugin files assets/npu ({SR_LIB}, {SR_MANIFEST}) are missing")
         if new_fg and not self.fg_layer_found():
@@ -1059,8 +1155,12 @@ class NpuExtra:
 
         # Always update the live control files so a running game reacts immediately
         if (fg is not None or fg_mult is not None or fg_cap is not None or fg_quality is not None
-                or fg_lowfps_guard is not None or fg_target_fps is not None):
-            self.write_live_fg(appid, new_fg, new_mult, new_cap, new_fg_quality, lowfps_guard=new_lfg, target_fps=new_tfps)
+                or fg_lowfps_guard is not None or fg_target_fps is not None or fg_overlay is not None
+                or fg_latency is not None):
+            self.write_live_fg(
+                appid, new_fg, new_mult, new_cap, new_fg_quality,
+                lowfps_guard=new_lfg, target_fps=new_tfps, overlay=new_ov, latency=new_lat,
+            )
         if sr is not None or sr_res is not None or sr_temporal is not None or sr_sharp is not None or sr_in_res is not None or sr_edge_aa is not None:
             self.write_live_sr(appid, new_sr, new_res, new_temporal, new_sharp, in_res=new_in_res, edge_aa=new_edge_aa)
 
@@ -1068,6 +1168,7 @@ class NpuExtra:
             new_sr, new_fg, appid=appid, fg_mult=new_mult, sr_res=new_res,
             sr_sharp=new_sharp, fg_quality=new_fg_quality, sr_in_res=new_in_res,
             fg_target_fps=new_tfps, sr_edge_aa=new_edge_aa,
+            fg_anti_lag=new_al, fg_overlay=new_ov, fg_latency=new_lat,
         )
         had = bool(st.get("tokens"))
         if not tokens:
@@ -1108,6 +1209,9 @@ class NpuExtra:
             "fg_quality": new_fg_quality,
             "fg_quality_pinned": pinned,
             "fg_lowfps_guard": new_lfg,
+            "fg_anti_lag": new_al,
+            "fg_overlay": new_ov,
+            "fg_latency": new_lat,
             "tokens": tokens,
             "added": rec,
             "launch_set": new,
@@ -1160,8 +1264,15 @@ class NpuExtra:
         rt = self._running_state(appid, running)
         fg_live = bool(rt["fg_live"])
         fg_loaded = bool(rt["fg_loaded"])
+        fg_anti_lag = bool(st.get("fg_anti_lag", False))
+        fg_overlay = normalize_fg_overlay(st.get("fg_overlay"))
+        fg_latency = normalize_fg_latency(st.get("fg_latency"))
         fg_running = bool(running and ((fg_live and fg) or (fg_loaded and not fg_live)))
-        fg_needs_restart = bool(running and ((fg and not fg_loaded) or (not fg and fg_loaded and not fg_live)))
+        fg_needs_restart = bool(running and (
+            (fg and not fg_loaded)
+            or (not fg and fg_loaded and not fg_live)
+            or (fg and fg_loaded and bool(fg_anti_lag) != bool(rt.get("fg_anti_lag_loaded")))
+        ))
         sr_live = bool(rt.get("sr_live"))
         sr_standby = bool(rt.get("sr_standby"))
         sr_loaded = rt["sr_mode"] if running else "off"
@@ -1187,6 +1298,22 @@ class NpuExtra:
         lo_check = launch_options if isinstance(launch_options, str) else st.get("launch_set")
         conflicts = detect_conflicts(lo_check, sr=sr, fg=fg, home=self.home)
         gs_fps, gs_refresh = read_gamescope_limits() if (fg and running) else (0, 0)
+        if fg and gs_fps > 0:
+            mult_num = 2 if fg_mult == "auto" else int(fg_mult or 2)
+            over_cap = (fg_cap > 0 and fg_cap * mult_num > gs_fps + 5)
+            over_tfps = (fg_target_fps > 0 and fg_target_fps > gs_fps + 5)
+            low_gs = (mult_num >= 3 and gs_fps <= 60)
+            if over_cap or over_tfps or low_gs:
+                conflicts.append({
+                    "id": "gamescope_fps_cap",
+                    "scope": "fg",
+                    "title": f"Gamescope {gs_fps} FPS limit",
+                    "detail": (
+                        f"Steam frame rate limit ({gs_fps} FPS) caps FrameGen output below {mult_num}x pacing "
+                        "and adds queue latency. Set Steam Frame Limit to Off or 120 FPS (use Vela Base FPS Cap instead)."
+                    ),
+                    "tokens": [],
+                })
         return {
             "sr": sr,
             "sr_res": sr_res,
@@ -1202,6 +1329,9 @@ class NpuExtra:
             "fg_quality": normalize_fg_quality(st.get("fg_quality")),
             "fg_quality_pinned": bool(st.get("fg_quality_pinned")),
             "fg_lowfps_guard": bool(st.get("fg_lowfps_guard", True)),
+            "fg_anti_lag": fg_anti_lag,
+            "fg_overlay": fg_overlay,
+            "fg_latency": fg_latency,
             "fg_rife_ready": self.fg_rife_ready(),
             "fg_ultra_ready": self.fg_ultra_ready(),
             "gs_fps_limit": gs_fps,

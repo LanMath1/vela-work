@@ -624,6 +624,8 @@ class Plugin:
                             npu_extra.normalize_fg_quality(st.get("fg_quality")),
                             lowfps_guard=st.get("fg_lowfps_guard", True),
                             target_fps=npu_extra.normalize_fg_target_fps(st.get("fg_target_fps")),
+                            overlay=npu_extra.normalize_fg_overlay(st.get("fg_overlay")),
+                            latency=npu_extra.normalize_fg_latency(st.get("fg_latency")),
                         )
                     sr_m, sr_r = npu_extra.normalize_sr_state(st.get("sr", "off"), st.get("sr_res"))
                     if sr_m != "off":
@@ -1079,6 +1081,9 @@ class Plugin:
                     sr_in_res=st_nx.get("sr_in_res"),
                     fg_lowfps_guard=st_nx.get("fg_lowfps_guard"),
                     fg_target_fps=st_nx.get("fg_target_fps"),
+                    fg_anti_lag=st_nx.get("fg_anti_lag"),
+                    fg_overlay=st_nx.get("fg_overlay"),
+                    fg_latency=st_nx.get("fg_latency"),
                 )
         if launch_options is None or not self.s3.status(appid)["installed"]:
             return {"launch_options": launch_options}  # Steam's options not read: nothing to rewrite
@@ -1362,6 +1367,12 @@ class Plugin:
             launch_options, resolution,
         )
 
+    def _set_nvidia_spoof(self, appid, mode):
+        return self.s3.set_nvidia_spoof(str(appid), str(mode))
+
+    async def set_nvidia_spoof(self, appid, mode):
+        return await self._run(self._set_nvidia_spoof, str(appid), str(mode))
+
     def _set_fast_grid(self, appid, grid):
         g = 0 if grid in (None, "", "0", 0, "auto") else int(grid)
         if g not in live.FAST_GRID:
@@ -1407,6 +1418,8 @@ class Plugin:
         self.live.set(appid, {"fastgrid": None, "npuexact": None})
         if self.s3.get_override(appid) != {"exe": None, "proxy_dll": None}:
             self.s3.set_override(appid, exe=None, proxy_dll=None)
+        if self.s3.get_nvidia_spoof(appid) != "auto":
+            self.s3.set_nvidia_spoof(appid, "auto")
         if self.lat.read(appid) is not None or self.lat.wanted(appid).get("on"):
             self.lat.set(appid, False, "off", self.s3.scan(appid), appid in gameutil.running_appids())
         if isinstance(cur_launch, str):
@@ -1421,7 +1434,8 @@ class Plugin:
 
     def _apply_npu_extra(self, appid, launch_options, sr=None, fg=None, fg_mult=None, fg_cap=None,
                          sr_res=None, sr_temporal=None, sr_sharp=None, fg_quality=None,
-                         sr_in_res=None, fg_lowfps_guard=None, fg_target_fps=None, sr_edge_aa=None):
+                         sr_in_res=None, fg_lowfps_guard=None, fg_target_fps=None, sr_edge_aa=None,
+                         fg_anti_lag=None, fg_overlay=None, fg_latency=None):
         if launch_options is None:
             raise RuntimeError(sgsr3.NOT_READ)
         nx = getattr(self, "npu_extra", None)
@@ -1442,6 +1456,9 @@ class Plugin:
             sr_in_res=sr_in_res, fg_lowfps_guard=fg_lowfps_guard,
             npu_upscaler_active=npu_upscaler_active, fg_target_fps=fg_target_fps,
             sr_edge_aa=sr_edge_aa,
+            fg_anti_lag=fg_anti_lag,
+            fg_overlay=fg_overlay,
+            fg_latency=fg_latency,
         )
         if isinstance(new_launch, str):
             self._launch_seen = {**getattr(self, "_launch_seen", {}), appid: new_launch}
@@ -1478,7 +1495,7 @@ class Plugin:
             None if edge_aa is None else int(edge_aa),
         )
 
-    async def apply_npu_fg(self, appid, on, launch_options, mult=None, cap=None, quality=None, lowfps_guard=None, target_fps=None):
+    async def apply_npu_fg(self, appid, on, launch_options, mult=None, cap=None, quality=None, lowfps_guard=None, target_fps=None, anti_lag=None, overlay=None, latency=None):
         norm_mult = None if mult is None else npu_extra.normalize_fg_mult(mult)
         return await self._run(
             self._apply_npu_extra, str(appid), launch_options, None, bool(on),
@@ -1489,6 +1506,10 @@ class Plugin:
             None,
             None if lowfps_guard is None else bool(lowfps_guard),
             None if target_fps is None else int(target_fps),
+            None,
+            None if anti_lag is None else bool(anti_lag),
+            None if overlay is None else int(overlay),
+            None if latency is None else str(latency),
         )
 
     def _fix_conflict(self, appid, tokens, launch_options):
@@ -1543,7 +1564,7 @@ class Plugin:
         launch = self.npu.disable(appid, launch_options, dry=True) if npu_on else launch_options
         res = self.s3.disable(appid, launch)
         if npu_on:
-            self.npu.disable(appid, launch_options)
+            self.npu.disable(appid, res["launch_options"])
             self.live.set(appid, {"npu": None})
         self.floor.disable(appid, gameutil.running_appids())
         self._sync_gamescope(appid, False, False)

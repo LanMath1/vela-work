@@ -1,0 +1,49 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 0, rgba16f) uniform image2D uFlow;
+layout(set = 0, binding = 1) uniform sampler2D uImg0;
+layout(set = 0, binding = 2) uniform sampler2D uImg1;
+
+shared uvec2 sFl[16][16];
+
+void main() {
+    const int W4 = 480;
+    const int H4 = 270;
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 l2 = ivec2(gl_LocalInvocationID.xy);
+    bool inBounds = (gid.x < W4 && gid.y < H4);
+    vec4 fl = inBounds ? imageLoad(uFlow, gid) : vec4(0.0);
+    sFl[l2.y][l2.x] = uvec2(packHalf2x16(fl.xy), packHalf2x16(fl.zw));
+    barrier();
+    if (!inBounds) return;
+
+    if (max(dot(fl.xy, fl.xy), dot(fl.zw, fl.zw)) <= 2.25e-6) return;
+    vec2 uv = (vec2(gid) + 0.5) * vec2(1.0 / 480.0, 1.0 / 270.0);
+    float16_t curW0 = float16_t(textureLod(uImg0, clamp(uv + fl.xy, vec2(0.0), vec2(1.0)), 0.0).r);
+    float16_t curW1 = float16_t(textureLod(uImg1, clamp(uv + fl.zw, vec2(0.0), vec2(1.0)), 0.0).r);
+    float16_t curErr = abs(curW0 - curW1);
+    if (curErr <= float16_t(0.055)) return;
+
+    int maxLx = min(15, W4 - 1 - int(gl_WorkGroupID.x) * 16);
+    int maxLy = min(15, H4 - 1 - int(gl_WorkGroupID.y) * 16);
+    float16_t bestErr = curErr;
+    vec4 bestFl = fl;
+    for (int k = 0; k < 4; k++) {
+        int dx = (k == 0) ? -2 : ((k == 1) ? 2 : 0);
+        int dy = (k == 2) ? -2 : ((k == 3) ? 2 : 0);
+        uvec2 pk = sFl[clamp(l2.y + dy, 0, maxLy)][clamp(l2.x + dx, 0, maxLx)];
+        vec4 nfl = vec4(unpackHalf2x16(pk.x), unpackHalf2x16(pk.y));
+        float16_t cw0 = float16_t(textureLod(uImg0, clamp(uv + nfl.xy, vec2(0.0), vec2(1.0)), 0.0).r);
+        float16_t cw1 = float16_t(textureLod(uImg1, clamp(uv + nfl.zw, vec2(0.0), vec2(1.0)), 0.0).r);
+        float16_t cerr = abs(cw0 - cw1);
+        if (cerr < bestErr) {
+            bestErr = cerr;
+            bestFl = nfl;
+        }
+    }
+    if (bestErr < curErr * float16_t(0.55) && (curErr - bestErr) > float16_t(0.025)) {
+        imageStore(uFlow, gid, bestFl);
+    }
+}

@@ -244,13 +244,15 @@ void main() {
         }
         barrier();
 
-        for (uint idx = tid; idx < totalPx; idx += 128u) {
-            int y = int(idx / uint(W));
-            int x = int(idx - uint(y * W));
-            uint oBase = idx * 2u;
-            sMv[y][x] = f16vec2(sScr[oBase + 0u], sScr[oBase + 1u]);
+        if (it + 1 < numIters) {
+            for (uint idx = tid; idx < totalPx; idx += 128u) {
+                int y = int(idx / uint(W));
+                int x = int(idx - uint(y * W));
+                uint oBase = idx * 2u;
+                sMv[y][x] = f16vec2(sScr[oBase + 0u], sScr[oBase + 1u]);
+            }
+            barrier();
         }
-        barrier();
     }
 
     // 3) Fused branchless FP16 5-tap cross median filter in LM -> write final level flow
@@ -259,13 +261,29 @@ void main() {
         int x = int(idx - uint(y * W));
         int yU = max(y - 1, 0), yD = min(y + 1, maxY);
         int xL = max(x - 1, 0), xR = min(x + 1, maxX);
-        f16vec2 med = clamp(median5h(
-            sMv[y ][x ],
-            sMv[y ][xL],
-            sMv[y ][xR],
-            sMv[yU][x ],
-            sMv[yD][x ]
-        ), f16vec2(-0.5), f16vec2(0.5));
+        f16vec2 med;
+        if (numIters > 0) {
+            uint iC = idx * 2u;
+            uint iL = uint(y * W + xL) * 2u;
+            uint iR = uint(y * W + xR) * 2u;
+            uint iU = uint(yU * W + x) * 2u;
+            uint iD = uint(yD * W + x) * 2u;
+            med = clamp(median5h(
+                f16vec2(sScr[iC], sScr[iC + 1u]),
+                f16vec2(sScr[iL], sScr[iL + 1u]),
+                f16vec2(sScr[iR], sScr[iR + 1u]),
+                f16vec2(sScr[iU], sScr[iU + 1u]),
+                f16vec2(sScr[iD], sScr[iD + 1u])
+            ), f16vec2(-0.5), f16vec2(0.5));
+        } else {
+            med = clamp(median5h(
+                sMv[y ][x ],
+                sMv[y ][xL],
+                sMv[y ][xR],
+                sMv[yU][x ],
+                sMv[yD][x ]
+            ), f16vec2(-0.5), f16vec2(0.5));
+        }
         imageStore(uFlowOut, ivec2(x, y), vec4(vec2(med), 0.0, 0.0));
     }
 }

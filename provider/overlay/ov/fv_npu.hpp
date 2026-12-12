@@ -154,10 +154,9 @@ inline float reactive_strength_setting() {
 // Vela r5: g_fpx = the context's pass-01 is the exact X0-flag prepass (plx / plxw, vela-baked-pre.hpp): then slim (bit 1) is the default
 // of exact mode; VELA_FP set = that value as before (VELA_FP=0: no slim, and the context keeps pl without the flag)
 inline std::atomic<int> g_fpx{0};
-inline bool std_fp16_override() { return env_i("VELA_FSR4_STD_FP16", 0) != 0; }
+inline bool std_fp16_override() { return env_i("VELA_FSR4_STD_FP16", 1) != 0; }
 inline int fp_bits() {
-    if (g_fast.load()) return 7;
-    const int def = g_fpx.load() ? (std_fp16_override() ? 1 : 7) : 0;
+    const int def = (g_fast.load() || g_fpx.load()) ? (std_fp16_override() ? 1 : 7) : 0;
     return env_i("VELA_FP", def);   // VELA_FP bits: 1 slim, 2 history 10 bit, 4 reprojected 10 bit
 }
 inline int fx_bits() { const int f = g_fast.load(); return f == 2 ? 2 : f ? 0 : env_i("VELA_FX", 0); }   // VELA_FX bit 2: half-size recurrent (legacy Fast only)

@@ -59,6 +59,8 @@ int  fsr4npu_wait(fsr4npu* h, int timeout_ms);
 /* After E_DISCONNECTED: reconnect and replay the same SETUP (not possible after ALLOC: returns E_STATE, redo alloc). */
 int  fsr4npu_reconnect(fsr4npu* h, int timeout_ms);
 /* stub backend: ask the daemon for fnv(in), fnv(out0) on each RUN (costly, test only). */
+/* Runtime scheduler hint for active low-latency FrameGen clients (0=normal/buffered, 1=high-priority EDF). */
+int  fsr4npu_set_hiprio(fsr4npu* h, int on);
 void fsr4npu_set_verify(fsr4npu* h, int on);
 void fsr4npu_close(fsr4npu* h);
 const char* fsr4npu_strerror(int status);

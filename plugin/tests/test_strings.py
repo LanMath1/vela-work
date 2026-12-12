@@ -83,7 +83,7 @@ for fam, ids in {
              "vulkan_try_dx12", "vulkan_no_dlss_dx12", "game_res", "chip_v79", "chip_other", "chip_unknown"],
     "npu_reason": ["nolayer", "nodaemon", "no_cdsp", "selfcheck_failed", "size", "busy", "timeout", "other"],
     "npu_extra.sr.sharp": ["0", "1", "2", "3"],
-    "npu_extra.fg": ["multAuto", "multAutoNote", "mult2", "mult3", "mult4", "ultra", "ultraNote", "quality", "qualityNote", "fast", "fastNote"],
+    "npu_extra.fg": ["multAuto", "multAutoNote", "mult2", "mult3", "mult4", "ultra", "ultraNote", "quality", "qualityNote", "fast", "fastNote", "latLabel", "latMicrolag", "latMicrolagNote", "latZerolag", "latZerolagNote", "latBuffered", "latBufferedNote"],
     "adv": list(advisor.VALID_IDS),
     "adv.act": ["fg_fast", "fsr4fast", "cunny", "grid_648", "grid_720", "grid_auto", "fg_on"],
     "warn": ["vkd3d_fl12_2_a740", "manual_latency_1", "armada_game_tweaks", "llvmpipe_env", "llvmpipe_gpu", "adapter_index"],

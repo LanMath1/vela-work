@@ -527,7 +527,7 @@ void main()
                 dotRow(xw, {r1[0]}u, {r1[1]}u, {r1[2]}u, {r1[3]}u, {r1[4]}u),
                 dotRow(xw, {r2[0]}u, {r2[1]}u, {r2[2]}u, {r2[3]}u, {r2[4]}u),
                 dotRow(xw, {r3[0]}u, {r3[1]}u, {r3[2]}u, {r3[3]}u, {r3[4]}u)));
-            imageStore(gImg16[pc.uavBase + 6u], ivec2({ox}, {oy}), vec4(rec4 * float16_t(recScale)));
+            imageStore(gImg16[pc.uavBase + 6u], ivec2({ox}, {oy}), vec4(mix(f16vec4(float16_t(0.5)), rec4, float16_t(recScale))));
         }}
     }}""")
 

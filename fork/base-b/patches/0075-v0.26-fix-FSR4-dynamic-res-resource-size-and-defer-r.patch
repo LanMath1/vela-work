@@ -1,0 +1,112 @@
+From 8c5d77036eb687d844b504c6d2d731c87f0fc77b Mon Sep 17 00:00:00 2001
+From: zrprod9-cmyk <zrprod9-cmyk@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 11:13:23 +0100
+Subject: [PATCH] v0.26: fix FSR4 dynamic-res resource size and defer release
+ on failed dispatch
+
+---
+ OptiScaler/upscalers/sgsr3/AnfVkBridge.h        |  1 +
+ OptiScaler/upscalers/sgsr3/Fsr4VkCore.h         | 17 ++++++++---------
+ .../upscalers/sgsr3/SGSR3Feature_Dx12.cpp       |  6 +++---
+ 3 files changed, 12 insertions(+), 12 deletions(-)
+
+diff --git a/OptiScaler/upscalers/sgsr3/AnfVkBridge.h b/OptiScaler/upscalers/sgsr3/AnfVkBridge.h
+index 4b6384ce..90a9131f 100644
+--- a/OptiScaler/upscalers/sgsr3/AnfVkBridge.h
++++ b/OptiScaler/upscalers/sgsr3/AnfVkBridge.h
+@@ -106,6 +106,7 @@ class AnfVkBridge
+     }
+ 
+     bool Ready() const { return _ready; }
++    void Disable() { _ready = false; }
+     void SetDedicatedDx11on12(bool v) { _dedicatedDx11on12 = v; }
+     // the NPU answers (family loaded, probe acked): the frame runs the network. Before that the caller shows SGSR 2 (anf2).
+     bool NpuUp() const { return _layer == 2 && _zbase != 0; }
+diff --git a/OptiScaler/upscalers/sgsr3/Fsr4VkCore.h b/OptiScaler/upscalers/sgsr3/Fsr4VkCore.h
+index aff12d85..03d8d032 100644
+--- a/OptiScaler/upscalers/sgsr3/Fsr4VkCore.h
++++ b/OptiScaler/upscalers/sgsr3/Fsr4VkCore.h
+@@ -326,6 +326,7 @@ class Fsr4VkCore
+     }
+ 
+     bool Ready() const { return _ready; }
++    void Disable() { _ready = false; }
+     bool UsesAutoExposure() const { return _autoExposure; }
+     bool IsLite() const { return _lite; }
+     uint32_t NetworkEvery() const { return _every; }
+@@ -551,12 +552,14 @@ class Fsr4VkCore
+             if ((p.mvSrc = MvSourceView(in[2])) == VK_NULL_HANDLE)
+                 return Unsupported("motion vectors (MV pass)", in[2].fmt);
+         }
++        const uint32_t rw = (f.renderW > 0 && f.renderW <= _rw) ? f.renderW : _rw;
++        const uint32_t rh = (f.renderH > 0 && f.renderH <= _rh) ? f.renderH : _rh;
+         Fsr4Vk::DispatchUpscale& d = p.d;
+         d.header.type = Fsr4Vk::kDispatchUpscale;
+-        d.color = Res(p.colorPass ? _colorOut : in[0], _rw, _rh, Fsr4Vk::kStateComputeRead, 0);
+-        d.depth = Res(p.depthPass ? _depthOut : in[1], _rw, _rh, Fsr4Vk::kStateComputeRead,
++        d.color = Res(p.colorPass ? _colorOut : in[0], rw, rh, Fsr4Vk::kStateComputeRead, 0);
++        d.depth = Res(p.depthPass ? _depthOut : in[1], rw, rh, Fsr4Vk::kStateComputeRead,
+                       p.depthPass ? 0u : in[1].depthUsage);
+-        d.motionVectors = Res(p.mvPass ? _mvOut : in[2], _rw, _rh, Fsr4Vk::kStateComputeRead, 0);
++        d.motionVectors = Res(p.mvPass ? _mvOut : in[2], rw, rh, Fsr4Vk::kStateComputeRead, 0);
+         if (!_autoExposure)
+         {
+             if (exposure == nullptr || exposure->image == VK_NULL_HANDLE ||
+@@ -577,8 +580,6 @@ class Fsr4VkCore
+         // the pass writes render pixels: the provider's scale / renderSize then gives the FFX uv vector
+         d.motionVectorScale = p.mvPass ? Fsr4Vk::FfxApiFloatCoords2D { 1.0f, 1.0f }
+                                        : Fsr4Vk::FfxApiFloatCoords2D { f.mvScaleX, f.mvScaleY };
+-        const uint32_t rw = (f.renderW > 0 && f.renderW <= _rw) ? f.renderW : _rw;
+-        const uint32_t rh = (f.renderH > 0 && f.renderH <= _rh) ? f.renderH : _rh;
+         d.renderSize = { rw, rh };
+         d.upscaleSize = { _dw, _dh };
+         d.enableSharpening = f.sharpness > 0.0f;
+@@ -666,12 +667,10 @@ class Fsr4VkCore
+     // the provider and MV part of the former Release. waitIdle: the provider keeps up to eight frames in flight
+     void ReleaseCore(bool waitIdle)
+     {
++        if (waitIdle && _vk)
++            vkDeviceWaitIdle(_vk);
+         if (_ctx && DestroyFn())
+-        {
+-            if (waitIdle && _vk)
+-                vkDeviceWaitIdle(_vk);
+             DestroyFn()(&_ctx, nullptr);
+-        }
+         _ctx = nullptr;
+         MvRelease();
+         PrepRelease();
+diff --git a/OptiScaler/upscalers/sgsr3/SGSR3Feature_Dx12.cpp b/OptiScaler/upscalers/sgsr3/SGSR3Feature_Dx12.cpp
+index 57451771..33dad2cf 100644
+--- a/OptiScaler/upscalers/sgsr3/SGSR3Feature_Dx12.cpp
++++ b/OptiScaler/upscalers/sgsr3/SGSR3Feature_Dx12.cpp
+@@ -820,7 +820,7 @@ bool SGSR3FeatureDx12::EvaluateFsr4(ID3D12GraphicsCommandList* cl, NVSDK_NGX_Par
+                 LOG_ERROR("SGSR3: FSR 4 VK auto-exposure recreate failed; SGSR 2 from the next frame");
+                 if (Handle() != nullptr)
+                     VelaLive::MarkFsr4Failed(Handle()->Id);
+-                _fsr4.Release();
++                _fsr4.Disable();
+                 return false;
+             }
+             // Force a clean reset on the freshly recreated auto-exposure context (VELA-A3FUQT).
+@@ -836,7 +836,7 @@ bool SGSR3FeatureDx12::EvaluateFsr4(ID3D12GraphicsCommandList* cl, NVSDK_NGX_Par
+         LOG_ERROR("SGSR3: FSR 4 VK frame failed; SGSR 2 from the next frame");
+         if (Handle() != nullptr)
+             VelaLive::MarkFsr4Failed(Handle()->Id);
+-        _fsr4.Release();
++        _fsr4.Disable();
+         return false;
+     }
+     return true;
+@@ -872,7 +872,7 @@ bool SGSR3FeatureDx12::EvaluateAnf(ID3D12GraphicsCommandList* cl, NVSDK_NGX_Para
+         LOG_ERROR("SGSR3: ANF frame failed; SGSR 2 from the next frame");
+         if (Handle() != nullptr)
+             VelaLive::MarkFsr4Failed(Handle()->Id);
+-        _anf.Release();
++        _anf.Disable();
+         return false;
+     }
+     return true;
+-- 
+2.54.0.windows.1
+

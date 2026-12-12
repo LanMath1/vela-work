@@ -1004,6 +1004,9 @@ bool VelaEnabled() { return g_mode != 0; }
 
 void VelaRequestCapture(int index) { g_capReq = index; }
 
+static ID3D12Resource *g_lastColor = nullptr, *g_lastDepth = nullptr, *g_lastMv = nullptr;
+static int g_calMissFrames = 0;
+
 bool VelaOnFsrPass(ID3D12GraphicsCommandList* cl, const std::string& hash, bool accumulate,
                    const std::vector<VelaTex>& tex, UINT64 cbVA, const uint8_t* cpuCb, uint32_t cpuCbSize)
 {
@@ -1060,6 +1063,7 @@ bool VelaOnFsrPass(ID3D12GraphicsCommandList* cl, const std::string& hash, bool 
             if (t.res && t.kind == 1) g_srvCur.insert(t.res);
         bool writesExposure = false, writesR32F = false;
         ID3D12Resource *ds = nullptr, *r32 = nullptr;
+        ID3D12Resource *fallbackColor = nullptr;
         for (auto& t : tex)
         {
             if (!t.res) continue;
@@ -1068,10 +1072,23 @@ bool VelaOnFsrPass(ID3D12GraphicsCommandList* cl, const std::string& hash, bool 
             if (t.kind == 1 && (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) ds = t.res;
             if (t.kind == 1 && !g_fr.color && (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) && IsColorFmt(d.Format) &&
                 d.Width > 1)
-                g_fr.color = t.res;
+            {
+                if (!g_cal.ok || ((int32_t) d.Width == g_cal.rw && (int32_t) d.Height == g_cal.rh))
+                    g_fr.color = t.res;
+                else if (!fallbackColor)
+                    fallbackColor = t.res;
+            }
             if (t.kind == 1 && !g_fr.mv && d.Format == DXGI_FORMAT_R16G16_FLOAT) g_fr.mv = t.res;
             if (t.kind == 2 && d.Width == 1 && d.Height == 1 && d.Format == DXGI_FORMAT_R32G32_FLOAT) writesExposure = true;
             if (t.kind == 2 && d.Format == DXGI_FORMAT_R32_FLOAT && d.Width > 1) { writesR32F = true; r32 = t.res; }
+        }
+        if (!g_fr.color && fallbackColor)
+        {
+            if (++g_calMissFrames >= 4) g_fr.color = fallbackColor;
+        }
+        else if (g_fr.color)
+        {
+            g_calMissFrames = 0;
         }
         bool depthPrep = false;
         if (ds)
@@ -1131,6 +1148,7 @@ bool VelaOnFsrPass(ID3D12GraphicsCommandList* cl, const std::string& hash, bool 
         if (!t.res || t.kind != 2) continue;
         auto d = D(t.res);
         if (d.Width <= 1 || !IsColorFmt(d.Format) || g_srvCur.count(t.res)) continue; // lock status & co.
+        if (g_cal.ok && ((int32_t) d.Width != g_cal.dw || (int32_t) d.Height != g_cal.dh)) continue;
         if (g_srvPrev.count(t.res)) { if (!history) history = t.res; }               // FSR's history
         else if (!finalOut || ((d.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) &&
                                !(D(finalOut).Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)))
@@ -1138,18 +1156,18 @@ bool VelaOnFsrPass(ID3D12GraphicsCommandList* cl, const std::string& hash, bool 
     }
     if (!history && !finalOut) // the first frames, before a previous frame was seen: the RGBA16F one as history
         for (auto& t : tex)
-            if (t.res && t.kind == 2 && !g_srvCur.count(t.res) && D(t.res).Format == DXGI_FORMAT_R16G16B16A16_FLOAT)
+            if (t.res && t.kind == 2 && !g_srvCur.count(t.res) && D(t.res).Format == DXGI_FORMAT_R16G16B16A16_FLOAT &&
+                (!g_cal.ok || ((int32_t) D(t.res).Width == g_cal.dw && (int32_t) D(t.res).Height == g_cal.dh)))
             { history = t.res; break; }
     if (finalOut && history && finalOut != history) history = nullptr; // an output of its own: no RCAS after it
     g_history = finalOut ? nullptr : history;
     g_target = finalOut ? finalOut : history;
     const bool replaceable = g_target && g_fr.color && g_fr.depth && g_fr.mv;
     {
-        static ID3D12Resource *lc = nullptr, *ld = nullptr, *lm = nullptr;
-        if (replaceable && (g_fr.color != lc || g_fr.depth != ld || g_fr.mv != lm))
+        if (replaceable && (g_fr.color != g_lastColor || g_fr.depth != g_lastDepth || g_fr.mv != g_lastMv))
         {
-            if (lc) LOGI("vela: the game's input textures changed (level load?) -- Vela history restarts");
-            lc = g_fr.color; ld = g_fr.depth; lm = g_fr.mv;
+            if (g_lastColor) LOGI("vela: the game's input textures changed (level load?) -- Vela history restarts");
+            g_lastColor = g_fr.color; g_lastDepth = g_fr.depth; g_lastMv = g_fr.mv;
             g_reset = true;
         }
     }
@@ -1456,6 +1474,8 @@ void VelaOnResourceFreed(ID3D12Resource* r)
         if (*p == r) { *p = nullptr; hit = true; }
     if (hit)
     {
+        g_lastColor = g_lastDepth = g_lastMv = nullptr;
+        g_calMissFrames = 0;
         g_reset = true;
         static int n = 0;
         if (n++ < 8) LOGI("vela: a texture Vela used was freed by the game -- dropped, history restarts");

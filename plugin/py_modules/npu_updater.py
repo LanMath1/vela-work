@@ -138,6 +138,8 @@ def rootless_os_ready(cdsp_dev=CDSP_DEV_PATH, dropin_paths=OS_DROPIN_PATHS,
         rw_ok = os.access(cdsp_dev, os.R_OK)
         if rw_ok and dma_heap_dev and os.path.exists(dma_heap_dev):
             rw_ok = os.access(dma_heap_dev, os.R_OK | os.W_OK)
+            if not rw_ok and dma_heap_dev == "/dev/dma_heap/system":
+                rw_ok = os.path.exists("/dev/dri/renderD128") and os.access("/dev/dri/renderD128", os.R_OK | os.W_OK)
     if not rw_ok:
         return False
     if not any(os.path.exists(p) for p in (dropin_paths or ())):

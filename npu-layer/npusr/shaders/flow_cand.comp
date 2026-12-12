@@ -16,6 +16,8 @@
 
 layout(local_size_x = 16, local_size_y = 8) in;
 
+layout(constant_id = 0) const int kFast5Tap = 0; // 1 on L1/L0 fine tiers (5-tap cross SAD, skips diagonal candidates)
+
 layout(set = 0, binding = 0) uniform mediump sampler2D uCurLuma;
 layout(set = 0, binding = 1) uniform mediump sampler2D uPrevLuma;
 layout(set = 0, binding = 2) uniform mediump sampler2D uFlowCoarse;
@@ -42,21 +44,26 @@ float16_t evalPatchSad(int lx, int ly, vec2 uv, vec2 invSize, vec2 cand) {
     float16_t pR  = float16_t(textureLod(uPrevLuma, base + vec2( invSize.x, 0.0), 0.0).r);
     float16_t pU  = float16_t(textureLod(uPrevLuma, base + vec2(0.0, -invSize.y), 0.0).r);
     float16_t pD  = float16_t(textureLod(uPrevLuma, base + vec2(0.0,  invSize.y), 0.0).r);
+
+    float16_t sum5 = abs(sCur[ly + 2][lx + 2] - pC) * float16_t(2.0)
+                   + abs(sCur[ly + 2][lx + 1] - pL)
+                   + abs(sCur[ly + 2][lx + 3] - pR)
+                   + abs(sCur[ly + 1][lx + 2] - pU)
+                   + abs(sCur[ly + 3][lx + 2] - pD);
+    bool oob = (base.x < 0.0 || base.x > 1.0 || base.y < 0.0 || base.y > 1.0);
+    if (kFast5Tap != 0) {
+        return sum5 * float16_t(1.0 / 6.0) + (oob ? float16_t(0.5) : float16_t(0.0));
+    }
+
     float16_t pUL = float16_t(textureLod(uPrevLuma, base + vec2(-d2.x, -d2.y), 0.0).r);
     float16_t pUR = float16_t(textureLod(uPrevLuma, base + vec2( d2.x, -d2.y), 0.0).r);
     float16_t pDL = float16_t(textureLod(uPrevLuma, base + vec2(-d2.x,  d2.y), 0.0).r);
     float16_t pDR = float16_t(textureLod(uPrevLuma, base + vec2( d2.x,  d2.y), 0.0).r);
-
-    float16_t sum = abs(sCur[ly + 2][lx + 2] - pC) * float16_t(2.0)
-                  + abs(sCur[ly + 2][lx + 1] - pL)
-                  + abs(sCur[ly + 2][lx + 3] - pR)
-                  + abs(sCur[ly + 1][lx + 2] - pU)
-                  + abs(sCur[ly + 3][lx + 2] - pD)
+    float16_t sum = sum5
                   + (abs(sCur[ly + 0][lx + 0] - pUL)
                    + abs(sCur[ly + 0][lx + 4] - pUR)
                    + abs(sCur[ly + 4][lx + 0] - pDL)
                    + abs(sCur[ly + 4][lx + 4] - pDR)) * float16_t(0.5);
-    bool oob = (base.x < 0.0 || base.x > 1.0 || base.y < 0.0 || base.y > 1.0);
     return sum * float16_t(0.125) + (oob ? float16_t(0.5) : float16_t(0.0));
 }
 
@@ -114,11 +121,12 @@ void main() {
                 vec2( 0.0,  2.0)
             );
             [[dont_unroll]] for (int i = 0; i < 4; i++) {
+                if (bestS <= float16_t(0.012)) break;
                 vec2 cand = textureLod(uFlowCoarse, coarseUv + kOffs[i] * inv2cSz, 0.0).rg * mvScale;
                 vec2 dPx = (cand - bestM) * size;
-                if (dot(dPx, dPx) > 0.0625) {
+                if (dot(dPx, dPx) > 0.25) {
                     float16_t sc = evalPatchSad(lx, ly, uv, invSize, cand);
-                    if (bestS > float16_t(0.012) && sc < bestS * float16_t(0.80) && (bestS - sc) > float16_t(0.004)) {
+                    if (sc < bestS * float16_t(0.80) && (bestS - sc) > float16_t(0.004)) {
                         bestS = sc;
                         bestM = cand;
                     }
@@ -126,18 +134,19 @@ void main() {
             }
         }
 
-        // Candidates 6..7: diagonal +-2px coarse neighbors only when cardinal residual still high (guarded by subgroupAll)
-        bool needDiag = inBounds && (bestS > float16_t(0.018));
-        if (!subgroupAll(!needDiag)) {
+        // Candidates 6..7: diagonal +-2px coarse neighbors only when cardinal residual still high (skipped on kFast5Tap)
+        bool needDiag = (kFast5Tap == 0) && inBounds && (bestS > float16_t(0.018));
+        if (kFast5Tap == 0 && !subgroupAll(!needDiag)) {
             if (needDiag) {
                 const vec2 kDiag[2] = vec2[2](
                     vec2(-2.0, -2.0),
                     vec2( 2.0,  2.0)
                 );
                 [[dont_unroll]] for (int i = 0; i < 2; i++) {
+                    if (bestS <= float16_t(0.012)) break;
                     vec2 cand = textureLod(uFlowCoarse, coarseUv + kDiag[i] * inv2cSz, 0.0).rg * mvScale;
                     vec2 dPx = (cand - bestM) * size;
-                    if (dot(dPx, dPx) > 0.0625) {
+                    if (dot(dPx, dPx) > 0.25) {
                         float16_t sc = evalPatchSad(lx, ly, uv, invSize, cand);
                         if (sc < bestS * float16_t(0.80) && (bestS - sc) > float16_t(0.004)) {
                             bestS = sc;

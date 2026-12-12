@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.26.0 (2026-12-12, with NPU Package 41)
+
+- **Three live Frame Generation Response Modes (Fast ~8 ms default, Instant 0 ms, and Max Smooth):**
+  - Added a live **Response Mode** selector right in the Frame Generation tab so you can tune smoothness and control feel on the fly without restarting your game.
+  - **Fast (~8 ms)** is now the default: keeps controls tight and snappy while sharpening moving characters, textures, and text and cleaning up brief fading HUD popups so icons and quest markers disappear without faint trails.
+  - **Instant (0 ms)** shows every real game frame immediately with zero added generation delay while generating motion frames on the NPU in the background for competitive shooters and action games.
+  - **Max Smooth** prioritizes the steadiest possible frame pacing for relaxed single-player play and 3x/4x output.
+- **New Ultra mode for Frame Generation (sharper motion, closer to native 60 FPS):**
+  - Added a high-detail **Ultra** option right in the Frame Generation quality menu on all supported Snapdragon handhelds (including 8 Gen 2, 8 Gen 3, 8 Elite, and 8 Elite Gen 5).
+  - Ultra mode tracks motion at much higher detail so fine grates, foliage, thin objects, and fast camera pans stay noticeably crisper and closer to real 60 FPS, especially in 30 to 60 FPS and 40 to 80 FPS play.
+  - Automatically balances detail and performance when you combine Ultra with NPU Upscaling or 3x/4x Frame Generation so frame pacing stays smooth.
+- **FrameGen 2.5 smoother visuals, cleaner edges, and lighter GPU load:**
+  - Refined edge alignment and fast camera motion in generated frames so moving characters, objects, and detailed patterns (such as fences, grass, and water) have sharper contours with noticeably less ghosting and fewer halos, while reducing GPU overhead during Frame Generation.
+  - Fixed a multi-frame motion tracking flaw that could leave blocky contour seams on fast-moving smooth surfaces (such as cars, dust, or snow) during longer play sessions.
+  - Made 30 FPS and other in-game or Gamescope frame caps line up cleanly with 120 Hz and 144 Hz screens for even, stutter-free frame intervals.
+  - Improved Auto 2x/3x so it quickly drops back to 2x if real game framerate dips too hard, keeping controls snappy instead of amplifying heavy slowdown.
+  - Added smart native passthrough when using Target FPS so Frame Generation rests automatically whenever your game is already holding your target framerate cleanly, saving power and avoiding extra latency.
+- **New per-game Low Latency (Anti-Lag) mode:**
+  - Added an optional Low Latency (Anti-Lag) switch in the Frame Generation tab that cuts input lag by keeping queued render frames as short as possible across DirectX 9, 11, and 12 games.
+- **Built-in Mini Overlay (Compact and Graph):**
+  - Added a live Mini Overlay toggle (`Off`, `Compact`, or `Graph`) in the Frame Generation tab to show base and generated FPS alongside a real-time frame-pacing graph right on screen.
+- **Simultaneous NPU Upscaling + Frame Generation & sharper 900p / 1080p visuals:**
+  - Added a zero-NPU-load **Enhance** mode in Universal Upscale for crisp native 1080p edge smoothing, sharper fine text and HUD elements without halo ringing, and smooth high-detail 900p-to-1080p scaling.
+  - 900p games on 1080p screens now upscale smoothly with fine detail when playing solo, and switch seamlessly on the fly with zero NPU contention when you turn Frame Generation on.
+  - Synchronized Universal Upscale and Frame Generation across the NPU and GPU so running both at the same time feels smooth and rock solid with lower latency and no screen stutter.
+  - Added an automatic warning banner whenever a Steam/Gamescope frame rate cap is limiting 3x/4x Frame Generation smoothness or target FPS.
+- **Game & system fixes:**
+  - Added a per-game NVIDIA GPU spoofing toggle (Auto, On, or Off) in advanced game settings so you can manually unlock DLSS options in any game menu.
+  - Fixed crashes when changing upscaler quality presets mid-game (such as switching XeSS quality in *The Witcher 3*), fixed *God of War* upscaler detection, reduced Halo / DirectX 12 upscaler frame-time hiccups, avoided attaching to Source engine map compiler tools, prevented stale Gamescope FPS warnings once a game runs above the limit, and improved rootless NPU startup on recent ArmadaOS releases.
+  - Fixed greenish-yellow shadow blotches with FSR 4 in HDR games such as *The Witcher 3*.
+  - Fixed screen flicker and brief character ghosting trails when using FSR 4 NPU Low Latency mode.
+  - Fixed Ultra Frame Generation quality and HUD/text sharpness in games with built-in upscalers such as *The Witcher 3* so detailed motion smoothing and sharp interface text work as intended.
+  - Fixed NPU frame generation and upscaling occasionally slowing down after the handheld wakes from sleep or sits idle between games.
+  - Fixed switching to FSR 3 in games that bundle their own partial FidelityFX files (such as *Black Myth: Wukong*).
+- *Uses NPU Package 41 for Ultra Frame Generation (available via the in-panel NPU updater or `install-vela-npu.sh`; existing Quality and Fast modes continue working with NPU Package 40).*
+
 ## 0.25.1 (2026-12-09, with NPU Package 40)
 
 - **Snapdragon 8 Elite (AYN Odin 3) and 8 Elite Gen 5 install fix:**

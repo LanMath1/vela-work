@@ -160,6 +160,11 @@ with tempfile.TemporaryDirectory() as tmp:
     assert nx_v79.fg_ultra_ready() is False
     open(os.path.join(v79_graphs, "rife425_lite_320_pyr_gs16_b34.bin"), "wb").write(b"rife320")
     assert nx_v79.fg_ultra_ready() is True
+    # Pkg 41 High-Res Ultra (576x320 / 448x256 RIFE 4.15) unlocks Ultra on v73 (SM8550 RP6) as well!
+    proc_u = os.path.join(tmp, "proc_ultra")
+    open(proc_u, "w").write("Num RefCount Protocol Flags Type St Inode Path\n0: 0 0 0 0 0 0 @fsr4npud_rife415_lite_576x320_pyr_gs16_b23\n")
+    nx_v73_u = npu_extra.NpuExtra(assets, home, settings, log=lambda *_: None, proc_net_unix=proc_u, graph_dir=gdir, chip={"npu": True, "npu_graphs": "v73"})
+    assert nx_v73_u.fg_ultra_ready() is True
     lo2_ultra = nx.apply("12345", lo2_3x, fg=True, fg_quality="ultra")
     assert "VELA_FG_QUALITY=ultra" in lo2_ultra
     assert "fg_quality=ultra" in open(nx.live_fg_path("12345")).read()
@@ -281,12 +286,13 @@ with tempfile.TemporaryDirectory() as tmp:
     st_sr_l = nx.status("12345", running=True)
     assert st_sr_l["sr_live"] is True and st_sr_l["sr_needs_restart"] is False and st_sr_l["sr_running"] == "cunny"
     assert st_sr_l["sr_telemetry"] and st_sr_l["sr_telemetry"]["state"] == "active" and st_sr_l["sr_telemetry"]["npuMs"] == 2.49
-    # Verify sr_models() puts CuNNy, CuNNy Quality in order (QuickSRNet & SESR-M11 retired in v0.23)
+    # Verify sr_models() puts Enhance, CuNNy, CuNNy Quality in order (QuickSRNet & SESR-M11 retired in v0.23; Enhance added in v0.26)
     open(os.path.join(gdir, "cunny_m2x_540_d2s2.bin"), "wb").write(b"CUNNY")
     mods = nx.sr_models()
-    assert [m["id"] for m in mods] == ["cunny", "cunny_hq"], mods
-    assert mods[0]["name"] == "CuNNy" and mods[0]["ready"] is True
-    assert mods[1]["name"] == "CuNNy Quality" and mods[1]["ready"] is True
+    assert [m["id"] for m in mods] == ["enhance", "cunny", "cunny_hq"], mods
+    assert mods[0]["name"] == "Enhance" and mods[0]["ready"] is True
+    assert mods[1]["name"] == "CuNNy" and mods[1]["ready"] is True
+    assert mods[2]["name"] == "CuNNy Quality" and mods[2]["ready"] is True
     assert nx.status("12345")["sr_cunny_hq_ready"] is True
 
     # Package 31 fallback: when only cunny_m2x_540_d2s2 / cunny_4x32_540_d2s2 exist (no cunny_8x32_540_d2s2), cunny_hq is not ready
@@ -298,7 +304,7 @@ with tempfile.TemporaryDirectory() as tmp:
                                 proc_net_unix=os.path.join(tmp, "no_proc"), graph_dir=gdir_p31,
                                 live_dir=live_dir, proc_root=proc_root)
     assert nx_p31.sr_cunny_ready() is True and nx_p31.sr_cunny_hq_ready() is False
-    assert [m["id"] for m in nx_p31.sr_models()] == ["cunny"]
+    assert [m["id"] for m in nx_p31.sr_models()] == ["enhance", "cunny"]
 
     # Socket-only detection for cunny_8x32_540_d2s2 -> sr_cunny_hq_ready=True
     proc_hq = os.path.join(tmp, "proc_net_unix_hq")
@@ -310,7 +316,7 @@ with tempfile.TemporaryDirectory() as tmp:
                                     proc_net_unix=proc_hq, graph_dir=gdir_p31,
                                     live_dir=live_dir, proc_root=proc_root)
     assert nx_hq_sock.sr_cunny_hq_ready() is True
-    assert [m["id"] for m in nx_hq_sock.sr_models()] == ["cunny", "cunny_hq"]
+    assert [m["id"] for m in nx_hq_sock.sr_models()] == ["enhance", "cunny", "cunny_hq"]
 
     # CuNNy Quality ("cunny_hq") live .ini + launch option + running_layer_state detection
     lo_hq = nx.apply("12345", lo_sr_l, sr="cunny_hq")

@@ -482,7 +482,7 @@ void main()
                 dotRow(xw, 11721u, 4144103168u, 4160615671u, 4060801784u, 3992457468u),
                 dotRow(xw, 410u, 184087798u, 81068277u, 4279634410u, 270073618u),
                 dotRow(xw, 4294957425u, 285219065u, 518847493u, 3976725261u, 166985502u)));
-            imageStore(gImg16[pc.uavBase + 6u], ivec2(ox0, oy0), vec4(rec4 * float16_t(recScale)));
+            imageStore(gImg16[pc.uavBase + 6u], ivec2(ox0, oy0), vec4(mix(f16vec4(float16_t(0.5)), rec4, float16_t(recScale))));
         }
     }
     {
@@ -511,7 +511,7 @@ void main()
                 dotRow(xw, 13769u, 4144628232u, 4193115643u, 4262916059u, 3840939014u),
                 dotRow(xw, 4294965530u, 351860981u, 147781367u, 135600874u, 150931233u),
                 dotRow(xw, 4294954097u, 369037324u, 536210694u, 4128043264u, 420284939u)));
-            imageStore(gImg16[pc.uavBase + 6u], ivec2(ox0 | 1u, oy0), vec4(rec4 * float16_t(recScale)));
+            imageStore(gImg16[pc.uavBase + 6u], ivec2(ox0 | 1u, oy0), vec4(mix(f16vec4(float16_t(0.5)), rec4, float16_t(recScale))));
         }
     }
     {
@@ -540,7 +540,7 @@ void main()
                 dotRow(xw, 11209u, 3992123146u, 4278450939u, 4177647854u, 1907164u),
                 dotRow(xw, 4294963994u, 150598141u, 4276619253u, 4279567092u, 473037303u),
                 dotRow(xw, 4294954481u, 554964486u, 4243912690u, 4045474314u, 3927766040u)));
-            imageStore(gImg16[pc.uavBase + 6u], ivec2(ox0, oy0 | 1u), vec4(rec4 * float16_t(recScale)));
+            imageStore(gImg16[pc.uavBase + 6u], ivec2(ox0, oy0 | 1u), vec4(mix(f16vec4(float16_t(0.5)), rec4, float16_t(recScale))));
         }
     }
     {
@@ -569,7 +569,7 @@ void main()
                 dotRow(xw, 14281u, 4110546951u, 3741446899u, 169015523u, 3675195885u),
                 dotRow(xw, 4294965530u, 217904376u, 81264115u, 34934250u, 287049228u),
                 dotRow(xw, 4294952561u, 554897176u, 16508406u, 4230215925u, 4230873608u)));
-            imageStore(gImg16[pc.uavBase + 6u], ivec2(ox0 | 1u, oy0 | 1u), vec4(rec4 * float16_t(recScale)));
+            imageStore(gImg16[pc.uavBase + 6u], ivec2(ox0 | 1u, oy0 | 1u), vec4(mix(f16vec4(float16_t(0.5)), rec4, float16_t(recScale))));
         }
     }
 }

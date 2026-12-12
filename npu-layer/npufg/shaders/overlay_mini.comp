@@ -1,0 +1,106 @@
+#version 450
+// Vela Mini-Overlay Compute Shader (Formatless writeonly image2D: SDR UNORM8, BGRA8, RGB10A2 PQ & RGBA16F scRGB safe)
+layout(local_size_x = 16, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) writeonly uniform image2D uOut;
+layout(set = 0, binding = 1, std430) readonly buffer OverlayBuf {
+    uint words[32]; // [0..11]: up to 48 ASCII bytes, [12..27]: 64 packed sparkline bars (4/uint: h[0..5], c[6..7])
+} uOv;
+
+layout(push_constant) uniform PC {
+    int outW;
+    int outH;
+    int ox;
+    int oy;
+    int boxW;
+    int boxH;
+    int charCnt;
+    int mode;      // 1 = compact pill, 2 = pill + frametime graph
+    int flags;     // bit0 = swapRB, bit1 = isPqHdr
+    float hdrScale;
+} pc;
+
+const uint FONT_LO[64] = uint[64](
+    0x00000000u, 0x00421084u, 0x00000000u, 0x00000000u, 0x00000000u, 0x01911173u, 0x00000000u, 0x00000000u,
+    0x00000000u, 0x00000000u, 0x00000000u, 0x084f9080u, 0x00000000u, 0x000f8000u, 0x8c000000u, 0x00111110u,
+    0xa33ae62eu, 0x884210c4u, 0xc226422eu, 0xe107420fu, 0x210fc631u, 0xa3083c3fu, 0xa317842eu, 0x8422221fu,
+    0xa317462eu, 0xa10f462eu, 0x0c6018c0u, 0x00000000u, 0x10411110u, 0x01f07c00u, 0x44441041u, 0x00000000u,
+    0x00000000u, 0x631fc544u, 0xe317c62fu, 0xa210862eu, 0xe318c62fu, 0xc217843fu, 0x4217843fu, 0xa31e862eu,
+    0x631fc631u, 0x8842108eu, 0x9294211cu, 0x52519531u, 0xc2108421u, 0x6318d771u, 0x631cd671u, 0xa318c62eu,
+    0x4217c62fu, 0x9358c62eu, 0x5257c62fu, 0xe107043eu, 0x0842109fu, 0xa318c631u, 0x1518c631u, 0x775ac631u,
+    0x62a22a31u, 0x08422a31u, 0xc222221fu, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0xc0000000u
+);
+
+const uint FONT_HI[64] = uint[64](
+    0x00000000u, 0x00000001u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
+    0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000001u, 0x00000000u,
+    0x00000003u, 0x00000003u, 0x00000007u, 0x00000003u, 0x00000004u, 0x00000003u, 0x00000003u, 0x00000000u,
+    0x00000003u, 0x00000003u, 0x00000000u, 0x00000000u, 0x00000004u, 0x00000000u, 0x00000000u, 0x00000000u,
+    0x00000000u, 0x00000004u, 0x00000003u, 0x00000003u, 0x00000003u, 0x00000007u, 0x00000000u, 0x00000003u,
+    0x00000004u, 0x00000003u, 0x00000001u, 0x00000004u, 0x00000007u, 0x00000004u, 0x00000004u, 0x00000003u,
+    0x00000000u, 0x00000005u, 0x00000004u, 0x00000003u, 0x00000001u, 0x00000003u, 0x00000001u, 0x00000004u,
+    0x00000004u, 0x00000001u, 0x00000007u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000007u
+);
+
+bool sampleGlyphBit(uint idx, uint col, uint row) {
+    uint bitIdx = row * 5u + col;
+    uint word = (bitIdx < 32u) ? FONT_LO[idx] : FONT_HI[idx];
+    uint sh = (bitIdx < 32u) ? bitIdx : (bitIdx - 32u);
+    return ((word >> sh) & 1u) != 0u;
+}
+
+void main() {
+    ivec2 lid = ivec2(gl_GlobalInvocationID.xy);
+    if (lid.x >= pc.boxW || lid.y >= pc.boxH) return;
+    ivec2 gid = ivec2(pc.ox + lid.x, pc.oy + lid.y);
+    if (gid.x < 0 || gid.y < 0 || gid.x >= pc.outW || gid.y >= pc.outH) return;
+
+    // Dark slate background with subtle 1px border
+    bool onBorder = (lid.x == 0 || lid.y == 0 || lid.x == pc.boxW - 1 || lid.y == pc.boxH - 1);
+    vec3 col = onBorder ? vec3(0.18, 0.45, 0.62) : vec3(0.055, 0.075, 0.115);
+
+    // 2x-scaled 5x7 text row at y = [5 .. 19), advance = 12 px, start x = 8 px
+    int tx = lid.x - 8;
+    int ty = lid.y - 5;
+    if (tx >= 0 && ty >= 0 && ty < 14) {
+        int cIdx = tx / 12;
+        int lx = (tx - cIdx * 12) >> 1;
+        int ly = ty >> 1;
+        if (cIdx < pc.charCnt && cIdx < 48 && lx < 5) {
+            uint ch = (uOv.words[uint(cIdx) >> 2u] >> ((uint(cIdx) & 3u) * 8u)) & 0xFFu;
+            uint gIdx = (ch >= 32u && ch < 96u) ? (ch - 32u) : 0u;
+            if (sampleGlyphBit(gIdx, uint(lx), uint(ly))) {
+                col = (cIdx < 4) ? vec3(0.42, 0.85, 0.99) : vec3(0.95, 0.97, 1.00);
+            }
+        }
+    }
+
+    // Optional 64-bar frametime sparkline at y = [24 .. 40), x = [8 .. boxW - 8)
+    if (pc.mode >= 2 && lid.y >= 24 && lid.y < 40 && lid.x >= 8 && lid.x < pc.boxW - 8) {
+        int gx = lid.x - 8;
+        int gWidth = max(pc.boxW - 16, 64);
+        int barIdx = clamp((gx * 64) / gWidth, 0, 63);
+        uint packed = (uOv.words[12u + (uint(barIdx) >> 2u)] >> ((uint(barIdx) & 3u) * 8u)) & 0xFFu;
+        int barH = int(packed & 0x3Fu);
+        uint cTag = (packed >> 6u) & 3u;
+        int yFromBottom = 39 - lid.y;
+        if (yFromBottom <= barH) {
+            if (cTag == 0u) col = vec3(0.22, 0.84, 0.56);
+            else if (cTag == 1u) col = vec3(0.98, 0.74, 0.22);
+            else if (cTag == 2u) col = vec3(0.96, 0.34, 0.34);
+            else col = vec3(0.40, 0.82, 0.98);
+        } else if (lid.y == 32) {
+            col = vec3(0.11, 0.16, 0.24);
+        }
+    }
+
+    if ((pc.flags & 2) != 0) {
+        // PQ ST.2084 UI scale (~0.58 peak UI white instead of 1.0 = 10,000 nits)
+        col = col * pc.hdrScale;
+    } else if (pc.hdrScale > 1.01) {
+        col = pow(col, vec3(2.2)) * pc.hdrScale;
+    }
+
+    if ((pc.flags & 1) != 0) col = col.bgr;
+    imageStore(uOut, gid, vec4(col, 1.0));
+}
