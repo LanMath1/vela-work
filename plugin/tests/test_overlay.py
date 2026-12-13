@@ -131,11 +131,11 @@ finally:
     os.environ.update(saved_env)
 
 # ---- Armada PR 839: detection and plugin.json
-alaunch = os.path.join(tmp, "armada-game-launch")
-write(alaunch, "def main():\n    pass\n")
-assert not velakit.wrapper_supported(alaunch) and not velakit.wrapper_supported(os.path.join(tmp, "none"))
-write(alaunch, "def plugin_wrappers(plugins_dir=DECKY_PLUGINS):\n    armada = data.get(\"armada\")\n")
-assert velakit.wrapper_supported(alaunch)
+features = os.path.join(tmp, "plugin-features")
+write(features, "control.other\nlaunch.wrapper.v2\n")
+assert not velakit.wrapper_supported(features) and not velakit.wrapper_supported(os.path.join(tmp, "none"))
+write(features, "control.other\nlaunch.wrapper\n")
+assert velakit.wrapper_supported(features)
 plugin_dir = os.path.join(HERE, "..")
 pj = json.load(open(os.path.join(plugin_dir, "plugin.json"), encoding="utf-8"))
 assert pj["armada"]["launch"]["wrapper"] == "~/" + velakit.LAUNCHER_REL and velakit.plugin_declares_wrapper(plugin_dir)
@@ -204,6 +204,12 @@ assert s3.status("4242")["intact"] is True
 steam = s3.steam_options("4242", "FOO=1 /usr/libexec/armada/armada-game-launch %command%", True)
 assert steam == velakit.LAUNCHER_TOKEN + " FOO=1 /usr/libexec/armada/armada-game-launch %command%", steam
 assert s3.steam_options("4242", steam, True) == steam
+s3.new_mode = "wrapper"  # an Armada update: the same kit, from now on through armada-game-launch
+assert s3.install_mode("4242") == "wrapper" and s3.status("4242")["install_mode"] == "wrapper"
+s3.enable("4242", {}, s3.kit_options("4242"))
+assert json.load(open(os.path.join(kitroot, "launch.json"), encoding="utf-8"))["mode"] == "wrapper"
+s3.new_mode = "launcher"  # and back
+assert s3.install_mode("4242") == "launcher"
 off = s3.disable("4242", s3.kit_options("4242"))
 assert off["launch_options"] == launchopts.CMD and tree(groot) == before and s3.install_mode("4242") is None
 assert not json.load(open(os.path.join(kitroot, "launch.json"), encoding="utf-8"))["on"]

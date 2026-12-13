@@ -1045,7 +1045,10 @@ class Plugin:
         if not isinstance(seen, str):
             return False
         have = launchopts.words(seen)
-        if self.s3.install_mode(appid) == "launcher":
+        mode = self.s3.install_mode(appid)
+        if mode == "wrapper":
+            return False  # nothing of Vela's is in Steam's options
+        if mode == "launcher":
             return velakit.LAUNCHER_TOKEN not in have and not launchopts.wrapped_cmd(seen)
         st = self.npu.read(appid) or {}
         if st.get("on") and seen != st.get("launch_set"):
