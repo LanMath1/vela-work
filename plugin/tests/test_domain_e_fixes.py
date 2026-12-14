@@ -639,6 +639,17 @@ class TestMidGameOverheadElimination(unittest.TestCase):
                     self.assertFalse(npu.socket_listening(p, "fsr4npud_missing"))
             self.assertEqual(reads[0], 1, f"expected 1 read of proc_net_unix, got {reads[0]}")
 
+    def test_rdr2_profile_enables_fsr2_pattern_and_disables_dxgi_spoof(self):
+        import sgsr3
+        vals = sgsr3.ini_values({
+            "appid": "1174180",
+            "exe": "RDR2.exe",
+            "inputs": ["FSR 2", "DLSS"],
+        })
+        self.assertEqual(vals[("Spoofing", "VulkanVRAM")], "8")
+        self.assertEqual(vals[("Spoofing", "Dxgi")], "false")
+        self.assertEqual(vals[("Inputs", "Fsr2Pattern")], "true")
+
 
 if __name__ == "__main__":
     unittest.main()

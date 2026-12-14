@@ -610,11 +610,23 @@ void main() {
                 bool oobOne = (oob0 != oob1);
                 occ = oobOne ? float16_t(1.0) : float16_t(0.0);
                 float16_t pick0 = oobOne ? (oob1 ? float16_t(1.0) : float16_t(0.0)) : float16_t(0.5);
-                if (oobOne) {
+                if (!oobOne && !isExtrap && mvMag2 > 4.0e-6 && warpDiff > float16_t(0.045)) {
+                    vec2 vFull = (fl.zw - fl.xy) * texSize;
+                    vec4 flAt0 = texture(uFlowTex, uv0);
+                    vec4 flAt1 = texture(uFlowTex, uv1);
+                    float err0 = length((flAt0.zw - flAt0.xy) * texSize - vFull);
+                    float err1 = length((flAt1.zw - flAt1.xy) * texSize - vFull);
+                    float asym = abs(err0 - err1);
+                    float minE = min(err0, err1);
+                    float isDisocc = smoothstep(4.5, 14.0, asym) * (1.0 - smoothstep(4.0, 12.0, minE));
+                    occ = float16_t(isDisocc) * smoothsteph(float16_t(0.045), float16_t(0.14), warpDiff);
+                    pick0 = (err0 < err1) ? float16_t(1.0) : float16_t(0.0);
+                }
+                if (occ > float16_t(0.001)) {
                     float16_t wWarp = w.z + w.w;
                     if (wWarp > float16_t(0.05)) {
                         float16_t p0 = w.z / wWarp;
-                        float16_t pFinal = mix(p0, pick0, float16_t(0.90));
+                        float16_t pFinal = mix(p0, pick0, occ * float16_t(0.90));
                         w.z = wWarp * pFinal;
                         w.w = wWarp * (float16_t(1.0) - pFinal);
                     }
@@ -774,12 +786,13 @@ void main() {
 
         if (!isStatOut) {
             float16_t warpErr = min(max3h(abs(outRgb - i0)), max3h(abs(outRgb - i1))) * pqScale;
+            float16_t hudWarpMismatch = max(warpDiff, warpErr);
             if (hudOn && mvMag2 > 2.25e-6) {
                 float16_t gradGate = smoothsteph(float16_t(0.030), float16_t(0.085), spGradMax) * dualEdgeGate;
                 float16_t instGuard = gradGate *
                                       (float16_t(1.0) - smoothsteph(float16_t(0.008), float16_t(0.024), staticDiff)) *
                                       smoothsteph(float16_t(0.030), float16_t(0.090), warpErr) *
-                                      smoothsteph(float16_t(0.020), float16_t(0.075), warpDiff);
+                                      smoothsteph(float16_t(0.020), float16_t(0.075), hudWarpMismatch);
                 float16_t tempEdge = max(dualEdgeGate,
                                          smoothsteph(float16_t(0.72), float16_t(0.92), hHere) *
                                          smoothsteph(float16_t(0.025), float16_t(0.075), spGradMax));
@@ -788,7 +801,7 @@ void main() {
                 float16_t edgeGuard = smoothsteph(float16_t(0.04), float16_t(0.12), spGradMax) * dualEdgeGate *
                                       (float16_t(1.0) - smoothsteph(float16_t(0.006), float16_t(0.018), staticDiff)) *
                                       smoothsteph(float16_t(0.018), float16_t(0.055), warpErr) *
-                                      smoothsteph(float16_t(0.018), float16_t(0.065), warpDiff);
+                                      smoothsteph(float16_t(0.018), float16_t(0.065), hudWarpMismatch);
                 f16vec3 hudTarget = mix(i1, iMix, smoothsteph(float16_t(0.008), float16_t(0.025), staticDiff));
                 outRgb = mix(outRgb, hudTarget, max(max(instGuard, tempGuard), edgeGuard));
             }
@@ -821,14 +834,14 @@ void main() {
                     float16_t tempStatG = smoothsteph(float16_t(0.62), float16_t(0.92), prevStatCnt)
                                         * (float16_t(1.0) - smoothsteph(float16_t(0.012), float16_t(0.028), sdQuad))
                                         * smoothsteph(float16_t(0.018), float16_t(0.048), warpErr)
-                                        * warpBad
+                                        * smoothsteph(float16_t(0.018), float16_t(0.052), hudWarpMismatch - staticDiff)
                                         * float16_t(smoothstep(1.2, 3.5, mvPx));
                     h3G = max(h3G, tempStatG);
                 }
 
-                if (mvPx > 3.0) {
-                    float16_t gradHud = gradHudBase * float16_t(smoothstep(3.0, 6.5, mvPx))
-                                      * smoothsteph(float16_t(0.018), float16_t(0.050), warpDiff - staticDiff);
+                if (mvPx > 1.2) {
+                    float16_t gradHud = gradHudBase * float16_t(smoothstep(1.2, 4.0, mvPx))
+                                      * smoothsteph(float16_t(0.018), float16_t(0.050), hudWarpMismatch - staticDiff);
                     h3G = max(h3G, gradHud);
                 }
                 outRgb = mix(outRgb, iMix, h3G);

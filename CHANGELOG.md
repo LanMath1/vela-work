@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.27.3 (2026-12-14)
+
+- **Cleaner motion in Frame Generation:**
+  - Reduced ghosting and halos around moving characters and object edges when the camera pans or rotates quickly in front of a moving background.
+  - Improved protection for thin on-screen text, icons, and semi-transparent HUD overlays over smooth moving backgrounds (such as snow, ice, or sky) so menus and indicators stay sharp and solid during camera movement.
+- **Steadier Universal Upscaling in motion:**
+  - Reduced flickering and shimmering on fine high-contrast details, foliage, rink markings, and thin outlines while moving the camera with Anti-Shimmer enabled, while keeping crisp edges clean and sharp.
+- **Game fixes & documentation:**
+  - Fixed *Cyberpunk 2077* crashing on load or dropping to half frame rate when using Anti-Lag together with Frame Generation.
+  - Updated the built-in *Red Dead Redemption 2* profile so FSR 2 is picked up cleanly without visual glitches or crashes.
+  - Updated the README to match the simplified **Light / Balanced / Quality** Universal Upscaling mode names.
+- *Uses NPU Package 41 (no NPU reinstall needed if you already have Package 41; available via the in-panel NPU updater or `install-vela-npu.sh`).*
+
 ## 0.27.2 (2026-12-14)
 
 - **Simpler, clearer Universal Upscaling menu:**

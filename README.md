@@ -84,7 +84,7 @@ Thousands of indie games, JRPGs, classics, and older PC titles have no upscaler 
 | :--- | :--- | ---: | ---: | ---: | :--- |
 | **Native 1080p** (Vela Off) | `1920×1080` | `58.9 FPS` | Baseline | - | Sharp baseline, dips below 60 FPS (`7.8 W`) |
 | **540p GPU Stretch** (Vela Off) | `960×540 -> 1080p` | `79.9 FPS` | `+36%` | - | Fast (`5.4 W`), but noticeably soft stairs, fox & grass |
-| **Vela Universal NPU** *(CuNNy HQ)* | `960×540 -> 1080p` | **`75.5 FPS`** | **`+28%`** | **`3.96 ms`** | **Cruises above 60 FPS with near-native 1080p sharpness** |
+| **Vela Universal Upscale** *(Quality, NPU)* | `960×540 -> 1080p` | **`75.5 FPS`** | **`+28%`** | **`3.96 ms`** | **Cruises above 60 FPS with near-native 1080p sharpness** |
 
 <sub>Measured live end-to-end on Retroid Pocket 6 in TUNIC's 3D Overworld beach scene with identical camera (`0.24 ms` average NPU wait).</sub>
 
@@ -117,7 +117,7 @@ Thousands of indie games, JRPGs, classics, and older PC titles have no upscaler 
 | | |
 |---|---|
 | **FSR 4 & FSR 4 Fast on the NPU** <br> Full AMD FSR 4 quality running on the Hexagon NPU in 2-3.7 ms, leaving the GPU free for your game. | **2× / 3× / 4× & Target FPS FrameGen** <br> Smooth AI frame generation with Auto mode, Target 60/90/120/144 FPS, HUD protection, HDR10, and VRR OLED pacing. |
-| **Universal NPU Upscale** <br> Crisp AI upscaling (`CuNNy` & `CuNNy HQ`) for games with no built-in upscaler on both 16:9 and 16:10 displays up to 1440p. | **Battery & Thermal Controls** <br> Live NPU Power Modes (Eco / Auto / Performance), Auto-Eco below 25% battery, automatic idle sleep, and thermal throttling guard. |
+| **Universal Upscale (Light / Balanced / Quality)** <br> Crisp 0 ms 1080p edge smoothing (**Light**) and NPU AI upscaling (**Balanced** & **Quality**) for games with no built-in upscaler on both 16:9 and 16:10 displays up to 1440p. | **Battery & Thermal Controls** <br> Live NPU Power Modes (Eco / Auto / Performance), Auto-Eco below 25% battery, automatic idle sleep, and thermal throttling guard. |
 | **Live In-Game Switching** <br> Switch upscalers, internal grids, sharpness, or FrameGen while playing. Setting **Off** leaves your game folder completely untouched. | **Smart Advisor & Conflict Guard** <br> Detects conflicting launch options (external frame generators or FPS limiters) and offers one-click tuning tips in 11 languages. |
 
 ---
@@ -128,7 +128,7 @@ Thousands of indie games, JRPGs, classics, and older PC titles have no upscaler 
 | :--- | :--- | :--- | :--- |
 | **FSR 4** | Maximum sharpness & clarity | Hexagon NPU | Best overall image quality in DX12, DX11, and Vulkan games with DLSS / FSR / XeSS |
 | **FSR 4 Fast** | Best FPS + stacking with FrameGen | Hexagon NPU | Half the GPU cost of standard FSR 4 with smooth, stable edges |
-| **Universal NPU (CuNNy / HQ)** | Games without DLSS / FSR / XeSS | Hexagon NPU | Upscales 540p, 720p, or 800p to crisp 1080p, 1200p, or 1440p |
+| **Universal Upscale (Light / Balanced / Quality)** | Games without DLSS / FSR / XeSS | GPU (Light) / Hexagon NPU | Crisp 1080p AA (**Light**) or NPU upscaling from 540p, 720p, or 800p to 1080p, 1200p, or 1440p |
 | **FSR 3** | GPU-only fallback | Adreno GPU | Works without the NPU package and on Snapdragon 865 handhelds |
 | **SGSR 2** | Lightest GPU upscaler | Adreno GPU | Minimal GPU cost for older chips or maximum headroom |
 | **Off** | Untouched game | Native | Cleanly removes Vela overlay on next launch |

@@ -122,8 +122,13 @@ PROFILES = {
     "1448440": {"name": "Wo Long: Fallen Dynasty", "ini": {("Spoofing", "Dxgi"): "false"}},
     # Shadow of the Tomb Raider: avoid DXGI spoofing crash on Adreno 830 (VELA-HQUUFL).
     "750920": {"name": "Shadow of the Tomb Raider", "ini": {("Spoofing", "Dxgi"): "false"}},
-    # Red Dead Redemption 2: report 8 GB Vulkan VRAM so the Graphics menu does not block changes on handheld unified RAM.
-    "1174180": {"name": "Red Dead Redemption 2", "ini": {("Spoofing", "VulkanVRAM"): "8"}},
+    # Red Dead Redemption 2: 8 GB Vulkan VRAM so Graphics menu unlocks, Dxgi=false (matches OptiScaler quirk),
+    # and Fsr2Pattern=true because RDR2 links FSR 2 statically inside RDR2.exe without a separate DLL (VELA-G5PDNY).
+    "1174180": {"name": "Red Dead Redemption 2", "ini": {
+        ("Spoofing", "VulkanVRAM"): "8",
+        ("Spoofing", "Dxgi"): "false",
+        ("Inputs", "Fsr2Pattern"): "true",
+    }},
 }
 
 

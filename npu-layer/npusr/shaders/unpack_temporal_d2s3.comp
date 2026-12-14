@@ -228,7 +228,7 @@ f16vec3 applyPostRcas(f16vec3 e, f16vec3 b, f16vec3 d, f16vec3 f, f16vec3 h,
         ((dV1 * (lb2 - le) > float16_t(0.0)) && (abs(dV0) < float16_t(0.20) * lRange) && (min(abs(dV1), abs(lb2 - le)) > float16_t(0.25) * lRange)));
     bool isThinDiag = (abs(float16_t(4.0) * le - (lb + ld + lf + lh)) > float16_t(0.65) * lRange);
     float16_t contrastGate = smoothsteph(float16_t(0.024), float16_t(0.070), lRange);
-    float16_t shimmerDamp = float16_t(1.0) - wAA * float16_t(0.55);
+    float16_t shimmerDamp = float16_t(1.0) - wAA * float16_t(0.82);
     lobe *= ((isThin1 || isThin2 || isThinDiag) ? thinMul : normMul) * contrastGate * shimmerDamp * (float16_t(1.0) - uiProtect * float16_t(0.75));
     float16_t lSharp = (lobe * (lb + ld + lf + lh) + le) / max(float16_t(4.0) * lobe + float16_t(1.0), float16_t(1e-3));
     lSharp = clamp(lSharp, mn, mx);
@@ -456,7 +456,7 @@ void main() {
         } else {
             vec2 blkMv = vec2(blkMvH);
             float16_t blkSpeedPx = float16_t(length(blkMv * texSize));
-            float16_t motionFac = clamp(blkSpeedPx * float16_t(0.06) + flowGradPx * float16_t(0.14), float16_t(0.0), float16_t(1.0));
+            float16_t motionFac = clamp(blkSpeedPx * float16_t(0.045) + flowGradPx * float16_t(0.14), float16_t(0.0), float16_t(1.0));
             float16_t flowConf = float16_t(1.0) - smoothsteph(float16_t(0.8), float16_t(3.5), flowGradPx);
             float16_t subpixAtten = (pc.hasFlow != 0) ? mix(float16_t(0.55), float16_t(1.0), smoothsteph(float16_t(0.15), float16_t(1.2), blkSpeedPx)) : float16_t(1.0);
             float16_t gamma = (pc.hasFlow != 0) ? mix(float16_t(1.15), float16_t(0.90), motionFac) : float16_t(1.0);
@@ -512,7 +512,7 @@ void main() {
                             float16_t shimmerConf = (pc.hasFlow != 0)
                                 ? (flowConf * smoothsteph(float16_t(0.045), float16_t(0.16), lSpan)
                                             * max(movingShimmer, staticShimmer)
-                                            * (float16_t(1.0) - smoothsteph(float16_t(0.015), float16_t(0.065), hullDist)))
+                                            * (float16_t(1.0) - smoothsteph(float16_t(0.025), float16_t(0.095), hullDist)))
                                 : float16_t(0.0);
 
                             float16_t gammaPx = (smoothPanBlk && sigma.x > float16_t(0.05)) ? max(gamma, float16_t(1.25)) : gamma;
@@ -553,7 +553,9 @@ void main() {
                                 wAA = float16_t(0.0);
                             } else if (pc.hasFlow != 0) {
                                 float16_t sigmaNorm = max(sigma.x + float16_t(0.5) * (sigma.y + sigma.z), float16_t(0.015));
-                                float16_t rLuma  = smoothsteph(float16_t(0.06),  float16_t(0.22), lumaDiff);
+                                float16_t lumaLo = float16_t(0.06) + lSpan * float16_t(0.28);
+                                float16_t lumaHi = float16_t(0.22) + lSpan * float16_t(0.45);
+                                float16_t rLuma  = smoothsteph(lumaLo, lumaHi, lumaDiff);
                                 float16_t rClip  = smoothsteph(float16_t(0.045), float16_t(0.18), clipDist);
                                 float16_t rEdge  = smoothsteph(float16_t(1.2),   float16_t(5.0),  flowGradPx);
                                 float16_t rClipZ = smoothsteph(float16_t(1.2),   float16_t(3.2),  clipDist / sigmaNorm)
@@ -577,7 +579,7 @@ void main() {
                             }
                             vec2 borderPx = min(prevUv, vec2(1.0) - prevUv) * texSize;
                             float16_t edgeRamp = float16_t(1.0) - smoothsteph(float16_t(0.0), float16_t(1.5), float16_t(min(borderPx.x, borderPx.y)));
-                            float16_t effBlkA = mix(blkAlpha, max(float16_t(pc.baseAlpha) * float16_t(0.85), float16_t(0.18)), shimmerConf * float16_t(0.75));
+                            float16_t effBlkA = mix(blkAlpha, max(float16_t(pc.baseAlpha) * float16_t(0.72), float16_t(0.14)), shimmerConf * float16_t(0.85));
                             float16_t alpha = lockedStaticHud ? hudAlpha
                                 : clamp(mix(mix(effBlkA, float16_t(1.0), reject), float16_t(1.0), edgeRamp), float16_t(0.05), float16_t(1.0));
                             outRgb = yCoCgToRgb(mix(clippedHistYcc, curYcc, alpha));

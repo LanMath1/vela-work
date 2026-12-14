@@ -620,12 +620,12 @@ def apply_anti_lag_env(env, appid=None, kits=None, args=None, game_dir=None):
         return env
     out = dict(env)
     defaults = (
-        "dxgi.maxFrameLatency = 1; d3d9.maxFrameLatency = 1; "
+        "dxgi.maxFrameLatency = 2; d3d9.maxFrameLatency = 2; "
         "dxvk.latencySleep = True; dxvk.disableNvLowLatency2 = True; dxvk.enableNvLowLatency2 = False"
     )
     existing_dxvk = (out.get("DXVK_CONFIG") or "").strip().strip(";")
     out["DXVK_CONFIG"] = f"{defaults}; {existing_dxvk}" if existing_dxvk else defaults
-    out.setdefault("VKD3D_SWAPCHAIN_LATENCY_FRAMES", "1")
+    out.setdefault("VKD3D_SWAPCHAIN_LATENCY_FRAMES", "2")
     out["VELA_ANTI_LAG"] = "1"
     return out
 

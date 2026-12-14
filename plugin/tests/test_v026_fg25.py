@@ -119,19 +119,20 @@ with tempfile.TemporaryDirectory() as tmp:
     user_env = {
         "STEAM_COMPAT_APP_ID": "1091500",
         "DXVK_CONFIG": "dxgi.maxFrameLatency = 3; dxgi.syncInterval = 0",
-        "VKD3D_SWAPCHAIN_LATENCY_FRAMES": "2",
+        "VKD3D_SWAPCHAIN_LATENCY_FRAMES": "3",
     }
     res_saved = vela_launch.apply_anti_lag_env(user_env, appid="1091500", kits=kits, args=["game.exe"])
     ok(res_saved["VELA_ANTI_LAG"] == "1", res_saved)
-    ok(res_saved["VKD3D_SWAPCHAIN_LATENCY_FRAMES"] == "2", "must preserve explicit user VKD3D_SWAPCHAIN_LATENCY_FRAMES")
+    ok(res_saved["VKD3D_SWAPCHAIN_LATENCY_FRAMES"] == "3", "must preserve explicit user VKD3D_SWAPCHAIN_LATENCY_FRAMES")
     dxvk_cfg = res_saved["DXVK_CONFIG"]
     ok("dxvk.latencySleep = True" in dxvk_cfg and "dxvk.disableNvLowLatency2 = True" in dxvk_cfg, dxvk_cfg)
     ok(dxvk_cfg.endswith("dxgi.maxFrameLatency = 3; dxgi.syncInterval = 0"), f"user override must trail defaults: {dxvk_cfg}")
 
-    # 4b. Activates from VELA_ANTI_LAG=1 even without saved state and sets VKD3D latency=1 when absent
+    # 4b. Activates from VELA_ANTI_LAG=1 even without saved state and sets latency=2 when absent (queue >=2 avoids 1F FG stall)
     res_env = vela_launch.apply_anti_lag_env({"VELA_ANTI_LAG": "1"}, appid="999999", kits=kits, args=["game.exe"])
-    ok(res_env["VKD3D_SWAPCHAIN_LATENCY_FRAMES"] == "1", res_env)
-    ok("dxgi.maxFrameLatency = 1" in res_env["DXVK_CONFIG"], res_env)
+    ok(res_env["VKD3D_SWAPCHAIN_LATENCY_FRAMES"] == "2", res_env)
+    ok("dxgi.maxFrameLatency = 2" in res_env["DXVK_CONFIG"], res_env)
+    ok("d3d9.maxFrameLatency = 2" in res_env["DXVK_CONFIG"], res_env)
 
     # 4c. Skips when DISABLE_VELA_NPUFG=1 or anti-cheat
     res_dis = vela_launch.apply_anti_lag_env(
