@@ -18,7 +18,7 @@ import vela_launch
 
 LAUNCHER_REL = ".local/share/vela/bin/vela-launch"
 LAUNCHER_TOKEN = "~/" + LAUNCHER_REL  # Steam runs the options through a shell: ~ is the player's home
-ARMADA_LAUNCH = "/usr/libexec/armada/armada-game-launch"
+ARMADA_FEATURES = "/usr/share/armada/plugin-features"
 MODES = ("wrapper", "launcher", "copy")
 _KITS_LINE = 'KITS = os.path.expanduser("~/homebrew/settings/Vela/kits")'
 
@@ -52,14 +52,13 @@ def install_launcher(home, kits_dir, src=None):
     return dst
 
 
-def wrapper_supported(path=ARMADA_LAUNCH):
-    """The device's armada-game-launch runs Decky plugin wrappers (Armada PR 839)."""
+def wrapper_supported(path=ARMADA_FEATURES):
+    """The device's armada-game-launch runs Decky plugin wrappers (Armada PR 839): the build lists launch.wrapper."""
     try:
         with open(path, encoding="utf-8", errors="replace") as f:
-            text = f.read()
+            return "launch.wrapper" in f.read().split()
     except OSError:
         return False
-    return "plugin_wrappers" in text or ('"armada"' in text and '"wrapper"' in text)
 
 
 def plugin_declares_wrapper(plugin_dir):

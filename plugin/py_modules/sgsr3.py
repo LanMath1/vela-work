@@ -2012,15 +2012,19 @@ class Sgsr3:
         st = self.read_state(d) if d else None
         if st is None:
             return None
-        return st.get("mode", "launcher") if self._is_kit(d) else "copy"
+        return self._overlay_mode(st) if self._is_kit(d) else "copy"
+
+    def _overlay_mode(self, st):
+        """"wrapper" or "launcher" for a kit. The kit is the same in both, so the device decides: a game set up before an
+        Armada update (or a rollback) follows the build that runs now."""
+        return self.new_mode if self.new_mode in ("wrapper", "launcher") else st.get("mode", "launcher")
 
     def setup_mode(self, appid, launch_options=None):
         """The game's mode, or the one a setup now would give it (_new_mode)."""
         return self.install_mode(appid) or self._new_mode(appid, launch_options)
 
     def _new_mode(self, appid, launch_options=None):
-        """The device's overlay mode when the overlay works over this game's folder, else "copy". The Armada wrappers run
-        from armada-game-launch: options without it (Steam's options as read) get the launcher token instead."""
+        """The device's overlay mode when the overlay works over this game's folder, else "copy"."""
         if self.new_mode not in ("wrapper", "launcher"):
             return "copy"
         if isinstance(launch_options, str) and launchopts.wrapped_cmd(launch_options):
@@ -2047,9 +2051,6 @@ class Sgsr3:
             return "copy"
         if not self.overlay_ok(appid, sc):
             return "copy"
-        if self.new_mode == "wrapper" and isinstance(launch_options, str) and \
-                "armada-game-launch" not in launch_options:
-            return "launcher"
         return self.new_mode
 
     def overlay_ok(self, appid, sc=None):
@@ -2810,7 +2811,7 @@ class Sgsr3:
             opts.update(self.migrate(st.get("opts")))
             out["opts"] = opts
             out["installed_version"] = st.get("version", "")
-            out["install_mode"] = st.get("mode", "launcher") if self._is_kit(d) else "copy"
+            out["install_mode"] = self._overlay_mode(st) if self._is_kit(d) else "copy"
             if kit["static"]:
                 # 0.8.11: an older interceptor of ours is not "changed" (refresh_dll replaces it while the game is closed)
                 sd = self.static_dxgi(d, st, kit) if os.path.isfile(kit["src"]["dxgi.dll"]) else None
@@ -2895,7 +2896,7 @@ class Sgsr3:
             if mode != "copy":
                 d = self.kit_files(appid)
         else:
-            mode = st.get("mode", "launcher") if self._is_kit(d) else "copy"
+            mode = self._overlay_mode(st) if self._is_kit(d) else "copy"
         if st is None and launch_options is None:
             # 0.8.17: never set up a game on options Vela could not read (0.8.16 wrote its own over the player's)
             raise RuntimeError(NOT_READ)

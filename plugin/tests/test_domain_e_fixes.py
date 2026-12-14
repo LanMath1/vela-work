@@ -58,6 +58,7 @@ import npu_updater  # noqa: E402
 import report  # noqa: E402
 import sgsr3  # noqa: E402
 import vela_launch  # noqa: E402
+import velakit  # noqa: E402
 
 
 def _write(path, data):
@@ -184,6 +185,35 @@ class TestOrphanedNpuSrFix(unittest.TestCase):
                 self.assertEqual(r_fsr4["launch_options"], user_orig)
                 r_off = P._apply_model("1850570", "off", r_fsr4["launch_options"], None)
                 self.assertEqual(r_off["launch_options"], user_orig)
+
+    def test_launcher_setup_follows_an_armada_update_and_rollback(self):
+        appid, user = "1850570", "FOO=1 /usr/libexec/armada/armada-game-launch %command%"
+        token = velakit.LAUNCHER_TOKEN
+        with tempfile.TemporaryDirectory() as tmp:
+            P = self._make_plugin(tmp, new_mode="launcher")
+            with mock.patch.object(gameutil, "running_appids", return_value=set()):
+                self.assertIn(token, P._apply_model(appid, "fsr4", user, "Default")["launch_options"])
+
+                # The update lists launch.wrapper and takes the token out: Vela does not put it back
+                P.s3.new_mode = "wrapper"
+                P._launch_seen = {appid: user}
+                self.assertFalse(P._launch_pending(appid, P.s3.status(appid)))
+                self.assertEqual(P._launch_fix_seen(appid, user)["launch_options"], user)
+                self.assertEqual(P._apply_model(appid, "fsr3", user, "Default")["launch_options"], user)
+
+                # Rolled back: launch_fix puts it in again, Off takes exactly it out
+                P.s3.new_mode = "launcher"
+                self.assertTrue(P._launch_pending(appid, P.s3.status(appid)))
+                fixed = P._launch_fix_seen(appid, user)["launch_options"]
+                self.assertEqual(fixed, token + " " + user)
+                self.assertEqual(P._apply_model(appid, "off", fixed, None)["launch_options"], user)
+
+    def test_wrapper_mode_does_not_need_the_launcher_in_the_options(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            P = self._make_plugin(tmp, new_mode="wrapper")
+            with mock.patch.object(gameutil, "running_appids", return_value=set()):
+                self.assertEqual(P._apply_model("1850570", "fsr4", "%command%", "Default")["launch_options"], "%command%")
+                self.assertEqual(P.s3.install_mode("1850570"), "wrapper")
 
 
 class TestAntiCheatAndVelaOffGuard(unittest.TestCase):
