@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.27.2 (2026-12-14)
+
+- **Simpler, clearer Universal Upscaling menu:**
+  - Renamed the three Universal Upscaling modes to plain, self-explanatory names across all 11 languages: **Light** (0 ms NPU, crisp 1080p edge smoothing and low power), **Balanced** (fast NPU upscaling for 720p/540p and Frame Generation), and **Quality** (sharpest NPU upscaling), with a short one-line guide right below the modes.
+  - Unified the settings layout so all three modes consistently show the exact same three controls (**Source Resolution**, **Anti-Shimmer**, and **Sharpness**) without options appearing or disappearing as you switch modes, and removed the redundant manual edge-smoothing switch from the main screen.
+- *Uses NPU Package 41 (no NPU reinstall needed if you already have Package 41; available via the in-panel NPU updater or `install-vela-npu.sh`).*
+
 ## 0.27.1 (2026-12-14)
 
 - **Rock-solid static contours in Frame Generation and Universal Upscaling:**

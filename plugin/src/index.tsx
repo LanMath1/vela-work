@@ -1369,12 +1369,12 @@ function Content() {
         srPillText = `${mName}${tag}`;
         srPillTone = kitNeedsRestart || status?.dot === YELLOW || status?.dot === RED ? "amber" : "green";
       } else if (nx && srModel !== "off") {
-        const srTitle = srModel === "cunny_hq" ? t("npu_extra.sr.cunnyHq") : srModel === "enhance" ? t("npu_extra.sr.enhance") : srModel === "cunny" ? "CuNNy" : "QuickSRNet";
-        const srShort = srModel === "cunny_hq" ? "CuNNy HQ" : srModel === "enhance" ? t("npu_extra.sr.enhance") : srModel === "cunny" ? "CuNNy" : "QSR";
+        const srTitle = srModel === "cunny_hq" ? t("npu_extra.sr.cunnyHq") : srModel === "enhance" ? t("npu_extra.sr.enhance") : srModel === "cunny" ? t("npu_extra.sr.cunny") : "QuickSRNet";
+        const srShort = srModel === "cunny_hq" ? t("npu_extra.sr.cunnyHq") : srModel === "enhance" ? t("npu_extra.sr.enhance") : srModel === "cunny" ? t("npu_extra.sr.cunny") : "QSR";
         const activeGraphShort = srTel?.graph === "enhance_0ms" ? t("npu_extra.sr.enhance")
-          : srTel?.graph === "ewa_jinc2_0ms" ? "EWA 0ms"
-          : (srTel?.graph?.startsWith("cunny_8x32_") || srTel?.graph?.startsWith("cunny8x32_")) ? "CuNNy HQ"
-          : (srTel?.graph?.startsWith("cunny_") || srTel?.graph?.startsWith("cunny4x32_")) ? "CuNNy"
+          : srTel?.graph === "ewa_jinc2_0ms" ? t("npu_extra.sr.enhance")
+          : (srTel?.graph?.startsWith("cunny_8x32_") || srTel?.graph?.startsWith("cunny8x32_")) ? t("npu_extra.sr.cunnyHq")
+          : (srTel?.graph?.startsWith("cunny_") || srTel?.graph?.startsWith("cunny4x32_")) ? t("npu_extra.sr.cunny")
           : srTel?.graph?.startsWith("qsr_") ? "QSR"
           : srTel?.graph?.startsWith("sesr_") ? "SESR" : srShort;
         if (srNeedsRestart) {
@@ -1590,14 +1590,14 @@ function Content() {
         ? nx.sr_models.filter((m): m is SrModelInfo => m.id === "enhance" || m.id === "cunny" || m.id === "cunny_hq")
         : [
             { id: "enhance" as const, name: t("npu_extra.sr.enhance"), tag: t("npu_extra.sr.enhanceTag"), ready: !!nx.sr_layer },
-            { id: "cunny" as const, name: "CuNNy", tag: t("npu_extra.sr.cunnyTag"), ready: !!nx.sr_cunny_ready },
+            { id: "cunny" as const, name: t("npu_extra.sr.cunny"), tag: t("npu_extra.sr.cunnyTag"), ready: !!nx.sr_cunny_ready },
             ...(nx.sr_cunny_hq_ready ? [{ id: "cunny_hq" as const, name: t("npu_extra.sr.cunnyHq"), tag: t("npu_extra.sr.cunnyHqTag"), ready: true }] : []),
           ];
       const modelTiles: { id: SrModelId; name: string; tag: string; ok: boolean }[] = [
         { id: "off", name: t("off_title"), tag: modelTag("off"), ok: true },
         ...availModels.map((m) => ({
           id: m.id as SrModelId,
-          name: m.id === "cunny_hq" ? t("npu_extra.sr.cunnyHq") : m.id === "enhance" ? t("npu_extra.sr.enhance") : m.name,
+          name: m.id === "cunny_hq" ? t("npu_extra.sr.cunnyHq") : m.id === "enhance" ? t("npu_extra.sr.enhance") : m.id === "cunny" ? t("npu_extra.sr.cunny") : m.name,
           tag: m.id === "enhance" ? t("npu_extra.sr.enhanceTag") : m.id === "cunny" ? t("npu_extra.sr.cunnyTag") : m.id === "cunny_hq" ? t("npu_extra.sr.cunnyHqTag") : m.tag,
           ok: m.ready,
         })),
@@ -1605,7 +1605,6 @@ function Content() {
       const curSharp = typeof nx.sr_sharp === "number" ? nx.sr_sharp : 0;
       const curEdgeAa = typeof nx.sr_edge_aa === "number" ? nx.sr_edge_aa : 2;
       const sharpLevels: readonly number[] = [0, 1, 2, 3];
-      const edgeAaLevels: readonly number[] = [0, 1, 2];
       const curInRes: SrInResId = nx.sr_in_res ?? "auto";
       const dispW = srTel?.outW || srTel?.inW || (typeof window !== "undefined" ? window.screen?.width : 0) || 1920;
       const dispH = srTel?.outH || srTel?.inH || (typeof window !== "undefined" ? window.screen?.height : 0) || 1080;
@@ -1653,6 +1652,29 @@ function Content() {
               })}
             </Focusable>
           ))}
+          <div style={{ fontSize: 10.5, color: "#94a3b8", lineHeight: 1.35, padding: "0 2px" }}>
+            {t("npu_extra.sr.modeGuide")}
+          </div>
+          {srModel !== "off" && (
+            <Focusable style={{ display: "flex", flexDirection: "column", gap: 4 }} flow-children="column">
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "1px 2px 0" }}>
+                <span style={SECTION_LABEL}>{t("npu_extra.sr.inRes")}</span>
+                <span style={{ fontSize: 10.5, color: "#94a3b8" }}>{t("npu_extra.sr.sharpLive")}</span>
+              </div>
+              <Focusable style={{ display: "flex", gap: 4 }} flow-children="row">
+                {inResOpts.map((opt) => {
+                  const lit = curInRes === opt.id;
+                  return (
+                    <VelaBtn key={opt.id} variant="tile" active={lit} busy={busy}
+                      onClick={() => !lit && pickNpuSr(srModel, srRes, !!nx.sr_temporal, curSharp, opt.id, curEdgeAa)}
+                      style={{ padding: "6px 2px", textAlign: "center", fontSize: 11, fontWeight: lit ? 700 : 600 }}>
+                      {opt.label}
+                    </VelaBtn>
+                  );
+                })}
+              </Focusable>
+            </Focusable>
+          )}
           {srModel !== "off" && (
             <VelaToggleRow
               label={t("npu_extra.sr.temporal")}
@@ -1676,46 +1698,6 @@ function Content() {
                       onClick={() => !lit && pickNpuSr(srModel, srRes, !!nx.sr_temporal, lvl, nx.sr_in_res ?? "auto", curEdgeAa)}
                       style={{ padding: "6px 2px", textAlign: "center", fontSize: 11, fontWeight: lit ? 700 : 600 }}>
                       {t(`npu_extra.sr.sharp.${lvl}` as Key)}
-                    </VelaBtn>
-                  );
-                })}
-              </Focusable>
-            </Focusable>
-          )}
-          {srModel !== "off" && srModel !== "enhance" && !nx.sr_temporal && (
-            <Focusable style={{ display: "flex", flexDirection: "column", gap: 4 }} flow-children="column">
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "1px 2px 0" }}>
-                <span style={SECTION_LABEL}>{t("npu_extra.sr.edgeAa")}</span>
-                <span style={{ fontSize: 10.5, color: "#94a3b8" }}>{t("npu_extra.sr.sharpLive")}</span>
-              </div>
-              <Focusable style={{ display: "flex", gap: 4 }} flow-children="row">
-                {edgeAaLevels.map((lvl) => {
-                  const lit = curEdgeAa === lvl;
-                  return (
-                    <VelaBtn key={lvl} variant="tile" active={lit} busy={busy}
-                      onClick={() => !lit && pickNpuSr(srModel, srRes, !!nx.sr_temporal, curSharp, nx.sr_in_res ?? "auto", lvl)}
-                      style={{ padding: "6px 2px", textAlign: "center", fontSize: 11, fontWeight: lit ? 700 : 600 }}>
-                      {t(`npu_extra.sr.edgeAa.${lvl}` as Key)}
-                    </VelaBtn>
-                  );
-                })}
-              </Focusable>
-            </Focusable>
-          )}
-          {srModel !== "off" && srModel !== "enhance" && (
-            <Focusable style={{ display: "flex", flexDirection: "column", gap: 4 }} flow-children="column">
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "1px 2px 0" }}>
-                <span style={SECTION_LABEL}>{t("npu_extra.sr.inRes")}</span>
-                <span style={{ fontSize: 10.5, color: "#94a3b8" }}>{t("npu_extra.sr.sharpLive")}</span>
-              </div>
-              <Focusable style={{ display: "flex", gap: 4 }} flow-children="row">
-                {inResOpts.map((opt) => {
-                  const lit = curInRes === opt.id;
-                  return (
-                    <VelaBtn key={opt.id} variant="tile" active={lit} busy={busy}
-                      onClick={() => !lit && pickNpuSr(srModel, srRes, !!nx.sr_temporal, curSharp, opt.id, curEdgeAa)}
-                      style={{ padding: "6px 2px", textAlign: "center", fontSize: 11, fontWeight: lit ? 700 : 600 }}>
-                      {opt.label}
                     </VelaBtn>
                   );
                 })}
@@ -1766,7 +1748,7 @@ function Content() {
             </Focusable>
           ) : gs.running && srModel !== "off" && srTel?.state === "active" ? (
             <div style={{ ...HINT_LINE, color: "#6ee7b7", fontWeight: 500 }}>
-              ● {t("npu_extra.sr.active")} · {srTel.graph === "enhance_0ms" ? t("npu_extra.sr.enhance") : srTel.graph === "ewa_jinc2_0ms" ? "EWA 0ms" : (srTel.graph?.startsWith("cunny_8x32_") || srTel.graph?.startsWith("cunny8x32_")) ? t("npu_extra.sr.cunnyHq") : (srTel.graph?.startsWith("cunny_") || srTel.graph?.startsWith("cunny4x32_")) ? "CuNNy" : srTel.graph?.startsWith("qsr_") ? "QuickSRNet" : srModel === "cunny_hq" ? t("npu_extra.sr.cunnyHq") : srModel === "enhance" ? t("npu_extra.sr.enhance") : srModel === "cunny" ? "CuNNy" : "QuickSRNet"} · {srTel.inW}×{srTel.inH} → {srTel.outW}×{srTel.outH} · {srTel.npuMs.toFixed(1)} ms
+              ● {t("npu_extra.sr.active")} · {srTel.graph === "enhance_0ms" ? t("npu_extra.sr.enhance") : srTel.graph === "ewa_jinc2_0ms" ? t("npu_extra.sr.enhance") : (srTel.graph?.startsWith("cunny_8x32_") || srTel.graph?.startsWith("cunny8x32_")) ? t("npu_extra.sr.cunnyHq") : (srTel.graph?.startsWith("cunny_") || srTel.graph?.startsWith("cunny4x32_")) ? t("npu_extra.sr.cunny") : srTel.graph?.startsWith("qsr_") ? "QuickSRNet" : srModel === "cunny_hq" ? t("npu_extra.sr.cunnyHq") : srModel === "enhance" ? t("npu_extra.sr.enhance") : srModel === "cunny" ? t("npu_extra.sr.cunny") : "QuickSRNet"} · {srTel.inW}×{srTel.inH} → {srTel.outW}×{srTel.outH} · {srTel.npuMs.toFixed(1)} ms
             </div>
           ) : srModel !== "off" ? (
             <div style={HINT_LINE}>
