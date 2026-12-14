@@ -10,6 +10,8 @@ layout(set = 0, binding = 0, std430) readonly buffer RifeFlowBuf {
     uvec2 data[];
 } uFlowIn;
 layout(set = 0, binding = 1, rgba16f) writeonly uniform image2D uFlowOut;
+layout(set = 0, binding = 2) uniform mediump sampler2D uImg0;
+layout(set = 0, binding = 3) uniform mediump sampler2D uImg1;
 
 layout(push_constant) uniform PC {
     int s1W;
@@ -66,9 +68,53 @@ void main() {
     vec2 d1 = c.zw - avg4.zw;
     float dev2 = max(dot(d0, d0), dot(d1, d1));
     float ref2 = max(dot(avg4.xy, avg4.xy), dot(avg4.zw, avg4.zw));
-    float lim2 = max(0.30 * ref2, 36.0 * pc.invW * pc.invW);
+    float lim2 = max(0.25 * ref2, 2.25 * pc.invW * pc.invW);
     if (dev2 > lim2) {
         c = clamp(c, lo, hi);
+    }
+    float mag2 = max(dot(c.xy, c.xy), dot(c.zw, c.zw));
+    if (mag2 < 5.5e-8 && ref2 < 1.2e-7) {
+        c = vec4(0.0);
+    } else if (mag2 >= 5.5e-8) {
+        // Short-circuit Zero-Motion & Endpoint-Stationarity Lock on 480x270 L2-resident R8 luma pyramid:
+        //   - Moving pixels (|I0(uv)-I1(uv)| >= 0.014) exit after just 2 L2 taps!
+        //   - Stationary pixels (contours, solid UI boxes, AND flat ice) lock phantom RIFE-U8 quantization
+        //     flow to 0.0 whenever neither endpoint p0/p1 moved or zero-motion beats shifted patch SAD!
+        vec2 uv = (vec2(gid) + 0.5) * vec2(pc.invW, pc.invH);
+        float zc0 = texture(uImg0, uv).r;
+        float zc1 = texture(uImg1, uv).r;
+        if (abs(zc0 - zc1) < 0.014) {
+            vec2 tapStep = max(vec2(1.0 / 480.0, 1.0 / 270.0), vec2(pc.invW * 0.65, pc.invH * 0.65));
+            vec2 oz0 = vec2(tapStep.x * 0.75,  tapStep.y * 0.75);
+            vec2 oz1 = vec2(tapStep.x * 0.75, -tapStep.y * 0.75);
+            float za0 = texture(uImg0, uv - oz0).r, zb0 = texture(uImg1, uv - oz0).r;
+            float za1 = texture(uImg0, uv + oz0).r, zb1 = texture(uImg1, uv + oz0).r;
+            float za2 = texture(uImg0, uv - oz1).r, zb2 = texture(uImg1, uv - oz1).r;
+            float za3 = texture(uImg0, uv + oz1).r, zb3 = texture(uImg1, uv + oz1).r;
+            float eZero = (abs(za0 - zb0) + abs(za1 - zb1) + abs(za2 - zb2) + abs(za3 - zb3)) * 0.25;
+            if (eZero < 0.012) {
+                vec2 p0 = uv + c.xy;
+                vec2 p1 = uv + c.zw;
+                float ep0 = abs(texture(uImg0, p0).r - texture(uImg1, p0).r);
+                float ep1 = abs(texture(uImg0, p1).r - texture(uImg1, p1).r);
+                bool lockZero = (max(ep0, ep1) < 0.016);
+                if (!lockZero) {
+                    float zMin = min(zc0, min(min(za0, za1), min(za2, za3)));
+                    float zMax = max(zc0, max(max(za0, za1), max(za2, za3)));
+                    if ((zMax - zMin) > 0.028) {
+                        float wa0 = texture(uImg0, p0 - oz0).r, wb0 = texture(uImg1, p1 - oz0).r;
+                        float wa1 = texture(uImg0, p0 + oz0).r, wb1 = texture(uImg1, p1 + oz0).r;
+                        float wa2 = texture(uImg0, p0 - oz1).r, wb2 = texture(uImg1, p1 - oz1).r;
+                        float wa3 = texture(uImg0, p0 + oz1).r, wb3 = texture(uImg1, p1 + oz1).r;
+                        float eFlow = (abs(wa0 - wb0) + abs(wa1 - wb1) + abs(wa2 - wb2) + abs(wa3 - wb3)) * 0.25;
+                        lockZero = (eZero < eFlow * 0.68);
+                    }
+                }
+                if (lockZero) {
+                    c = vec4(0.0);
+                }
+            }
+        }
     }
     imageStore(uFlowOut, gid, c);
 }

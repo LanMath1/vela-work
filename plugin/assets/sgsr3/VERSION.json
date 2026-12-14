@@ -1,7 +1,7 @@
 {
-  "dll": "vela-0.26.0 base B (OptiScaler upstream 6de775c5 + 8 Tier-1 cherry-picks + the Vela series; patches 0001-0008, 0010-0021, 0023, 0024, 0024b-0024d, 0025-0076 with 0043a-c; 0067-0069 UE barrier + stack scrub; 0070 Vulkan menu swapchain skip; 0071 RDR2 12on7 skip/rehook; 0072 v0.22-v0.23 fork sync; 0073 Streamline DLSS-G guard, TU100 NoFG, DXGI spoof retry, DD2/Pragmata/VK spoof; 0074 ForceXeLL guard, Halo DX12 FeatureProvider & SGSR3 cleanups; 0075 FSR4 dynamic-res size & deferred release on failed dispatch; 0076 modular FFX loader SR fallback to amd_fidelityfx_dx12.dll & FSR21 retry-loop guard)",
-  "md5": "36d955fa4760c1cae48bee3247e89df0",
-  "built": "2026-12-12",
+  "dll": "vela-0.27.1 base B (OptiScaler upstream 6de775c5 + 8 Tier-1 cherry-picks + the Vela series; patches 0001-0008, 0010-0021, 0023, 0024, 0024b-0024d, 0025-0077 with 0043a-c; 0067-0069 UE barrier + stack scrub; 0070 Vulkan menu swapchain skip; 0071 RDR2 12on7 skip/rehook; 0072 v0.22-v0.23 fork sync; 0073 Streamline DLSS-G guard, TU100 NoFG, DXGI spoof retry, DD2/Pragmata/VK spoof; 0074 ForceXeLL guard, Halo DX12 FeatureProvider & SGSR3 cleanups; 0075 FSR4 dynamic-res size & deferred release on failed dispatch; 0076 modular FFX loader SR fallback to amd_fidelityfx_dx12.dll & FSR21 retry-loop guard; 0077 D3D12 self-module proxy recursion guard)",
+  "md5": "c6b9b315325da1c2cc92a513930f7537",
+  "built": "2026-12-14",
   "source": "OptiScaler upstream 6de775c5 (2026-11-25) with Sloptiscaler f80e4da3 (OptiScaler 10.0.0.1, ARM64EC) re-applied on it + the Vela fork patches 0001-0008 and 0010-0021 + 0023, 0024, 0024b, 0024c, 0024d + 0025-0066 (REBASE, fork branch base-b 0e9b5b0c; 0000 upstream-sync, 0009 and 0022 not in this build)",
   "default": "Vela AI (student network: S6-lite (L_2e): c 12/24/48, hh 8, INT8 body, 3 maps (MAPM, MAPP, MAPT rg16f state + sigma), the previous nearness PN (r16f, ping-pong with the history), CT (R11G11B10) for head and resolve; used when vkd3d-proton's device has shaderIntegerDotProduct + shaderStorageImageExtendedFormats, else the fp16 S4s4P2b (lock-cur, --mvsel, --fuse-hd, 16x8, q11bits, alpha 0.75 pp.x); OPTI_SGSR3_RECIPE=fp16 forces P2b; OPTI_SGSR3_STUDENT=1; tensors aliased (26 -> 24 images); falls back to Vela SR on a failed start or failure in the game) and Vela SR (v1f + hp, HUD locks, F_H32H + F_Q10=1, game pre-exposure units); game image views made per call; v1f switches: OPTI_SGSR3_SQ / FLOOR / NCAP / FRESH=<k> / DISOCC / QSTOCH, OPTI_SGSR3_SOFT=<k0>; one Vela AI for every game: no extra amax cut (P2b limits the current sample inside; AMAX_FIXED 0); amax by the upscale ratio min(C <= 0.6, 0.6 (2 / r)^2.2) built in behind AMAX_BY_RATIO = false (for a model trained with it); OPTI_SGSR3_AMAX=<a> fixes it, 0 = none, OPTI_SGSR3_ALPHAK=<k>, OPTI_SGSR3_MK=<m> (student, tests only); /tmp/vela_capture training captures (inputs only, async); OPTI_SGSR3_V1CS=1 v1, OPTI_SGSR3_LINES=2, OPTI_SGSR3_NOLOCK=1 (hp kept), OPTI_SGSR3_NOHP=1, OPTI_SGSR3_NOALIAS=1, OPTI_SGSRFG=1 SGSR-FG",
   "optipatcher": "OptiPatcher.asi v0.42 (44b8106, x64), md5 270137987e5f58b0cb371a6e38c2fedb, the copy the Decky OptiScaler plugin put into Bright Memory",
@@ -89,12 +89,13 @@
     "0073",
     "0074",
     "0075",
-    "0076"
+    "0076",
+    "0077"
   ],
   "fsr4vk_npu": true,
   "npu_layer": "assets/npu/libVkLayer_VELA_npu.so md5 7ec286ded9df88b52632fc8dea71fee9 (VK_LAYER_VELA_npu v0.24.0: unified launcher skip, fsr4dev handshake decoupled from spoof_on, safe BDA/NV_low_latency strip, adaptive thermal + 3-tier HMX sleep, VelaVkPipeCache)",
-  "npu_fg_layer": "assets/npu/libVkLayer_VELA_npufg.so md5 1207c1771005f0553e20a27ffc8d4354 (VK_LAYER_VELA_npufg v0.26.0: FrameGen 2.5 with live Response Modes Fast/Instant/MaxSmooth, Ultra high-res RIFE priority over GameMV, RIFE quad-static + translucent HUD lock, clockwork IPC + hiprio EDF NPU scheduling, barrier batching, VelaVkPipeCache)",
-  "npu_sr_layer": "assets/npu/libVkLayer_VELA_npusr.so md5 829fa7659065cd5546f760ef4e68d9f1 (VK_LAYER_VELA_npusr v0.26.0: Enhance 0ms native AA & 900p EWA-Jinc2, 900p->1080p Solo NPU SSAA <-> 0ms hot-switch, zero-halo RCAS, clockwork IPC, VelaVkPipeCache)",
+  "npu_fg_layer": "assets/npu/libVkLayer_VELA_npufg.so md5 aee2ba6077acde53aab4dae14b5df708 (VK_LAYER_VELA_npufg v0.27.1: FrameGen 2.5 with live Response Modes Fast/Instant/MaxSmooth, Ultra high-res RIFE priority over GameMV, RIFE quad-static + translucent HUD lock, static contour stability lock, clockwork IPC + hiprio EDF NPU scheduling, barrier batching, VelaVkPipeCache)",
+  "npu_sr_layer": "assets/npu/libVkLayer_VELA_npusr.so md5 943b10d74c49d6760d3af01b34531b7e (VK_LAYER_VELA_npusr v0.27.1: Enhance 0ms native AA & 900p EWA-Jinc2, 900p->1080p Solo NPU SSAA <-> 0ms hot-switch, static contour lock + raised flow deadzone, zero-halo RCAS, clockwork IPC, VelaVkPipeCache)",
   "fsr3_live": true,
   "dittosr_live": true,
   "vk_live": true,

@@ -199,11 +199,15 @@ void main() {
 
             fl = vec4(flB);
             flSampleUv = uvB;
-            if (bestJump2 > 6.25) {
+            if (bestJump2 > 25.0) {
                 vec2 uvChk = clamp(uv - dtHalf * vec2(flCand.zw - flCand.xy), vec2(0.0), vec2(1.0));
                 f16vec4 flChk = f16vec4(texture(uFlowTex, uvChk));
                 vec2 dvChk = vec2(flChk.zw - flChk.xy - vB) * texSize;
-                if (dot(dvChk, dvChk) > 6.25) {
+                vec2 vChkPx = vec2(flChk.zw - flChk.xy) * texSize;
+                vec2 vCandPx = vec2(flCand.zw - flCand.xy) * texSize;
+                float vChk2 = dot(vChkPx, vChkPx);
+                if (dot(dvChk, dvChk) > 25.0 && vChk2 * (dtHalf * dtHalf) > 4.0 &&
+                    dot(vChkPx - vCandPx, vChkPx - vCandPx) <= 0.22 * vChk2) {
                     float16_t pqAdv = (!isHdr && isPqHdr) ? float16_t(1.35) : float16_t(1.0);
                     vec2 o0, o1;
                     computeFlowOffsets(vec4(flB), true, pc.t, o0, o1);
@@ -216,7 +220,7 @@ void main() {
                     s0 = toPerceptH(sanitizeHdrH(f16vec3(texture(uImg0, p0C).rgb)), isHdr);
                     s1p = toPerceptH(sanitizeHdrH(f16vec3(texture(uImg1, clamp(uv + o1, vec2(0.0), vec2(1.0))).rgb)), isHdr);
                     float16_t eC = max3h(abs(s0 - s1p)) * pqAdv;
-                    if (eC + float16_t(0.020) < eB) {
+                    if (eC + float16_t(0.024) < eB) {
                         fl = vec4(flChk);
                         flSampleUv = uvChk;
                     }
@@ -256,7 +260,8 @@ void main() {
                                 ((axisM & 2u) != 0u) ? (nearHi.y ? bC.y : bC1.y) : cN.y);
                     f16vec4 flTry = f16vec4(texelFetch(uFlowTex, cTry, 0));
                     vec2 vTry = vec2(flTry.zw - flTry.xy) * texSize;
-                    if (errOrig > float16_t(0.038) || dot(vTry, vTry) > vOrig2 * 1.30 + 9.0) {
+                    bool thinGate = dot(vTry, vTry) > max(vOrig2 * 1.45 + 25.0, 36.0);
+                    if (errOrig > float16_t(0.042) || thinGate) {
                         vec2 t0, t1;
                         computeFlowOffsets(vec4(flTry), is3x, pc.t, t0, t1);
                         vec2 r0 = uv + t0, r1 = uv + t1;
@@ -266,9 +271,9 @@ void main() {
                         f16vec3 w1 = toPerceptH(sanitizeHdrH(f16vec3(texture(uImg1, clamp(r1, vec2(0.0), vec2(1.0))).rgb)), isHdr);
                         float16_t errT = oobT ? float16_t(0.50) : (max3h(abs(w0 - w1)) * pqSnap);
                         f16vec3 midT = float16_t(0.5) * (w0 + w1);
-                        bool thinOk = (!oobT) && (errT < float16_t(0.055)) && (dot(vTry, vTry) > vOrig2 * 1.30 + 9.0) &&
+                        bool thinOk = (!oobT) && (errT < float16_t(0.050)) && thinGate &&
                                       ((max3h(abs(midT - midOrig)) * pqSnap) > float16_t(0.09));
-                        if ((errT + float16_t(0.018) < errBest && errT + float16_t(0.018) < errOrig) || thinOk) {
+                        if ((errT + float16_t(0.022) < errBest && errT + float16_t(0.022) < errOrig) || thinOk) {
                             fl = vec4(flTry);
                             errBest = errT;
                             if (isNativeT) flSampleUv = (vec2(cTry) + 0.5) / vec2(flSz);
@@ -309,7 +314,7 @@ void main() {
 
         bool isStatOut = false;
         if (isRife || hasGameMv) {
-            bool isStaticPx = (mvMag2 < (hasGameMv ? 1.7e-8 : 3.2e-8)) && (staticDiff < float16_t(0.006));
+            bool isStaticPx = (mvMag2 < (hasGameMv ? 1.7e-8 : 5.5e-8)) && (staticDiff < (hasGameMv ? float16_t(0.006) : float16_t(0.0085)));
             if (subgroupAll(isStaticPx)) {
                 if (updHud && isQuadLeader) {
                     if (hudOn) {
@@ -459,6 +464,25 @@ void main() {
                 ml1 = rawW1;
                 pRawW0 = toPerceptH(rawW0, isHdr);
                 pRawW1 = toPerceptH(rawW1, isHdr);
+                if (!oob0 && !oob1 && !hasGameMv && (isRife || isUnbiased) && hudOn && prevStatCnt > float16_t(0.55) && dualEdgeGate > float16_t(0.25) && staticDiff < float16_t(0.016) && sdQuad < float16_t(0.014)) {
+                    float16_t minMoveD = min(max3h(abs(pRawW0 - pI0)), max3h(abs(pRawW1 - pI1))) * pqScale;
+                    if (minMoveD > float16_t(0.030) && (max3h(abs(pRawW0 - pRawW1)) * pqScale) < minMoveD * float16_t(0.75)) {
+                        f16vec3 p1At0 = toPerceptH(sanitizeHdrH(f16vec3(texture(uImg1, uv0).rgb)), isHdr);
+                        f16vec3 p0At1 = toPerceptH(sanitizeHdrH(f16vec3(texture(uImg0, uv1).rgb)), isHdr);
+                        if ((max(max3h(abs(pRawW0 - p1At0)), max3h(abs(p0At1 - pRawW1))) * pqScale) < float16_t(0.025)) {
+                            fl0 = vec2(0.0);
+                            fl1 = vec2(0.0);
+                            mvMag2 = 0.0;
+                            mvBase2 = 0.0;
+                            rawW0 = i0;
+                            rawW1 = i1;
+                            ml0 = i0;
+                            ml1 = i1;
+                            pRawW0 = pI0;
+                            pRawW1 = pI1;
+                        }
+                    }
+                }
             }
 
             if (hudOn && updHud) {
@@ -839,26 +863,29 @@ void main() {
                 outRgb = mix(outRgb, ml1, hudFade * float16_t(0.85));
             }
 
-            if (!hasGameMv && isRife && staticDiff < float16_t(0.018) && mvPx < 0.85) {
-                float16_t dz = (float16_t(1.0) - smoothsteph(float16_t(0.006), float16_t(0.018), staticDiff))
-                             * float16_t(1.0 - smoothstep(0.35, 0.85, mvPx));
-                outRgb = mix(outRgb, iMix, dz);
+            if (!hasGameMv && (isRife || isUnbiased) && staticDiff < float16_t(0.018) && sdQuad < float16_t(0.016) && mvPx < 4.5) {
+                float16_t minMoveDiff = min(max3h(abs(pMl0 - pI0)), max3h(abs(pMl1 - pI1))) * pqScale;
+                bool movingCross = (mvPx > 2.5) && (minMoveDiff > float16_t(0.045)) && (warpDiff < minMoveDiff * float16_t(0.65));
+                if (!movingCross) {
+                    float16_t dz = (float16_t(1.0) - smoothsteph(float16_t(0.006), float16_t(0.018), staticDiff))
+                                 * (float16_t(1.0) - smoothsteph(float16_t(0.006), float16_t(0.016), sdQuad))
+                                 * float16_t(1.0 - smoothstep(2.8, 4.5, mvPx));
+                    outRgb = mix(outRgb, iMix, dz);
+                }
             }
-            if (hudOn && (isRife || isUnbiased || hasGameMv) && mvPx > 1.2) {
+            if (hudOn && (isRife || isUnbiased || hasGameMv) && mvPx > 0.8) {
                 float16_t h3G = float16_t(0.0);
                 if (isRife || isUnbiased || hasGameMv) {
                     float16_t isStatQuad = (float16_t(1.0) - smoothsteph(float16_t(0.006), float16_t(0.018), staticDiff))
-                                         * (float16_t(1.0) - smoothsteph(float16_t(0.006), float16_t(0.016), sdQuad))
-                                         * dualEdgeGate;
+                                         * (float16_t(1.0) - smoothsteph(float16_t(0.006), float16_t(0.016), sdQuad));
                     float16_t warpBad = smoothsteph(float16_t(0.018), float16_t(0.052), warpDiff - staticDiff);
-                    h3G = isStatQuad * warpBad * float16_t(smoothstep(1.2, 3.0, mvPx));
+                    h3G = isStatQuad * warpBad * float16_t(smoothstep(0.8, 2.5, mvPx));
 
                     float16_t tempStatG = smoothsteph(float16_t(0.62), float16_t(0.92), prevStatCnt)
-                                        * dualEdgeGate
                                         * (float16_t(1.0) - smoothsteph(float16_t(0.012), float16_t(0.028), sdQuad))
                                         * smoothsteph(float16_t(0.018), float16_t(0.048), warpErr)
                                         * warpBad
-                                        * float16_t(smoothstep(1.5, 4.0, mvPx));
+                                        * float16_t(smoothstep(1.2, 3.5, mvPx));
                     h3G = max(h3G, tempStatG);
                 }
 

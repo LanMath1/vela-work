@@ -576,6 +576,29 @@ class TestReportTelemetryFixes(unittest.TestCase):
             finally:
                 main.decky.logger.exception = old_exc
 
+    def test_send_mei_missing_file_fails_fast_with_clear_message(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = os.path.join(tmp, "settings")
+            plugin = os.path.join(tmp, "plugin")
+            _write(os.path.join(plugin, "package.json"), json.dumps({"version": "0.27.1"}))
+            attempts = [0]
+            sleeps = []
+
+            def broken_urlopen(req, **kw):
+                attempts[0] += 1
+                raise FileNotFoundError(2, "No such file or directory", "/tmp/_MEI000006d8TpVH4b/base_library.zip")
+
+            R = report.Reporter(settings, tmp, plugin, log=lambda *a: None,
+                                runner=lambda *a, **k: types.SimpleNamespace(returncode=0, stdout=""),
+                                urlopen=broken_urlopen, sleep=sleeps.append)
+            R.set_cfg(relay_url="https://example.invalid/report")
+            pv = R.build("12345", "other", "test", "%command%", None, "Shadow of War")
+            with self.assertRaises(RuntimeError) as cm:
+                R.send(pv["id"])
+            self.assertIn("Restart Decky or reboot", str(cm.exception))
+            self.assertEqual(attempts[0], 1)
+            self.assertEqual(sleeps, [])
+
 
 class TestMidGameOverheadElimination(unittest.TestCase):
     """Task 5: Zero sleep on gpufloor when opt_in=False, cached /proc/net/unix, no mid-game full walks."""

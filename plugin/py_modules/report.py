@@ -1607,6 +1607,11 @@ class Reporter:
             except (urllib.error.URLError, OSError, ValueError) as e:
                 last_err = e
                 reason = getattr(e, "reason", e)
+                msg = str(e)
+                if "_MEI" in msg or "base_library.zip" in msg:
+                    raise RuntimeError(
+                        "network:Decky temporary files were cleared. Restart Decky or reboot, then tap Send again."
+                    )
                 if attempt < len(SEND_RETRY_BACKOFFS):
                     delay = SEND_RETRY_BACKOFFS[attempt]
                     self.log(f"report: send {local_id} attempt {attempt + 1} failed ({reason}), retrying in {delay}s")

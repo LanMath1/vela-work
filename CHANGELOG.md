@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.27.1 (2026-12-14)
+
+- **Rock-solid static contours in Frame Generation and Universal Upscaling:**
+  - Fixed static object outlines, menus, and UI text subtly jittering or shimmering when the camera stands still in 2x, 3x, and 4x Frame Generation.
+  - Fixed static UI text, outlines, and fine edges wobbling when Universal Upscaling anti-shimmer is enabled (both NPU Upscaling and Enhance mode), keeping still scenes and menus completely steady without softening motion.
+- **Game compatibility & crash fixes:**
+  - Fixed a startup freeze and crash in DirectX 12 games that use the DirectX 12 compatibility path, such as *Monster Hunter Rise*.
+- **Armada Store, bug reporting & NPU installer reliability:**
+  - Added compatibility with the updated ArmadaOS game launcher integration for Armada Store.
+  - Fixed bug report uploads failing after the Decky plugin process stays running across long sessions or system updates, and made error messages clearer if a plugin restart is needed.
+  - Made the NPU system package installer and automatic rollback more reliable across updates on ArmadaOS handhelds, and prevented mismatched handheld firmware setups from leaving the NPU service half-updated.
+- *Uses NPU Package 41 (no NPU reinstall needed if you already have Package 41; available via the in-panel NPU updater or `install-vela-npu.sh`).*
+
 ## 0.27.0 (2026-12-12)
 
 - **Cleaner Frame Generation in fast motion and high-contrast scenes:**

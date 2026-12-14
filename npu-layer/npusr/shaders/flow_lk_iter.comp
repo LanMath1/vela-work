@@ -209,7 +209,9 @@ void main() {
                   / (w4.x + w4.y + w4.z + w4.w + float16_t(1.0));
     f16vec2 mvOut = clamp(mix(mvNew, mvAvg, smoothW), f16vec2(-0.5), f16vec2(0.5));
 
-    // 6) Optional fused 5-tap cross median filter + Q2 C1 smoothstep soft deadzone in pure f16vec2 LM
+    ivec2 gid = wgOrigin + ivec2(lx, ly);
+
+    // 6) Optional fused 5-tap cross median filter + C1 smoothstep soft deadzone + Zero-Motion Stationarity Lock
     if (doMedian) {
         barrier();
         sMv[ly + 1][lx + 1] = mvOut;
@@ -222,10 +224,41 @@ void main() {
             sMv[ly + 2][lx + 1]
         ), f16vec2(-0.5), f16vec2(0.5));
         vec2 mvPx = vec2(mvOut) * vec2(float(pc.w), float(pc.h));
-        mvOut *= float16_t(smoothstep(0.0009, 0.0064, dot(mvPx, mvPx)));
+        float mv2 = dot(mvPx, mvPx);
+        mvOut *= float16_t(smoothstep(0.0025, 0.0144, mv2));
+        if (mv2 > 0.0025 && gid.x < pc.w && gid.y < pc.h) {
+            float c0 = texelFetch(uCurLuma, gid, 0).r;
+            float p0 = texelFetch(uPrevLuma, gid, 0).r;
+            if (abs(c0 - p0) < 0.011) {
+                ivec2 gL = clamp(gid + ivec2(-1,  0), ivec2(0), maxCoord);
+                ivec2 gR = clamp(gid + ivec2( 1,  0), ivec2(0), maxCoord);
+                ivec2 gU = clamp(gid + ivec2( 0, -1), ivec2(0), maxCoord);
+                ivec2 gD = clamp(gid + ivec2( 0,  1), ivec2(0), maxCoord);
+                float cL = texelFetch(uCurLuma, gL, 0).r;
+                float cR = texelFetch(uCurLuma, gR, 0).r;
+                float cU = texelFetch(uCurLuma, gU, 0).r;
+                float cD = texelFetch(uCurLuma, gD, 0).r;
+                float pL = texelFetch(uPrevLuma, gL, 0).r;
+                float pR = texelFetch(uPrevLuma, gR, 0).r;
+                float pU = texelFetch(uPrevLuma, gU, 0).r;
+                float pD = texelFetch(uPrevLuma, gD, 0).r;
+                float eZero = (abs(c0 - p0) + abs(cL - pL) + abs(cR - pR) + abs(cU - pU) + abs(cD - pD)) * 0.2;
+                if (eZero < 0.009) {
+                    vec2 fmv = vec2(mvOut);
+                    float w0 = textureLod(uPrevLuma, (vec2(gid) + 0.5) * invSize + fmv, 0.0).r;
+                    float wL = textureLod(uPrevLuma, (vec2(gL)  + 0.5) * invSize + fmv, 0.0).r;
+                    float wR = textureLod(uPrevLuma, (vec2(gR)  + 0.5) * invSize + fmv, 0.0).r;
+                    float wU = textureLod(uPrevLuma, (vec2(gU)  + 0.5) * invSize + fmv, 0.0).r;
+                    float wD = textureLod(uPrevLuma, (vec2(gD)  + 0.5) * invSize + fmv, 0.0).r;
+                    float eFlow = (abs(c0 - w0) + abs(cL - wL) + abs(cR - wR) + abs(cU - wU) + abs(cD - wD)) * 0.2;
+                    if (mv2 < 0.42 || eZero <= eFlow * 0.78) {
+                        mvOut = f16vec2(0.0);
+                    }
+                }
+            }
+        }
     }
 
-    ivec2 gid = wgOrigin + ivec2(lx, ly);
     if (gid.x < pc.w && gid.y < pc.h) {
         imageStore(uFlowOut, gid, vec4(vec2(mvOut), 0.0, 0.0));
     }

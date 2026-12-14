@@ -93,22 +93,41 @@ dump_diag() {
   say "  --- service journal (last 25 lines) ---"
   journalctl -b -u vela-npu-listener.service -u "$UNIT" --no-pager -n 25 2>/dev/null | sed 's/^/  /' || true
 }
+cdsp_build_tag() {
+  [ -r "$1" ] || return 0
+  grep -aoE 'CDSP\.HT\.[0-9.]+-[0-9]+-[A-Za-z0-9-]+' "$1" 2>/dev/null | head -n 1
+}
+find_cdsp_fw() {
+  for rp in /sys/class/remoteproc/remoteproc*; do
+    [ -r "$rp/name" ] || continue
+    [ "$(cat "$rp/name" 2>/dev/null)" = cdsp ] || continue
+    fw=$(cat "$rp/firmware" 2>/dev/null || true)
+    case "$fw" in ""|*.xz) ;; *) [ -r "/usr/lib/firmware/$fw" ] && { printf '%s\n' "/usr/lib/firmware/$fw"; return 0; } ;; esac
+  done
+  [ "$CHIP" = SM8550 ] && [ -r /usr/lib/firmware/qcom/sm8550/ayn/cdsp.mbn ] && printf '%s\n' /usr/lib/firmware/qcom/sm8550/ayn/cdsp.mbn
+}
 rollback_sysext() {
   [ "$HAVE_BACKUP" = 1 ] || return 0
   say "== rolling back to previous Vela NPU package"
   systemctl stop "$UNIT" vela-npu-listener.service 2>/dev/null || true
+  systemd-sysext unmerge >/dev/null 2>&1 || true
   if [ -f "$BACKUP_DIR/armada-vela-npu.raw" ]; then
     cp -a --reflink=auto "$BACKUP_DIR/armada-vela-npu.raw" "$EXT/armada-vela-npu.raw.rb" && mv -f "$EXT/armada-vela-npu.raw.rb" "$EXT/armada-vela-npu.raw" || true
   fi
   if [ -d "$BACKUP_DIR/armada-vela-npu-qnn" ]; then
     rm -rf "$QDIR" && cp -a --reflink=auto "$BACKUP_DIR/armada-vela-npu-qnn" "$QDIR" || true
   fi
-  systemd-sysext refresh >/dev/null 2>&1 || true
+  systemd-sysext merge >/dev/null 2>&1 || systemd-sysext refresh >/dev/null 2>&1 || true
   systemctl daemon-reload >/dev/null 2>&1 || true
   systemctl restart "$UNIT" >/dev/null 2>&1 || true
-  rm -rf "$BACKUP_DIR" 2>/dev/null || true
-  HAVE_BACKUP=0
-  say "VELA_NPU_ROLLED_BACK"
+  sleep 2
+  if [ "$(systemctl is-active "$UNIT" 2>/dev/null)" = active ]; then
+    rm -rf "$BACKUP_DIR" 2>/dev/null || true
+    HAVE_BACKUP=0
+    say "VELA_NPU_ROLLED_BACK"
+  else
+    say "WARNING: rollback could not restart $UNIT; backup kept in $BACKUP_DIR; reboot once to refresh sysext"
+  fi
 }
 fail() {
   [ "$HAVE_BACKUP" = 1 ] && { dump_diag; rollback_sysext; }
@@ -172,6 +191,20 @@ echo "$DSP_FILES" | while read -r sha name; do
   else echo "  ok $name (different build than RP6; using this device's own copy)" >&2; fi
 done | grep -qx x && fail "cannot read the /cdsp/ files from $PART"
 chmod 0644 "$W"/stage/usr/lib/rfsa/adsp/*
+FW_TAG=""; [ $DRY = 1 ] || { CDSP_FW=$(find_cdsp_fw || true); [ -n "$CDSP_FW" ] && FW_TAG=$(cdsp_build_tag "$CDSP_FW"); }
+PART_TAG=$(cdsp_build_tag "$W/stage/usr/lib/rfsa/adsp/fastrpc_shell_unsigned_3")
+if [ $DRY = 0 ] && [ -z "${VELA_NPU_PART:-}" ] && [ "$FORCE" = 0 ] && [ -n "$FW_TAG" ] && \
+   [ -r "$QDIR/usr/lib/rfsa/adsp/fastrpc_shell_unsigned_3" ] && [ -r "$QDIR/usr/lib/rfsa/adsp/libc++.so.1" ] && [ -r "$QDIR/usr/lib/rfsa/adsp/libc++abi.so.1" ]; then
+  CUR_TAG=$(cdsp_build_tag "$QDIR/usr/lib/rfsa/adsp/fastrpc_shell_unsigned_3")
+  if [ "$CUR_TAG" = "$FW_TAG" ] && [ "$PART_TAG" != "$FW_TAG" ]; then
+    cp -p "$QDIR/usr/lib/rfsa/adsp/fastrpc_shell_unsigned_3" "$QDIR/usr/lib/rfsa/adsp/libc++.so.1" "$QDIR/usr/lib/rfsa/adsp/libc++abi.so.1" "$W/stage/usr/lib/rfsa/adsp/" || fail "cannot preserve existing compatible DSP shell from $QDIR"
+    say "  keeping existing compatible DSP shell ($CUR_TAG matches armadaOS cDSP firmware; device dsp partition has ${PART_TAG:-unknown})"
+  fi
+fi
+STAGE_TAG=$(cdsp_build_tag "$W/stage/usr/lib/rfsa/adsp/fastrpc_shell_unsigned_3")
+if [ "$CHIP" = SM8550 ] && [ -n "$FW_TAG" ] && [ -n "$STAGE_TAG" ] && [ "$STAGE_TAG" != "$FW_TAG" ] && [ "$FORCE" = 0 ]; then
+  fail "DSP shell version mismatch on $CHIP: $PART has $STAGE_TAG but armadaOS cDSP firmware is $FW_TAG (FastRPC init fails with 0x80000416). Re-run with VELA_NPU_PART=/path/to/compatible-dsp.img, or pass --force to test anyway."
+fi
 cat > "$W/stage/usr/lib/extension-release.d/extension-release.armada-vela-npu-qnn" <<R
 ID=_any
 ARCHITECTURE=arm64
@@ -197,11 +230,12 @@ if [ -f "$EXT/armada-vela-npu.raw" ]; then
   fi
 fi
 # The first installer put the QNN host libraries here too; the image carries them now: move the old copies out of the extension
+systemd-sysext unmerge >/dev/null 2>&1 || true
 [ -d "$QDIR/usr/lib64" ] && { mv "$QDIR/usr/lib64" "$W/old-r1-lib64" || fail "cannot move the old $QDIR/usr/lib64 aside"; }
 cp "$W/img" "$EXT/armada-vela-npu.raw.new" && mv -f "$EXT/armada-vela-npu.raw.new" "$EXT/armada-vela-npu.raw" || fail "cannot write $EXT"
 for d in usr/lib/rfsa/adsp usr/lib/extension-release.d; do cp -p "$W/stage/$d"/* "$QDIR/$d/" || fail "cannot write $QDIR"; done
 chown -R root:root "$QDIR" && chmod -R go-w "$QDIR" || fail "cannot set root:root on $QDIR"
-systemd-sysext refresh || fail "systemd-sysext refresh failed"
+systemd-sysext merge || systemd-sysext refresh || fail "systemd-sysext merge failed"
 systemctl daemon-reload
 systemd-sysext status | grep -q armada-vela-npu-qnn || fail "systemd-sysext did not merge the extensions (see: systemd-sysext status)"
 

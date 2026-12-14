@@ -4,6 +4,17 @@ import os
 import sys
 import time
 
+# 0.27.1: Eagerly load PyInstaller bundle stdlib modules used by async report upload so a later
+# /tmp cleanup removing /tmp/_MEI*/base_library.zip does not break Report a problem (#21).
+try:
+    import encodings.idna  # noqa: F401
+    import http.client  # noqa: F401
+    import ssl  # noqa: F401
+    import urllib.error  # noqa: F401
+    import urllib.request  # noqa: F401
+except Exception:
+    pass
+
 import decky
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "py_modules"))

@@ -319,6 +319,34 @@ void main() {
             }
         }
 
+        // A0) Short-circuit zero-motion & endpoint-stationarity static lock (locks both stationary contours
+        //     and solid UI/background interiors when neither endpoint moved, while preserving crossing objects!)
+        float16_t zc0 = float16_t(texture(uImg0, uv).r);
+        float16_t zc1 = float16_t(texture(uImg1, uv).r);
+        if (abs(zc0 - zc1) < float16_t(0.014)) {
+            vec2 oz0 = vec2(tapStep.x * 0.75,  tapStep.y * 0.75);
+            vec2 oz1 = vec2(tapStep.x * 0.75, -tapStep.y * 0.75);
+            float16_t za0 = float16_t(texture(uImg0, uv - oz0).r), zb0 = float16_t(texture(uImg1, uv - oz0).r);
+            float16_t za1 = float16_t(texture(uImg0, uv + oz0).r), zb1 = float16_t(texture(uImg1, uv + oz0).r);
+            float16_t za2 = float16_t(texture(uImg0, uv - oz1).r), zb2 = float16_t(texture(uImg1, uv - oz1).r);
+            float16_t za3 = float16_t(texture(uImg0, uv + oz1).r), zb3 = float16_t(texture(uImg1, uv + oz1).r);
+            float16_t eZero = (abs(za0 - zb0) + abs(za1 - zb1) + abs(za2 - zb2) + abs(za3 - zb3)) * float16_t(0.25);
+            if (eZero < float16_t(0.012)) {
+                vec2 p0 = uv + vec2(bestFl.xy);
+                vec2 p1 = uv + vec2(bestFl.zw);
+                float16_t ep0 = abs(float16_t(texture(uImg0, p0).r) - float16_t(texture(uImg1, p0).r));
+                float16_t ep1 = abs(float16_t(texture(uImg0, p1).r) - float16_t(texture(uImg1, p1).r));
+                float16_t zMin = min(zc0, min(min(za0, za1), min(za2, za3)));
+                float16_t zMax = max(zc0, max(max(za0, za1), max(za2, za3)));
+                bool lockZero = (max(ep0, ep1) < float16_t(0.016)) ||
+                                ((zMax - zMin) > float16_t(0.028) && eZero < bestE * float16_t(0.68));
+                if (lockZero) {
+                    bestFl = f16vec4(0.0);
+                    bestE = float16_t(0.0);
+                }
+            }
+        }
+
         // B2) Agent 2 Exp D Temporal Flow Prior (coherence- & residual-gated to prevent multi-frame contour tearing):
         // Only fetch uPrevFlowTex when current NPU flow has a real photometric residual (bestE > 0.015),
         // bound candidate divergence from fbil in FP32 px, and require a clean low-error win (et < 0.018).

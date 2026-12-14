@@ -748,7 +748,7 @@ struct FgSwapState {
   VkDescriptorSet dsDecS3Cross[2]{};
   VkDescriptorSet dsDecS1Fused[4][2]{};
   VkDescriptorSet dsDecS3Fused[2]{};
-  VkDescriptorSet dsDecRifeHires[2]{};
+  VkDescriptorSet dsDecRifeHires[4][2]{};
   VkDescriptorSet dsSplatFlow[4][2]{};
   VkDescriptorSet dsEdgeSnap[4][2]{};
   VkDescriptorSet dsWarp[4][2]{};
@@ -2571,7 +2571,7 @@ static void presenterLoop(FgSwapState* s) {
       if (!skipS1) {
         if (usedFused && s->useHiresRifeFlow && s->pDecRifeHires != VK_NULL_HANDLE) {
           d->cmdBindPipe(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->pDecRifeHires);
-          d->cmdBindDs(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->plDecRifeHires, 0, 1, &s->dsDecRifeHires[o], 0, nullptr);
+          d->cmdBindDs(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->plDecRifeHires, 0, 1, &s->dsDecRifeHires[pair][o], 0, nullptr);
           int fw = (int)s->flowW, fh = (int)s->flowH;
           struct { int s1W, s1H; float invW, invH; } pcHr{fw, fh, 1.0f / (float)fw, 1.0f / (float)fh};
           d->cmdPushConst(cb, s->plDecRifeHires, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pcHr), &pcHr);
@@ -4567,10 +4567,10 @@ static void teardownFgResources(DevData* d, FgSwapState* s) {
       s->dsFgMvSub[i][p] = VK_NULL_HANDLE;
       s->dsWarpGmSub[i][p] = VK_NULL_HANDLE;
       s->dsEdgeSnap[i][p] = VK_NULL_HANDLE;
+      s->dsDecRifeHires[i][p] = VK_NULL_HANDLE;
     }
   }
   s->dsDecS3Cross[0] = s->dsDecS3Cross[1] = VK_NULL_HANDLE;
-  s->dsDecRifeHires[0] = s->dsDecRifeHires[1] = VK_NULL_HANDLE;
   s->canDirectWarp = false;
   s->useDedicatedWarpQ = false;
   s->warpQCanPresent = false;
@@ -5351,7 +5351,8 @@ static bool initFgNpu(DevData* d, FgSwapState* s, bool allowShortWait = true) {
   bool ultraZLStacked288 = (wantQualityTier == 2) && (s->fgLatencyMode == 1) &&
                            (srStacked || (allowZlFps288 && s->zlHighFpsLatched));
   bool ultraUse448 = (wantQualityTier == 2) &&
-                     (s->fgLatencyMode == 1 || srStacked || s->fgMult >= 3 || s->autoMult || s->targetFps >= 90);
+                     (s->fgLatencyMode == 1 || srStacked || s->fgMult >= 3 || s->autoMult || s->targetFps >= 90 ||
+                      (allowZlFps288 && s->zlHighFpsLatched));
   s->activeLiveFgQuality = s->liveFgQuality;
   s->activeFused4x = (s->fgMult >= 4);
   s->activeStacked224 = autoStacked224;
@@ -5663,13 +5664,15 @@ static bool initFgNpu(DevData* d, FgSwapState* s, bool allowShortWait = true) {
   if (allocCpuBridgeBufs) s->flowCpu.resize(240 * 135 * 4);
 
   uint32_t hudW = (s->W + 1u) >> 1, hudH = (s->H + 1u) >> 1;
-  /* Native RIFE flow decode (>= 224x128): keep full native RIFE flow resolution (224..576), skip 120x68 splat jelly blur! */
-  s->useHiresRifeFlow = s->hasFusedNpu && s->fusedIsRife && (s->fusedS1W >= 224u && s->fusedS1H >= 128u);
+  /* Native RIFE flow decode for >= 448x256 Ultra and <= 256x160 Fast/Ultrafast tiers (protected by 480x270 Luma Zero-Motion Lock!);
+   * 288x160 Quality uses 480x270 decode_mlfi_s1 + edge_snap480 without 120x68 splat blur! */
+  s->useHiresRifeFlow = s->hasFusedNpu && s->fusedIsRife &&
+                        ((s->fusedS1W >= 448u && s->fusedS1H >= 256u) || (s->fusedS1W <= 256u));
   s->flowW = s->useHiresRifeFlow ? s->fusedS1W : 480u;
   s->flowH = s->useHiresRifeFlow ? s->fusedS1H : 270u;
-  /* FrameGen 2.2: disable splat_flow in Fast quality mode (-0.45..-0.75 ms GPU) and in High-Res Ultra mode, keep in Quality mode (env overrides!) */
+  /* Disable 120x68 splat_flow on RIFE (preserves 480x270 refined flow without jelly blur) and in Fast mode (env overrides!) */
   const char* splatEnv = getenv("VELA_NPUFG_SPLAT_FLOW");
-  bool wantSplatFlow = splatEnv ? (atoi(splatEnv) != 0) : (!wantFusedFast || s->fgMult >= 3 || s->autoMult || s->targetFps > 0);
+  bool wantSplatFlow = splatEnv ? (atoi(splatEnv) != 0) : (!s->fusedIsRife && (!wantFusedFast || s->fgMult >= 3 || s->autoMult || s->targetFps > 0));
   s->useSplatFlow = (!s->useHiresRifeFlow) && s->hasFusedNpu && (s->fusedIsRife || s->fusedIsU8) && wantSplatFlow;
   if (s->useSplatFlow) {
     if (!createImg2D(d, 480, 270, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT,
@@ -5852,7 +5855,13 @@ static bool initFgNpu(DevData* d, FgSwapState* s, bool allowShortWait = true) {
   VkDescriptorSetLayoutCreateInfo d3r{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 3, bDecRife};
   d->createDsl(d->dev, &d3r, nullptr, &s->dslDecRife);
   if (s->useHiresRifeFlow) {
-    VkDescriptorSetLayoutCreateInfo d3hr{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 2, bDec};
+    VkDescriptorSetLayoutBinding bDecHr[4] = {
+      {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+      {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+      {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+      {3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+    };
+    VkDescriptorSetLayoutCreateInfo d3hr{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 4, bDecHr};
     d->createDsl(d->dev, &d3hr, nullptr, &s->dslDecRifeHires);
   }
 
@@ -6061,16 +6070,6 @@ static bool initFgNpu(DevData* d, FgSwapState* s, bool allowShortWait = true) {
           {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsDecS3Fused[p], 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dbFusedFlow[p], nullptr},
         };
         d->updateDs(d->dev, 3, w2r, 0, nullptr);
-        if (s->useHiresRifeFlow && s->dslDecRifeHires) {
-          VkDescriptorImageInfo diFlHr{VK_NULL_HANDLE, s->flowView[p], VK_IMAGE_LAYOUT_GENERAL};
-          VkDescriptorSetAllocateInfo daHr{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, s->dpool, 1, &s->dslDecRifeHires};
-          d->allocDs(d->dev, &daHr, &s->dsDecRifeHires[p]);
-          VkWriteDescriptorSet wHr[2] = {
-            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsDecRifeHires[p], 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dbFusedFlow[p], nullptr},
-            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsDecRifeHires[p], 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &diFlHr, nullptr, nullptr},
-          };
-          d->updateDs(d->dev, 2, wHr, 0, nullptr);
-        }
       } else {
         VkDescriptorSetAllocateInfo da2f{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, s->dpool, 1, &s->dslDecS3};
         d->allocDs(d->dev, &da2f, &s->dsDecS3Fused[p]);
@@ -6121,6 +6120,17 @@ static bool initFgNpu(DevData* d, FgSwapState* s, bool allowShortWait = true) {
           {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsDecS1Fused[i][p], 5, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dbSpWorkDec, nullptr},
         };
         d->updateDs(d->dev, s->useSplatFlow ? 6u : 5u, w1f, 0, nullptr);
+        if (s->fusedIsRife && s->useHiresRifeFlow && s->dslDecRifeHires) {
+          VkDescriptorSetAllocateInfo daHr{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, s->dpool, 1, &s->dslDecRifeHires};
+          d->allocDs(d->dev, &daHr, &s->dsDecRifeHires[i][p]);
+          VkWriteDescriptorSet wHr[4] = {
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsDecRifeHires[i][p], 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dbFusedFlow[p], nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsDecRifeHires[i][p], 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &diFl, nullptr, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsDecRifeHires[i][p], 2, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diLumaA, nullptr, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsDecRifeHires[i][p], 3, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diLumaB, nullptr, nullptr},
+          };
+          d->updateDs(d->dev, 4, wHr, 0, nullptr);
+        }
       }
       if (s->useSplatFlow) {
         VkDescriptorImageInfo diFlRaw{s->samp, s->flowRawView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
@@ -9005,7 +9015,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
       if (!readySkipS1) {
         if (readyUsedFused && s->useHiresRifeFlow && s->pDecRifeHires != VK_NULL_HANDLE) {
           d->cmdBindPipe(cbP2, VK_PIPELINE_BIND_POINT_COMPUTE, s->pDecRifeHires);
-          d->cmdBindDs(cbP2, VK_PIPELINE_BIND_POINT_COMPUTE, s->plDecRifeHires, 0, 1, &s->dsDecRifeHires[p], 0, nullptr);
+          d->cmdBindDs(cbP2, VK_PIPELINE_BIND_POINT_COMPUTE, s->plDecRifeHires, 0, 1, &s->dsDecRifeHires[readyPair][p], 0, nullptr);
           int fw = (int)s->flowW, fh = (int)s->flowH;
           struct { int s1W, s1H; float invW, invH; } pcHr{fw, fh, 1.0f / (float)fw, 1.0f / (float)fh};
           d->cmdPushConst(cbP2, s->plDecRifeHires, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pcHr), &pcHr);

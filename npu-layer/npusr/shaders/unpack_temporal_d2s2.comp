@@ -267,7 +267,7 @@ void main() {
     if (histOn && pc.hasFlow != 0) {
         vec2 blkUv = vec2(float(cx * 2) + 1.0, float(cy * 2) + 1.0) * invSize;
         vec2 blkMv = textureLod(uFlow, blkUv, 0.0).rg * pc.flowScale;
-        if (dot(blkMv * texSize, blkMv * texSize) < 0.0009) blkMv = vec2(0.0);
+        if (dot(blkMv * texSize, blkMv * texSize) < 0.04) blkMv = vec2(0.0);
         blkMvH = f16vec2(blkMv);
         sTile[ly][lx] = packHalf2x16(blkMv);
         barrier();
@@ -330,7 +330,7 @@ void main() {
                     vec2 prevUv = uv + mv;
                     float16_t speedPx = float16_t(length(mv * texSize));
                     uint hp;
-                    if (speedPx < float16_t(0.015)) {
+                    if (speedPx < float16_t(0.22)) {
                         hp = sTile[sy + dy][sx + dx];
                     } else if (mvClose) {
                         f16vec3 cC = unpackRgb10(sTile[sy + dy][sx + dx]);
@@ -498,9 +498,12 @@ void main() {
                             f16vec3 hullEx = max(max(mn - rawHistYcc, rawHistYcc - mx), f16vec3(0.0));
                             float16_t hullDist = hullEx.x + float16_t(0.5) * (hullEx.y + hullEx.z);
                             float16_t lSpan = mx.x - mn.x;
+                            float16_t movingShimmer = smoothsteph(float16_t(0.08), float16_t(0.65), speedPx);
+                            float16_t staticShimmer = (float16_t(1.0) - smoothsteph(float16_t(0.05), float16_t(0.30), speedPx))
+                                                      * smoothsteph(float16_t(0.06), float16_t(0.20), lSpan);
                             float16_t shimmerConf = (pc.hasFlow != 0)
                                 ? (flowConf * smoothsteph(float16_t(0.045), float16_t(0.16), lSpan)
-                                            * smoothsteph(float16_t(0.08),  float16_t(0.65), speedPx)
+                                            * max(movingShimmer, staticShimmer)
                                             * (float16_t(1.0) - smoothsteph(float16_t(0.015), float16_t(0.065), hullDist)))
                                 : float16_t(0.0);
 
@@ -553,8 +556,12 @@ void main() {
                                 reject = max(max(rLuma, rClip), max(rEdge * float16_t(0.70), rClipZ * float16_t(0.90)));
                                 reject *= (float16_t(1.0) - float16_t(0.80) * shimmerConf);
                                 if (speedPx < float16_t(0.15) && lumaDiff < float16_t(0.012) && sigma.x > float16_t(0.04)) reject *= float16_t(0.25);
-                                wAA = clamp(max(baseSpatialAA, reject * (float16_t(1.0) - flowConf * float16_t(0.4)) + motionFac * float16_t(0.35) + shimmerConf * float16_t(0.55)),
-                                            float16_t(0.0), float16_t(1.0));
+                                if (speedPx < float16_t(0.22) && lumaDiff < float16_t(0.035)) {
+                                    wAA = baseSpatialAA;
+                                } else {
+                                    wAA = clamp(max(baseSpatialAA, reject * (float16_t(1.0) - flowConf * float16_t(0.4)) + motionFac * float16_t(0.35) + shimmerConf * float16_t(0.55)),
+                                                float16_t(0.0), float16_t(1.0));
+                                }
                             } else {
                                 reject = max(smoothsteph(float16_t(0.025), float16_t(0.11), lumaDiff),
                                              smoothsteph(float16_t(0.020), float16_t(0.09), clipDist));
