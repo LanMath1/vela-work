@@ -358,7 +358,8 @@ static bool resolveRenderRes(const std::string& resSpec, uint32_t dispW, uint32_
   if (w == 0 || h == 0) {
     bool want15x = (rawSr == "quality") || (getenv("VELA_NPUSR_15X") && atoi(getenv("VELA_NPUSR_15X")) != 0);
     bool isUltrawide = (dispW * 10u > dispH * 19u); // > 1.9:1 (e.g. 2560x1080, 2400x1080, 3440x1440)
-    if (isUltrawide && dispW >= 1920 && dispH >= 800) {
+    bool is4x3 = (dispW * 10u <= dispH * 14u); // <= 1.4:1 (4:3, 5:4, 1:1 e.g. 1024x768, 1280x960, 1440x1080, 1600x1200)
+    if ((isUltrawide && dispW >= 1920 && dispH >= 800) || (is4x3 && dispW >= 960 && dispH >= 720)) {
       w = (want15x ? (dispW * 2u / 3u) : (dispW / 2u)) & ~7u;
       h = (want15x ? (dispH * 2u / 3u) : (dispH / 2u)) & ~7u;
     } else if (dispW >= 2560 && dispH >= 1600) {
@@ -1252,6 +1253,21 @@ static VkDescriptorImageInfo makePqLutDescInfo(const SwapState* s) {
   return {s->samp, s->dummyLumaView, VK_IMAGE_LAYOUT_GENERAL};
 }
 
+static bool fusedTemporalDsReady(const SwapState* s) {
+  if (!s || !s->temporalInited) return false;
+  if (!s->hasNpuPipe || (!s->isD2s2 && !s->isD2s3)) return true;
+  VkPipeline pipe = s->isD2s3 ? s->pUnpackTempD2s3[0] : s->pUnpackTempD2s2[0];
+  if (pipe == VK_NULL_HANDLE) return false;
+  if (s->is900SsaaCapable && s->ssaaView[0] != VK_NULL_HANDLE &&
+      s->dsUnpackTempSsaa[0][0][0][0][0] == VK_NULL_HANDLE) {
+    return false;
+  }
+  if (s->canDirectUnpack) {
+    return !s->dsUnpackTempDir[0][0][0][0].empty() && s->dsUnpackTempDir[0][0][0][0][0] != VK_NULL_HANDLE;
+  }
+  return s->dsUnpackTempTmp[0][0][0][0][0] != VK_NULL_HANDLE;
+}
+
 static void destroyTemporalResources(DevData* d, SwapState* s) {
   if (!s) return;
   auto freeImg = [&](VkImage& im, VkDeviceMemory& mem, VkImageView& iv) {
@@ -1699,8 +1715,9 @@ static bool initTemporalResources(DevData* d, SwapState* s) {
     }
   }
 
-  /* Bind fused unpack_temporal descriptor sets: [sl][tier][fIdx][hCur] x (outTmp[p] or realViews[idx] + optional ssaaView[p]) */
-  if (!needLegacy && s->hasNpuPipe) {
+  /* Bind fused unpack_temporal descriptor sets whenever an NPU d2s2/d2s3 pipe exists,
+   * even if needLegacy is also true (enhance or 900p SSAA), so live switches never bind VK_NULL_HANDLE. */
+  if (s->hasNpuPipe && (s->isD2s2 || s->isD2s3)) {
     for (int sl = 0; sl < 2; sl++) {
       VkDescriptorBufferInfo dbOut{s->npuBuf, s->outOff[sl], s->npuBytes[1]};
       for (int tier = 0; tier < 2; tier++) {
@@ -2539,6 +2556,22 @@ static std::vector<SrGraphCand> buildSrCandidates(const SwapState* s, const std:
     candidates.push_back({"fsr4npud_qsr_m2x_360_c64",       640, 360, 1280, 720});
     candidates.push_back({"fsr4npud_qsr_m2x_360_qat",       640, 360, 1280, 720});
   };
+  auto add1080_1440 = [&]() {
+    if (wantCunnyHq) {
+      candidates.push_back({"fsr4npud_cunny8x32_m133x_1080_d2s3", 1920, 1080, 2560, 1440});
+    }
+    if (wantCunny || wantCunnyHq) {
+      candidates.push_back({"fsr4npud_cunny_m133x_1080_d2s3", 1920, 1080, 2560, 1440});
+    }
+  };
+  auto add900_1800 = [&]() {
+    if (wantCunnyHq) {
+      candidates.push_back({"fsr4npud_cunny8x32_m2x_900_d2s2", 1440, 900, 2880, 1800});
+    }
+    if (wantCunny || wantCunnyHq) {
+      candidates.push_back({"fsr4npud_cunny_m2x_900_d2s2", 1440, 900, 2880, 1800});
+    }
+  };
   auto add720_1440 = [&]() {
     if (wantCunnyHq) {
       candidates.push_back({"fsr4npud_cunny8x32_m2x_720_d2s2", 1280, 720, 2560, 1440});
@@ -2569,6 +2602,7 @@ static std::vector<SrGraphCand> buildSrCandidates(const SwapState* s, const std:
 
   double inAR = (s->inH > 0) ? ((double)s->inW / (double)s->inH) : 1.7778;
   bool is16x9In = (inAR >= 1.70);
+  bool is4x3OrSquareIn = (inAR > 0.0 && inAR < 1.45);
   uint32_t effInW = s->inW;
   uint32_t effInH = s->inH;
   if (s->overrideInH > 0 && s->overrideInH < s->inH) {
@@ -2589,7 +2623,9 @@ static std::vector<SrGraphCand> buildSrCandidates(const SwapState* s, const std:
     add360();
     add540();
   } else if (s->outW >= 2400 && s->outH >= 1520) {
-    /* 1600p (2560x1600): if input is 16:9, prefer 16:9 graphs to avoid vertical stretch; else native 16:10 800p->1600p */
+    /* 1600p / 1800p (2560x1600, 2880x1800): prefer native >=input graphs first; never crush 1080p/900p inputs down to 960p/800p. */
+    if (effInW >= 1800 && effInH >= 1000) add1080_1440();
+    if (!is16x9In && effInW >= 1360 && effInH >= 850 && s->outW >= 2800 && s->outH >= 1750) add900_1800();
     if (is16x9In) {
       bool prefer960 = (effInW >= 1500 && effInH >= 840);
       if (prefer960) { add960_1440(); add720_1440(); }
@@ -2604,7 +2640,8 @@ static std::vector<SrGraphCand> buildSrCandidates(const SwapState* s, const std:
       add540();
     }
   } else if (s->outW >= 2400 && s->outH >= 1350) {
-    /* 1440p (2560x1440 monitors/tablets): prefer 960p->1440p 1.5x or 720p->1440p 2x, fall back cleanly on Pkg 30 */
+    /* 1440p (2560x1440 monitors/tablets): prefer native 1080p->1440p when input >=1000p, else 960p->1440p 1.5x or 720p->1440p 2x */
+    if (effInW >= 1800 && effInH >= 1000) add1080_1440();
     bool prefer960 = (effInW >= 1500 && effInH >= 840);
     if (prefer960) {
       add960_1440();
@@ -2645,6 +2682,21 @@ static std::vector<SrGraphCand> buildSrCandidates(const SwapState* s, const std:
       add540();
       add720();
     }
+  }
+  if (!(sockEnv && sockEnv[0]) && !candidates.empty()) {
+    std::vector<SrGraphCand> filtered;
+    filtered.reserve(candidates.size());
+    for (const auto& c : candidates) {
+      if (is4x3OrSquareIn && c.inW > 0 && c.inH > 0) {
+        double candAR = (double)c.inW / (double)c.inH;
+        if (candAR >= 1.50) continue;
+      }
+      if (s->overrideInH == 0 && c.inW > 0 && c.inH > 0 && (c.inW < effInW || c.inH < effInH)) {
+        continue;
+      }
+      filtered.push_back(c);
+    }
+    candidates.swap(filtered);
   }
   return candidates;
 }
@@ -3020,8 +3072,11 @@ static bool initSwapNpu(DevData* d, SwapState* s, const VkSwapchainCreateInfoKHR
     sockName = "ewa_jinc2_0ms";
     s->activeSock = sockName;
   } else if (!connectSrNpuBuf(d, s, wantModel, sockName)) {
-    if (is900Pair) {
-      /* Solo 900p->1080p fallback if 960_1440 graph or daemon unavailable: clean 0ms GPU EWA-Jinc2 */
+    bool gpuEwaFallback = is900Pair || (s->inW < s->outW && s->inH < s->outH && isNpuDaemonListening());
+    if (gpuEwaFallback) {
+      /* No non-downscaling / aspect-compatible NPU graph (e.g. 1080p->1440p, 900p->1080p, 4:3) -> crisp 0ms GPU EWA-Jinc2 */
+      LOGF("No non-downscaling NPU graph for %ux%u->%ux%u (model=%s) -> using 0ms GPU ewa_jinc2_0ms",
+           s->inW, s->inH, s->outW, s->outH, wantModel.c_str());
       s->srModel = wantModel;
       s->hasNpuPipe = false;
       s->is900SsaaCapable = false;
@@ -3569,12 +3624,15 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_CreateSwapchain(VkDevice dev, const VkS
     bool is1200Disp = ((surfH != 0xFFFFFFFFu && surfH >= 1200) || maxH == 1200 || dispH >= 1200);
     bool is800Disp  = ((surfW == 1280 && surfH == 800) || (maxW == 1280 && maxH == 800) || (dispW == 1280 && dispH == 800));
     bool isUltrawideDisp = (dispW > 0 && dispH > 0 && dispW * 10u > dispH * 19u && dispW > inW && dispH > inH);
-    /* Accept ANY render resolution smaller than the real display surface (including 16:10 1280x800/1920x1200/2560x1600 & ultrawide!) */
+    bool is4x3Disp = (dispW > 0 && dispH > 0 && dispW * 10u <= dispH * 14u && dispW > inW && dispH > inH);
+    /* Accept ANY render resolution smaller than the real display surface (including 16:10, 4:3 Nova, & ultrawide!) */
     if (forceOutW > inW && forceOutH > inH && surfFits(forceOutW, forceOutH)) {
       targetOutW = forceOutW; targetOutH = forceOutH;
     } else if (surfW != 0 && surfW != 0xFFFFFFFFu && surfW > inW && surfH > inH) {
       targetOutW = surfW; targetOutH = surfH;
-    } else if (isUltrawideDisp && surfFits(dispW, dispH)) {
+    } else if ((isUltrawideDisp || is4x3Disp) && dispW <= 3840 && dispH <= 2160 && surfFits(dispW, dispH)) {
+      targetOutW = dispW; targetOutH = dispH;
+    } else if (dispW > 2560 && dispH > 1600 && dispW <= 3840 && dispH <= 2160 && dispW > inW && dispH > inH && surfFits(dispW, dispH)) {
       targetOutW = dispW; targetOutH = dispH;
     } else if (isGamescope) {
       if (inW == 640 && inH == 400 && is800Disp && surfFits(1280, 800)) {
@@ -4229,8 +4287,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
               }
               if (newOvH != s->overrideInH) {
                 s->overrideInH = newOvH;
-                s->pendingGraphReload = true;
-                LOGF("LIVE IN_RES OVERRIDE -> %up (on %ux%u -> %ux%u)", newOvH, s->inW, s->inH, s->outW, s->outH);
+                if (!s->hasNpuPipe && newOvH > 0 && s->srEnabled && s->srModel != "enhance" && s->inW < s->outW && s->inH < s->outH) {
+                  s->wantRecreateToNpu = true;
+                  LOGF("LIVE IN_RES OVERRIDE -> %up (on %ux%u -> %ux%u): requesting recreate for NPU pipeline", newOvH, s->inW, s->inH, s->outW, s->outH);
+                } else {
+                  s->pendingGraphReload = true;
+                  LOGF("LIVE IN_RES OVERRIDE -> %up (on %ux%u -> %ux%u)", newOvH, s->inW, s->inH, s->outW, s->outH);
+                }
               }
             }
           }
@@ -4336,6 +4399,16 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
           s->pendingGraphReload = false;
           s->retryBackoffMs = 2000.0;
           s->nextRetryMs = 0.0;
+          if (s->temporalInited && !fusedTemporalDsReady(s)) {
+            waitSrAsync(s);
+            if (d->devWaitIdle) d->devWaitIdle(d->dev);
+            s->packInFlight[0] = s->packInFlight[1] = false;
+            s->unpackInFlight[0] = s->unpackInFlight[1] = false;
+            s->flowInFlight[0] = s->flowInFlight[1] = false;
+            destroyTemporalResources(d, s);
+            if (!initTemporalResources(d, s)) s->temporalEnabled = false;
+            else rebindSrDescriptors(d, s);
+          }
         } else if (pr == LiveProbeResult::NoCompatibleGraph) {
           LOGF("LIVE SWITCH '%s' (ovInH=%u) unavailable for %ux%u (no compatible graph listening) -> keeping @%s",
                targetModel.c_str(), s->overrideInH, s->netOutW, s->netOutH, s->activeSock.c_str());
@@ -4381,7 +4454,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
               s->edgeAA = 1;
             }
             bool netInChanged = (oldNetInW != s->netInW || oldNetInH != s->netInH || oldD2s2 != s->isD2s2 || oldD2s3 != s->isD2s3);
-            if (s->temporalInited && (netInChanged || (!s->isD2s2 && !s->isD2s3 && !s->hasLegacySrCur))) {
+            if (s->temporalInited && (netInChanged || !fusedTemporalDsReady(s) || (!s->isD2s2 && !s->isD2s3 && !s->hasLegacySrCur))) {
               destroyTemporalResources(d, s);
               if (!initTemporalResources(d, s)) s->temporalEnabled = false;
             }
@@ -4532,7 +4605,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
         std::string ns;
         if (connectSrNpuBuf(d, s, s->srModel, ns, true)) {
           bool shapeChanged = (oldNetInW != s->netInW || oldNetInH != s->netInH || oldD2s2 != s->isD2s2 || oldD2s3 != s->isD2s3);
-          if (s->temporalInited && (shapeChanged || (!s->isD2s2 && !s->isD2s3 && !s->hasLegacySrCur))) {
+          if (s->temporalInited && (shapeChanged || !fusedTemporalDsReady(s) || (!s->isD2s2 && !s->isD2s3 && !s->hasLegacySrCur))) {
             destroyTemporalResources(d, s);
             if (!initTemporalResources(d, s)) s->temporalEnabled = false;
           }
@@ -4749,7 +4822,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
     bool doTempEnh = (s->inW <= s->outW && s->inH <= s->outH && s->netOutW == s->outW && s->netOutH == s->outH &&
                       s->temporalEnabled && s->temporalInited &&
                       s->hasLegacySrCur && s->pTempRes[0] != VK_NULL_HANDLE &&
-                      s->pPyrLuma0 != VK_NULL_HANDLE && vIdx < s->dsEnhanceToSrCur.size());
+                      s->pPyrLuma0 != VK_NULL_HANDLE && s->pFlowLkIter != VK_NULL_HANDLE && s->pFlowCoarse != VK_NULL_HANDLE &&
+                      vIdx < s->dsEnhanceToSrCur.size() && s->dsEnhanceToSrCur[vIdx] != VK_NULL_HANDLE &&
+                      vIdx < s->dsPyrLuma0[0].size() && vIdx < s->dsPyrLuma0[1].size() &&
+                      s->dsPyrLuma0[0][vIdx] != VK_NULL_HANDLE && s->dsPyrLuma0[1][vIdx] != VK_NULL_HANDLE &&
+                      ((doDir && idx < s->dsTempResDir[0][0][0].size() && s->dsTempResDir[0][0][0][idx] != VK_NULL_HANDLE) ||
+                       (!doDir && s->dsTempResTmp[0][0][0][p] != VK_NULL_HANDLE)));
 
     if (doTempEnh) {
       bool hadPrev = s->lumaPyrValid;
@@ -5126,8 +5204,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
     d->resetCb(s->cbUnpack[p], 0);
     d->beginCb(s->cbUnpack[p], &bi);
 
-    bool useFusedTemp = (s->temporalEnabled && s->temporalInited && (s->isD2s2 || s->isD2s3));
-    bool useLegacyTemp = (s->temporalEnabled && s->temporalInited && !useFusedTemp && s->hasLegacySrCur && s->pTempRes[0] != VK_NULL_HANDLE);
+    bool useFusedTemp = (s->temporalEnabled && s->temporalInited && (s->isD2s2 || s->isD2s3) && fusedTemporalDsReady(s));
+    bool useLegacyTemp = (s->temporalEnabled && s->temporalInited && !useFusedTemp && s->hasLegacySrCur && s->pTempRes[0] != VK_NULL_HANDLE &&
+                          s->dsUnpackLegacy[sl] != VK_NULL_HANDLE &&
+                          ((s->canDirectUnpack && idx < s->dsTempResDir[0][0][0].size() && s->dsTempResDir[0][0][0][idx] != VK_NULL_HANDLE) ||
+                           (!s->canDirectUnpack && s->dsTempResTmp[0][0][0][p] != VK_NULL_HANDLE)));
     bool doTemporal = (useFusedTemp || useLegacyTemp);
 
     VkBufferMemoryBarrier bbInval{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr,

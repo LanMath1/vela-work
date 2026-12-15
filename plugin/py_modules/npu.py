@@ -37,6 +37,7 @@ VK_TOKENS = ("VELA_VK_SPOOF_GPU=nvidia", "VELA_VK_FSR4=1")
 
 # 0.8.21: package 14: one daemon holds the sockets of all graphs
 UNIT = "vela-npu.service"
+FG_SOCKET_PREFIXES = ("fsr4npud_rife", "fsr4npud_mlfi_")
 # 0.8.3: the full FSR 4.1.1 network, graph nf4_exact, socket @fsr4npud_nf4_exact (the layer picks it from the provider's PROBE,
 # VELA_NPU_F_GRAPH)
 FULL_SOCKET = "fsr4npud_nf4_exact"
@@ -322,20 +323,78 @@ class Npu:
         self._unit_err_logged = None
         self._runtime_dir = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid() if hasattr(os, 'getuid') else 1000}"
 
+    def _diag_path(self, install_mode):
+        if install_mode == "user":
+            return os.path.join(self._runtime_dir, "vela-npu", "diag", "status.json")
+        return "/run/vela-npu/diag/status.json"
+
+    def _read_diag_status(self, install_mode):
+        try:
+            with open(self._diag_path(install_mode), encoding="utf-8", errors="replace") as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError, TypeError):
+            return {}
+
     def _selfcheck_disabled(self, install_mode):
         """Return True when fsr4npud intentionally exited 4 after failing hardware accuracy self-check (e.g. QCS8550 HMX defect)."""
-        if install_mode == "user":
-            diag = os.path.join(self._runtime_dir, "vela-npu", "diag", "status.json")
-        else:
-            diag = "/run/vela-npu/diag/status.json"
+        data = self._read_diag_status(install_mode)
+        return "self-check exit 4" in str(data.get("last_error") or "")
+
+    def _selfcheck_conf_path(self, install_mode=None):
+        mode = install_mode
+        if mode is None:
+            mode = "user" if os.path.isdir(user_graph_dir(self.home)) else "sysext"
+        if mode == "user":
+            return os.path.join(self.home, ".config", "systemd", "user", f"{UNIT}.d", "selfcheck.conf")
+        return f"/etc/systemd/system/{UNIT}.d/selfcheck.conf"
+
+    def get_selfcheck_mode(self, install_mode=None):
+        """Return 'fg_only' when FSR4NPUD_SELFCHECK=fg_only drop-in is configured, else 'auto'."""
+        p = self._selfcheck_conf_path(install_mode)
         try:
-            with open(diag, encoding="utf-8", errors="replace") as f:
-                data = json.load(f)
-            if "self-check exit 4" in str(data.get("last_error") or ""):
-                return True
-        except (OSError, ValueError, TypeError):
+            with open(p, encoding="utf-8", errors="replace") as f:
+                txt = f.read()
+            if "FSR4NPUD_SELFCHECK=fg_only" in txt:
+                return "fg_only"
+        except OSError:
             pass
-        return False
+        return "auto"
+
+    def set_selfcheck_mode(self, mode):
+        """Enable or clear FSR4NPUD_SELFCHECK=fg_only drop-in and restart vela-npu.service (user-space or root)."""
+        want = "fg_only" if str(mode).strip().lower() == "fg_only" else "auto"
+        svc = self.service(fresh=True)
+        install_mode = svc.get("install_mode") or ("user" if os.path.isdir(user_graph_dir(self.home)) else "sysext")
+        if install_mode != "user" and hasattr(os, "geteuid") and os.geteuid() != 0:
+            raise RuntimeError("FG-only toggle needs User-Space NPU (switch in System tab or use SSH for sysext)")
+        conf = self._selfcheck_conf_path(install_mode)
+        if want == "fg_only":
+            os.makedirs(os.path.dirname(conf), exist_ok=True)
+            tmp = conf + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write("[Service]\nEnvironment=FSR4NPUD_SELFCHECK=fg_only\n")
+            os.replace(tmp, conf)
+        else:
+            try:
+                os.remove(conf)
+            except FileNotFoundError:
+                pass
+        env = {k: v for k, v in os.environ.items() if k not in ("LD_LIBRARY_PATH", "LD_PRELOAD", "PYTHONHOME", "PYTHONPATH")}
+        env["LC_ALL"] = "C"
+        base = ["systemctl", "--user"] if install_mode == "user" else ["systemctl"]
+        if install_mode == "user":
+            env.setdefault("XDG_RUNTIME_DIR", self._runtime_dir)
+            env.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path={self._runtime_dir}/bus")
+        subprocess.run(base + ["daemon-reload"], capture_output=True, text=True, timeout=10, env=env)
+        r = subprocess.run(base + ["restart", UNIT], capture_output=True, text=True, timeout=20, env=env)
+        self._svc = None
+        fresh = self.service(fresh=True)
+        if r.returncode != 0 and not fresh.get("fg_running") and not fresh.get("running"):
+            err = (r.stderr or r.stdout or f"systemctl exit {r.returncode}").strip()
+            raise RuntimeError(err[:160])
+        self.log(f"npu: selfcheck mode -> {want} (fg_only={fresh.get('fg_only')}, running={fresh.get('running')})")
+        return {"selfcheck_mode": want, "service": fresh}
 
     # -- the service: installed / running, cached (the panel asks on every refresh)
 
@@ -346,6 +405,7 @@ class Npu:
             # the full network is on the system (sysext or rootless user-space install).
             socks = listening_sockets(self._proc, ttl=0.0 if fresh else UNIX_CACHE_TTL)
             running = any(s in socks for s in FULL_SOCKETS)
+            fg_running = any(s.startswith(FG_SOCKET_PREFIXES) for s in socks)
             sysext_wpack = os.path.isfile(os.path.join(self._graph_dir, "packs", "fsr4.wpack"))
             user_pdir = os.path.join(os.path.dirname(self._user_graph_dir), "packs") if self._user_graph_dir else ""
             user_wpack = bool(user_pdir and os.path.isfile(os.path.join(user_pdir, "fsr4.wpack")))
@@ -363,11 +423,13 @@ class Npu:
             pkg14 = True if install_mode == "user" else sizes_graph
             units = dict.fromkeys(OLD_UNITS, UNIT) if pkg14 else OLD_UNITS
             # systemctl only when the component is there and no daemon listens: the reason for the panel
-            state = "active" if running else self._unit_state(pkg14, user=(install_mode == "user")) if installed else None
+            state = "active" if (running or fg_running) else self._unit_state(pkg14, user=(install_mode == "user")) if installed else None
+            diag = self._read_diag_status(install_mode) if installed else {}
+            fg_only = bool((not running) and fg_running and diag.get("fg_only"))
             chip_supported = self.chip is None or bool(self.chip.get("npu") or self.chip.get("fsr4"))
-            cdsp_missing = (not running) and chip_supported and not cdsp_present(self._cdsp_nodes)
-            selfcheck_failed = (not running) and (not cdsp_missing) and (state == "failed") and self._selfcheck_disabled(install_mode)
-            reason = "no_cdsp" if cdsp_missing else ("selfcheck_failed" if selfcheck_failed else None)
+            cdsp_missing = (not running) and (not fg_only) and chip_supported and not cdsp_present(self._cdsp_nodes)
+            selfcheck_failed = (not running) and (not fg_only) and (not cdsp_missing) and (state == "failed") and ("self-check exit 4" in str(diag.get("last_error") or ""))
+            reason = "no_cdsp" if cdsp_missing else ("fg_only" if fg_only else ("selfcheck_failed" if selfcheck_failed else None))
             qnn_ok = (
                 running
                 or (install_mode == "user" and bool(self._user_lib_dir and os.path.isfile(os.path.join(self._user_lib_dir, QNN_LIB))))
@@ -375,6 +437,8 @@ class Npu:
             )
             self._svc = {"installed": installed, "running": running, "unit_state": state,
                          "install_mode": install_mode,
+                         "fg_only": fg_only, "fg_running": fg_running,
+                         "selfcheck_mode": self.get_selfcheck_mode(install_mode),
                          "cdsp_missing": cdsp_missing, "selfcheck_failed": selfcheck_failed, "reason": reason,
                          "qnn": qnn_ok,
                          "full_running": (FULL_SOCKET in socks) or (K1H_SOCKET in socks),
@@ -423,7 +487,7 @@ class Npu:
         if not self.layer_found():
             return False
         svc = self.service()
-        return bool(svc.get("installed") and svc.get("unit_state") != "failed")
+        return bool(svc.get("installed") and svc.get("unit_state") != "failed" and not svc.get("fg_only"))
 
     # -- the layer's manifest in the user's layer dir
 

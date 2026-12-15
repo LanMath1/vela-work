@@ -42,6 +42,7 @@
 #include "../vela_excluded_procs.h"
 #include "../vela_vk_pipe_cache.h"
 #include <cstdarg>
+#include <dirent.h>
 #include <fcntl.h>
 #include <linux/dma-buf.h>
 #include <sys/ioctl.h>
@@ -83,6 +84,9 @@ static void logFg(const char* fmt, ...) {
   if (!gLogInit) {
     gLogInit = true;
     const char* p = getenv("VELA_NPUFG_LOG_FILE");
+#ifdef __ANDROID__
+    if (!p || !p[0]) p = "/data/waydroid_tmp/vela-npu/npufg.log";
+#endif
     if (p && p[0]) gLogFp = fopen(p, "a");
   }
   FILE* out = gLogFp ? gLogFp : stderr;
@@ -176,7 +180,11 @@ static void pinWorkerOffPrime() {
     }
   });
   if (sHaveMask) {
+#ifdef __ANDROID__
+    sched_setaffinity(0, sizeof(sTargetSet), &sTargetSet);
+#else
     pthread_setaffinity_np(pthread_self(), sizeof(sTargetSet), &sTargetSet);
+#endif
   }
 }
 
@@ -4033,8 +4041,29 @@ static bool allocNpuSlots(NpuConn* c, const fsr4npu_info& info) {
 }
 
 static bool isNpuDaemonListening(const char* prefix = "fsr4npud_") {
+  const char* pfx = (prefix && prefix[0]) ? prefix : "fsr4npud_";
+  const char* sockDir = getenv("VELA_NPU_SOCK_DIR");
+#ifdef __ANDROID__
+  if (!sockDir || !sockDir[0]) sockDir = "/data/waydroid_tmp/vela-npu";
+#endif
+  if (sockDir && sockDir[0]) {
+    DIR* dir = opendir(sockDir);
+    if (!dir) return false;
+    size_t plen = strlen(pfx);
+    bool found = false;
+    while (struct dirent* de = readdir(dir)) {
+      size_t nlen = strlen(de->d_name);
+      if (nlen > plen + 5 && strncmp(de->d_name, pfx, plen) == 0 &&
+          strcmp(de->d_name + nlen - 5, ".sock") == 0) {
+        found = true;
+        break;
+      }
+    }
+    closedir(dir);
+    return found;
+  }
   char needle[128];
-  int nlen = snprintf(needle, sizeof(needle), "@%s", (prefix && prefix[0]) ? prefix : "fsr4npud_");
+  int nlen = snprintf(needle, sizeof(needle), "@%s", pfx);
   if (nlen <= 1 || nlen >= (int)sizeof(needle)) return true;
   int fd = open("/proc/net/unix", O_RDONLY | O_CLOEXEC);
   if (fd < 0) return true; // fail-open if /proc/net/unix is unreadable
@@ -6525,10 +6554,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_CreateSwapchain(VkDevice dev, const VkS
     }
   }
 
-  /* Exclude 2D launchers / helpers, tiny swapchains (< 800*450 unless forced), and secondary aux swapchains! */
+  /* Exclude 2D launchers / helpers, tiny swapchains (< 640*400 so 640x480 4:3 still works, unless forced), and secondary aux swapchains! */
   const bool forceEnable = (getenv("VELA_NPUFG_FORCE_ENABLE") && atoi(getenv("VELA_NPUFG_FORCE_ENABLE")) != 0);
   const bool smallSwap = (!forceEnable) &&
-                         (pCI->imageExtent.width < 640 || pCI->imageExtent.height < 400 || newArea < 800ULL * 450ULL);
+                         (pCI->imageExtent.width < 640 || pCI->imageExtent.height < 400 || newArea < 640ULL * 400ULL);
   if (isExcludedProcess() || smallSwap || otherActiveSwap) {
     LOGF("FG bypass %ux%u: small=%d otherActive=%d",
          pCI->imageExtent.width, pCI->imageExtent.height, (int)smallSwap, (int)otherActiveSwap);
@@ -6540,6 +6569,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_CreateSwapchain(VkDevice dev, const VkS
   bool addedStorage = false;
   bool addedMutable = false;
   const char* liveEnv = getenv("VELA_NPUFG_LIVE_FILE");
+#ifdef __ANDROID__
+  if (!liveEnv || !liveEnv[0]) liveEnv = "/data/waydroid_tmp/vela-npu/npufg.ini";
+#endif
   /* Check live standby state BEFORE touching presentMode or minImageCount so standby never forces FIFO or extra buffers! */
   int liveMultCreate = -1, liveTgtCreate = -1;
   bool fgEnabledAtCreate = (liveEnv && liveEnv[0])
@@ -11004,4 +11036,87 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL npufg_GetInstanceProcAddr(VkInstance in
   { std::lock_guard<std::mutex> lk(gMu); id = gInst[dispKey(inst)]; }
   return id ? id->gipa(inst, name) : nullptr;
 }
+#ifdef __ANDROID__
+static const char* kVelaAndroidLayerName = "VK_LAYER_VELA_npufg";
+
+static void fillVelaLayerProps(VkLayerProperties* p) {
+  memset(p, 0, sizeof(*p));
+  snprintf(p->layerName, sizeof(p->layerName), "%s", kVelaAndroidLayerName);
+  p->specVersion = VK_MAKE_API_VERSION(0, 1, 3, 275);
+  p->implementationVersion = 1;
+  snprintf(p->description, sizeof(p->description), "Vela NPU Frame Generation");
+}
+
+__attribute__((visibility("default")))
+VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateInstanceLayerProperties(uint32_t* pPropertyCount, VkLayerProperties* pProperties) {
+  if (!pPropertyCount) return VK_ERROR_INITIALIZATION_FAILED;
+  if (!pProperties) { *pPropertyCount = 1; return VK_SUCCESS; }
+  if (*pPropertyCount == 0) return VK_INCOMPLETE;
+  *pPropertyCount = 1;
+  fillVelaLayerProps(&pProperties[0]);
+  return VK_SUCCESS;
+}
+
+__attribute__((visibility("default")))
+VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateInstanceExtensionProperties(const char* pLayerName, uint32_t* pPropertyCount, VkExtensionProperties* pProperties) {
+  (void)pProperties;
+  if (pLayerName && strcmp(pLayerName, kVelaAndroidLayerName) == 0) {
+    if (pPropertyCount) *pPropertyCount = 0;
+    return VK_SUCCESS;
+  }
+  return VK_ERROR_LAYER_NOT_PRESENT;
+}
+
+__attribute__((visibility("default")))
+VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateDeviceLayerProperties(VkPhysicalDevice physicalDevice, uint32_t* pPropertyCount, VkLayerProperties* pProperties) {
+  (void)physicalDevice;
+  return vkEnumerateInstanceLayerProperties(pPropertyCount, pProperties);
+}
+
+__attribute__((visibility("default")))
+VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateDeviceExtensionProperties(VkPhysicalDevice physicalDevice, const char* pLayerName, uint32_t* pPropertyCount, VkExtensionProperties* pProperties) {
+  if (pLayerName && strcmp(pLayerName, kVelaAndroidLayerName) == 0) {
+    if (pPropertyCount) *pPropertyCount = 0;
+    return VK_SUCCESS;
+  }
+  if (physicalDevice != VK_NULL_HANDLE) {
+    InstData* id = nullptr;
+    { std::lock_guard<std::mutex> lk(gMu); id = gInst[dispKey(physicalDevice)]; }
+    if (id && id->enumDevExts) return id->enumDevExts(physicalDevice, pLayerName, pPropertyCount, pProperties);
+  }
+  return VK_ERROR_LAYER_NOT_PRESENT;
+}
+
+__attribute__((visibility("default")))
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(VkDevice dev, const char* name) {
+  return npufg_GetDeviceProcAddr(dev, name);
+}
+
+__attribute__((visibility("default")))
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance inst, const char* name) {
+  if (!name) return nullptr;
+  if (!strcmp(name, "vkGetInstanceProcAddr")) return (PFN_vkVoidFunction)vkGetInstanceProcAddr;
+  if (!strcmp(name, "vkGetDeviceProcAddr")) return (PFN_vkVoidFunction)vkGetDeviceProcAddr;
+  if (!strcmp(name, "vkEnumerateInstanceLayerProperties")) return (PFN_vkVoidFunction)vkEnumerateInstanceLayerProperties;
+  if (!strcmp(name, "vkEnumerateInstanceExtensionProperties")) return (PFN_vkVoidFunction)vkEnumerateInstanceExtensionProperties;
+  if (!strcmp(name, "vkEnumerateDeviceLayerProperties")) return (PFN_vkVoidFunction)vkEnumerateDeviceLayerProperties;
+  if (!strcmp(name, "vkEnumerateDeviceExtensionProperties")) return (PFN_vkVoidFunction)vkEnumerateDeviceExtensionProperties;
+  if (!strcmp(name, "vkNegotiateLoaderLayerInterfaceVersion")) return (PFN_vkVoidFunction)vkNegotiateLoaderLayerInterfaceVersion;
+  return npufg_GetInstanceProcAddr(inst, name);
+}
+
+__attribute__((visibility("default")))
+VKAPI_ATTR VkResult VKAPI_CALL vkNegotiateLoaderLayerInterfaceVersion(VkNegotiateLayerInterface* pVersionStruct) {
+  if (!pVersionStruct || pVersionStruct->sType != LAYER_NEGOTIATE_INTERFACE_STRUCT) {
+    return VK_ERROR_INITIALIZATION_FAILED;
+  }
+  if (pVersionStruct->loaderLayerInterfaceVersion > CURRENT_LOADER_LAYER_INTERFACE_VERSION) {
+    pVersionStruct->loaderLayerInterfaceVersion = CURRENT_LOADER_LAYER_INTERFACE_VERSION;
+  }
+  pVersionStruct->pfnGetInstanceProcAddr = vkGetInstanceProcAddr;
+  pVersionStruct->pfnGetDeviceProcAddr = vkGetDeviceProcAddr;
+  pVersionStruct->pfnGetPhysicalDeviceProcAddr = nullptr;
+  return VK_SUCCESS;
+}
+#endif
 }

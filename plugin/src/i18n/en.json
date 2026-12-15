@@ -289,7 +289,7 @@
   "npu_extra.sr.surfCap": "Display locked to {inW}×{inH} (max {outW}×{outH}) — reset Steam resolution to Default and pick a lower resolution in the game's settings.",
   "npu_extra.sr.resetRes": "Reset Steam resolution to Default",
   "npu_extra.sr.npuErr": "NPU upscaler could not connect to the NPU service — check the System tab.",
-  "npu_extra.sr.idleRes": "Upscaling idle (game at {inW}×{inH}). Lower the resolution in the game's settings for higher FPS, or pick a source resolution below (for Borderless / Unity games):",
+  "npu_extra.sr.idleRes": "Game is at native {inW}×{inH} (internal 3D scaling or native window). Pick a Source Resolution below, or switch to Light for crisp 0 ms sharpening:",
   "npu_extra.sr.hint": "Leave Steam resolution on Default and lower the resolution in the game's settings (Fullscreen/Windowed, e.g. 720p or 540p) — Vela will upscale it to native on the NPU.",
   "npu_extra.fg.modeLabel": "Model",
   "npu_extra.fg.quality": "Quality",
@@ -422,8 +422,8 @@
   "npu_reason.selfcheck_failed": "NPU self-check failed on this device — running on GPU",
   "sys.npuGpuFallback": "GPU fallback",
   "sys.npuSelfcheckNote": "NPU self-check did not pass on this device. Vela automatically disabled the NPU and uses the GPU instead.",
-  "sys.outdatedOs": "Outdated system ({os}, Mesa {mesa}) — update ArmadaOS for best compatibility and NPU support.",
-  "sys.outdatedOsNoMesa": "Outdated system ({os}) — update ArmadaOS for best compatibility and NPU support.",
+  "sys.outdatedOs": "Armada preview recommended ({os}, Mesa {mesa}) for latest NPU and driver updates.",
+  "sys.outdatedOsNoMesa": "Armada preview recommended ({os}) for latest NPU and driver updates.",
   "warn.llvmpipe_env": "Software rendering (llvmpipe) is forced in launch options — remove LIBGL_ALWAYS_SOFTWARE or MESA_LOADER_DRIVER_OVERRIDE.",
   "warn.llvmpipe_gpu": "Game fell back to software rendering (llvmpipe) — check your OS/Mesa driver update.",
   "warn.adapter_index": "Game graphics config points to a non-default GPU adapterIndex — reset it to 0 if graphics settings reset.",
@@ -447,5 +447,12 @@
   "target.nvidiaSpoof": "NVIDIA GPU spoofing (DLSS)",
   "target.nvidiaSpoofHint": "Auto enables it only when safe. Force On to show DLSS in the game menu; applies on next launch.",
   "target.spoofOn": "On",
-  "target.spoofOff": "Off"
+  "target.spoofOff": "Off",
+  "rp.timeout": "Upload timed out. Check your connection and try Send again.",
+  "fsr4.gpuFallback": "Run FSR 4 on GPU",
+  "fsr4.gpuFallbackDesc": "Skips NPU if you have GPU headroom · live",
+  "sys.npuFgOnly": "FG-only (NPU)",
+  "sys.npuFgOnlyNote": "FrameGen runs on the NPU while FSR 4 runs on the GPU after the NPU upscaler self-check failed.",
+  "sys.selfcheckFgMode": "Try FrameGen on NPU (FG-only)",
+  "sys.selfcheckFgModeDesc": "Keeps FrameGen on the NPU when FSR 4 self-check fails."
 }

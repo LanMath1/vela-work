@@ -85,7 +85,7 @@ type NpuConflict = {
 };
 type SrModelId = "off" | "enhance" | "cunny" | "cunny_hq";
 type SrResId = "game" | "480p" | "540p" | "600p" | "648p" | "720p" | "800p";
-type SrInResId = "auto" | "540p" | "600p" | "720p" | "800p" | "960p";
+type SrInResId = "auto" | "540p" | "600p" | "720p" | "800p" | "900p" | "960p";
 type FgMultId = "auto" | 2 | 3 | 4;
 type FgQualityId = "ultra" | "quality" | "fast";
 type FgLatencyId = "microlag" | "zerolag" | "buffered";
@@ -206,6 +206,8 @@ const api = {
   applyModel: wrap<[appid: string, model: string, launch: string | null, resolution: string | null], Switched>("apply_model"),
   setFastGrid: wrap<[appid: string, grid: number], { fastgrid: number }>("set_fast_grid"),
   setNpuExact: wrap<[appid: string, exact: boolean], { npuexact: number }>("set_npu_exact"),
+  setFsr4GpuFallback: wrap<[appid: string, gpuOnly: boolean], { npu: number }>("set_fsr4_gpu_fallback"),
+  setNpuSelfcheckMode: wrap<[mode: "auto" | "fg_only"], { selfcheck_mode: string; service: any }>("set_npu_selfcheck_mode"),
   resetGame: wrap<[appid: string, launch: string | null], Switched>("reset_game"),
   setTargetOverride: wrap<[appid: string, exe: string | null, proxyDll: string | null, launch: string | null, resolution: string | null], { launch_options: string | null; resolution?: string | null; changed: boolean; reapplied: boolean }>("set_target_override"),
   setNvidiaSpoof: wrap<[appid: string, mode: "auto" | "on" | "off"], { nvidia_spoof: "auto" | "on" | "off"; reapplied: boolean }>("set_nvidia_spoof"),
@@ -624,11 +626,19 @@ function ReportBox({ game, rp, onDone }: { game: { appid: string; name: string }
   const send = async () => {
     if (!pv) return;
     setPhase("sending"); setMsg(null);
+    let timer: ReturnType<typeof setTimeout> | null = null;
     try {
-      const r = await api.reportSend(pv.id);
+      const r = await Promise.race([
+        api.reportSend(pv.id),
+        new Promise<never>((_, rej) => {
+          timer = setTimeout(() => rej(new Error(t("rp.timeout"))), 55000);
+        }),
+      ]);
       setMsg(t("rp.sent", { id: r.report_id })); setPhase("done"); onDone();
     } catch (e: any) {
       setMsg(sendError(e) || t("rp.notConfigured", { path: pv.path })); setPhase("preview");
+    } finally {
+      if (timer !== null) clearTimeout(timer);
     }
   };
   const p = rp?.pending;
@@ -1202,6 +1212,13 @@ function Content() {
     if (!game) return;
     await api.setNpuExact(game.appid, exact);
   });
+  const setFsr4GpuFallback = (gpuOnly: boolean) => run(async () => {
+    if (!game) return;
+    await api.setFsr4GpuFallback(game.appid, gpuOnly);
+  });
+  const toggleNpuFgMode = (useFgMode: boolean) => run(async () => {
+    await api.setNpuSelfcheckMode(useFgMode ? "fg_only" : "auto");
+  });
   const doResetGame = () => run(async () => {
     if (!game) return;
     const launch = await launchOptions(game.appid);
@@ -1349,13 +1366,17 @@ function Content() {
     const srTelActive = !!(ready && gs?.running && nx && srModel !== "off" && !srNeedsRestart && srTel?.state === "active");
     const srWaiting = !!(ready && gs?.running && nx && srModel !== "off" && !srNeedsRestart && srConflicts.length === 0 && !srSurfCap && !srNpuErr && !srIdleRes && !srTelActive);
     const gsLim = nx?.gs_fps_limit ?? 0;
+    const gsRefresh = nx?.gs_refresh ?? 0;
     const fgMultNow: FgMultId = nx?.fg_mult === "auto" ? "auto" : (nx?.fg_mult ?? 2) >= 4 ? 4 : (nx?.fg_mult ?? 2) >= 3 ? 3 : 2;
     const fgMultNum = fgMultNow === "auto" ? (fgTel?.mult && fgTel.mult >= 2 ? fgTel.mult : 2) : fgMultNow;
     const fgTelShown = fgTel?.state === "active" ? (fgTel.shownFps ?? 0) : 0;
     const fgTelBase = fgTel?.state === "active" ? (fgTel.baseFps ?? 0) : 0;
-    // Suppress stale GAMESCOPE_FPS_LIMIT X11 atom when live telemetry proves the game is running above it (VELA-TTCPQX)
+    const exceedingAtom = (fgTelShown > gsLim + 3) || (fgTelBase > (gsLim / Math.max(2, fgMultNum)) + 3);
+    const pinnedToCap = (fgTel?.state === "active") && (fgTelShown >= gsLim - 4) && (fgTelShown <= gsLim + 3) && (fgTelBase >= (gsLim / Math.max(2, fgMultNum)) - 3);
+    const staleHighHz = (fgTel?.state === "active") && (gsRefresh > gsLim) && !pinnedToCap;
+    // Suppress stale GAMESCOPE_FPS_LIMIT X11 atom when live telemetry exceeds it or display is at >gsLim Hz without active cap pinning
     const fgSteamCap = !!(ready && gs?.running && nx && nx.fg && gsLim > 0 && gsLim <= 60
-      && !(fgTelShown > gsLim + 5) && !(fgTelBase > (gsLim / fgMultNum) + 5));
+      && !exceedingAtom && !staleHighHz);
     let srPillText = t("ui.pill.srOff");
     let srPillTone: PillTone = "muted";
     if (ready && gs) {
@@ -1609,11 +1630,13 @@ function Content() {
       const dispW = srTel?.outW || srTel?.inW || (typeof window !== "undefined" ? window.screen?.width : 0) || 1920;
       const dispH = srTel?.outH || srTel?.inH || (typeof window !== "undefined" ? window.screen?.height : 0) || 1080;
       const is1440 = dispH >= 1350;
+      const is1800 = dispH >= 1750;
       const is16x10 = dispW > 0 && dispH > 0 && (dispW / dispH) < 1.70;
       const quickInResOpts: readonly { id: SrInResId; label: string }[] = is1440
         ? [
             { id: "720p", label: "720p (2×)" },
             ...(is16x10 ? [{ id: "800p" as const, label: "800p (2×)" }] : []),
+            ...(is1800 && is16x10 ? [{ id: "900p" as const, label: "900p (2×)" }] : []),
             { id: "960p", label: "960p (1.5×)" },
           ]
         : is16x10
@@ -1981,6 +2004,15 @@ function Content() {
               checked={s3?.live?.npuexact === 0}
               busy={busy}
               onChange={(lowLat: boolean) => setNpuExactLive(!lowLat)}
+            />
+          )}
+          {(model === "fsr4" || model === "fsr4fast") && (!!s3?.npu?.ready || s3?.live?.npu === 0) && (
+            <VelaToggleRow
+              label={t("fsr4.gpuFallback")}
+              description={t("fsr4.gpuFallbackDesc")}
+              checked={s3?.live?.npu === 0}
+              busy={busy}
+              onChange={(gpuOnly: boolean) => setFsr4GpuFallback(gpuOnly)}
             />
           )}
           {model === "fsr4fast" && (() => {
@@ -2400,11 +2432,15 @@ function Content() {
   // ---- Tab 3: System ----
   const renderSystemTab = (): ReactNode => {
     const svc = s3?.npu?.service;
-    const npuSelfcheck = !!(svc?.selfcheck_failed || svc?.reason === "selfcheck_failed");
+    const npuFgOnly = !!(svc?.fg_only || svc?.reason === "fg_only");
+    const npuSelfcheck = !npuFgOnly && !!(svc?.selfcheck_failed || svc?.reason === "selfcheck_failed");
     let npuLabel = `● ${t("sys.npuReady")}`;
     let npuColor = DOT_GREEN;
     if (cdspMissing) {
       npuLabel = `● ${t("sys.npuNoCdsp")}`;
+      npuColor = DOT_AMBER;
+    } else if (npuFgOnly) {
+      npuLabel = `● ${t("sys.npuFgOnly")}`;
       npuColor = DOT_AMBER;
     } else if (npuSelfcheck) {
       npuLabel = `● ${t("sys.npuGpuFallback")}`;
@@ -2438,9 +2474,18 @@ function Content() {
               {t("sys.npuNoCdspNote")}
             </div>
           )}
-          {!cdspMissing && npuSelfcheck && (
-            <div style={{ ...AMBER_PILL, fontSize: 11, marginTop: 2 }}>
-              {t("sys.npuSelfcheckNote")}
+          {!cdspMissing && (npuSelfcheck || npuFgOnly) && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 2 }}>
+              <div style={{ ...AMBER_PILL, fontSize: 11 }}>
+                {npuFgOnly ? t("sys.npuFgOnlyNote") : t("sys.npuSelfcheckNote")}
+              </div>
+              <VelaToggleRow
+                label={t("sys.selfcheckFgMode")}
+                description={t("sys.selfcheckFgModeDesc")}
+                checked={npuFgOnly || svc?.selfcheck_mode === "fg_only"}
+                busy={busy}
+                onChange={(v: boolean) => toggleNpuFgMode(v)}
+              />
             </div>
           )}
           {osWarn && (

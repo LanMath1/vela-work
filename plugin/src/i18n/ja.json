@@ -289,7 +289,7 @@
   "npu_extra.sr.surfCap": "表示が {inW}×{inH} に固定されています（上限 {outW}×{outH}）— Steam 解像度をデフォルトに戻し、ゲーム設定で解像度を下げてください。",
   "npu_extra.sr.resetRes": "Steam 解像度をデフォルトに戻す",
   "npu_extra.sr.npuErr": "NPU 超解像が NPU サービスに接続できません — システムタブを確認してください。",
-  "npu_extra.sr.idleRes": "アップスケール待機中 ({inW}×{inH})。FPSを上げるにはゲーム設定で解像度を下げるか、下から入力解像度を選んでください (ボーダーレス / Unity向け):",
+  "npu_extra.sr.idleRes": "ゲームはネイティブ {inW}×{inH} です。下の入力解像度を選ぶか、Light モード (0 ms) に切り替えてください:",
   "npu_extra.sr.hint": "Steam 解像度はデフォルトのまま、ゲーム設定で解像度を下げてください（フルスクリーン／ウィンドウ、720p や 540p）— Vela が NPU でネイティブ解像度に拡大します。",
   "npu_extra.fg.modeLabel": "モデル",
   "npu_extra.fg.quality": "高画質",
@@ -422,8 +422,8 @@
   "npu_reason.selfcheck_failed": "この端末で NPU セルフチェックに失敗 — GPU で動作中",
   "sys.npuGpuFallback": "GPU フォールバック",
   "sys.npuSelfcheckNote": "この端末で NPU セルフチェックに失敗しました。Vela は自動的に NPU を無効化し、代わりに GPU を使用します。",
-  "sys.outdatedOs": "システムが古い状態です ({os}, Mesa {mesa}) — 互換性と NPU サポートのため ArmadaOS を更新してください。",
-  "sys.outdatedOsNoMesa": "システムが古い状態です ({os}) — 互換性と NPU サポートのため ArmadaOS を更新してください。",
+  "sys.outdatedOs": "最新の NPU・ドライバ更新のため Armada preview ({os}, Mesa {mesa}) を推奨します。",
+  "sys.outdatedOsNoMesa": "最新の NPU・ドライバ更新のため Armada preview ({os}) を推奨します。",
   "warn.llvmpipe_env": "起動オプションでソフトウェア描画 (llvmpipe) が強制されています — LIBGL_ALWAYS_SOFTWARE または MESA_LOADER_DRIVER_OVERRIDE を削除してください。",
   "warn.llvmpipe_gpu": "ゲームがソフトウェア描画 (llvmpipe) にフォールバックしました — OS / Mesa ドライバの更新を確認してください。",
   "warn.adapter_index": "グラフィック設定の GPU adapterIndex が既定値以外になっています — 設定がリセットされる場合は 0 に戻してください。",
@@ -447,5 +447,12 @@
   "target.nvidiaSpoof": "NVIDIA GPU 偽装 (DLSS)",
   "target.nvidiaSpoofHint": "自動は安全な場合のみ有効にします。オンにすると次回起動時にゲーム内メニューへ DLSS を表示します。",
   "target.spoofOn": "オン",
-  "target.spoofOff": "オフ"
+  "target.spoofOff": "オフ",
+  "rp.timeout": "送信がタイムアウトしました。接続を確認してもう一度お試しください。",
+  "fsr4.gpuFallback": "FSR 4 を GPU で実行",
+  "fsr4.gpuFallbackDesc": "GPU に余裕がある場合に NPU を使用しない · 即時反映",
+  "sys.npuFgOnly": "FG のみ (NPU)",
+  "sys.npuFgOnlyNote": "NPU の自己診断に失敗したため、FrameGen は NPU、FSR 4 は GPU で動作しています。",
+  "sys.selfcheckFgMode": "NPU で FrameGen を試す (FG のみ)",
+  "sys.selfcheckFgModeDesc": "FSR 4 の自己診断に失敗しても FrameGen を NPU で動作させます。"
 }

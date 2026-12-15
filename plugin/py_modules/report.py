@@ -1315,8 +1315,15 @@ class Reporter:
                 layer = npu_mod.parse_layer(npu_session(npu_text))  # RPT2: this run's process only
             except Exception:
                 layer = None
-        if flags is None and log_name:  # the prompt's run: its flags were taken when it ended (with the run length)
-            flags = next((p.get("flags") for p in self._read("pending.json", []) if p.get("key") == log_name), None)
+        kernel_snap = None
+        if log_name:  # the prompt's run: its flags & kernel snapshot were taken when it ended
+            for p in self._read("pending.json", []):
+                if p.get("key") == log_name:
+                    if flags is None:
+                        flags = p.get("flags")
+                    if p.get("kernel_snapshot"):
+                        kernel_snap = p.get("kernel_snapshot")
+                    break
         fl = flags or assess(run_text, summary, kernel, layer, intercept)
         sysinfo = self.system(appid)
         vers = self.versions(appid)
@@ -1414,7 +1421,13 @@ class Reporter:
             lo += ["  " + A(x) for x in kit_lines[-20:]]
         files["launch_options.txt"] = "\n".join(lo) + "\n"
         files["versions.json"] = json.dumps({"versions": vers, "system": A.obj(sysinfo)}, ensure_ascii=False, indent=1)
-        if kernel is not None:
+        if not kernel and kernel_snap:
+            tf = lambda x: time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(x))  # noqa: E731
+            head = (f"# kernel snapshot {tf(start)} .. {tf(end)}: captured at run end before dmesg rotated "
+                    f"({len(kernel_snap)} about the GPU / display)")
+            files["kernel_gpu.txt"] = head + "\n" + "\n".join(kernel_snap) + "\n"
+            meta["kernel_lines"] = max(int(meta.get("kernel_lines") or 0), len(kernel_snap))
+        elif kernel is not None:
             # RPT6 (2026-11-11): kernel_gpu.txt was 1 byte in all 7 player reports: no way to tell "no access", "wrong window" and
             # "the kernel said nothing about the GPU". Never falsely print "(none: no GPU hang...)" when 0 kernel lines were read!
             tf = lambda x: time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(x))  # noqa: E731
@@ -1577,13 +1590,19 @@ class Reporter:
         # own). Before, the time was stored before the request: three tries with Wi-Fi off used the limit up for an hour
         req = urllib.request.Request(url, data=body, method="POST",
                                      headers={"Content-Type": ctype, "User-Agent": f"Vela/{rec['meta'].get('plugin')}"})
-        kw = {"timeout": 60}
+        kw = {"timeout": 20}
         if url.startswith("https://"):
             if self._ssl is None:
                 self._ssl = ssl_context()
             kw["context"] = self._ssl
+        deadline = time.monotonic() + 45.0
         last_err = None
         for attempt in range(len(SEND_RETRY_BACKOFFS) + 1):
+            rem = deadline - time.monotonic()
+            if rem <= 1.0:
+                last_err = TimeoutError("upload timed out")
+                break
+            kw["timeout"] = min(20.0, rem)
             try:
                 with self._urlopen(req, **kw) as r:
                     raw = r.read(4096)
@@ -1597,9 +1616,10 @@ class Reporter:
                 except ValueError:
                     ans = {}
                 if e.code in (502, 503, 504) and attempt < len(SEND_RETRY_BACKOFFS):
-                    delay = SEND_RETRY_BACKOFFS[attempt]
-                    self.log(f"report: send {local_id} attempt {attempt + 1} got HTTP {e.code}, retrying in {delay}s")
-                    self._sleep(delay)
+                    delay = min(SEND_RETRY_BACKOFFS[attempt], max(0.0, deadline - time.monotonic() - 1.0))
+                    self.log(f"report: send {local_id} attempt {attempt + 1} got HTTP {e.code}, retrying in {delay:.1f}s")
+                    if delay > 0:
+                        self._sleep(delay)
                     continue
                 if e.code < 500:
                     self._write("sent.json", self.sent_times() + [self.now()])   # count 4xx relay answers, never transient 5xx
@@ -1612,10 +1632,11 @@ class Reporter:
                     raise RuntimeError(
                         "network:Decky temporary files were cleared. Restart Decky or reboot, then tap Send again."
                     )
-                if attempt < len(SEND_RETRY_BACKOFFS):
-                    delay = SEND_RETRY_BACKOFFS[attempt]
-                    self.log(f"report: send {local_id} attempt {attempt + 1} failed ({reason}), retrying in {delay}s")
-                    self._sleep(delay)
+                if attempt < len(SEND_RETRY_BACKOFFS) and (deadline - time.monotonic()) > 2.0:
+                    delay = min(SEND_RETRY_BACKOFFS[attempt], max(0.0, deadline - time.monotonic() - 1.0))
+                    self.log(f"report: send {local_id} attempt {attempt + 1} failed ({reason}), retrying in {delay:.1f}s")
+                    if delay > 0:
+                        self._sleep(delay)
                     continue
                 raise RuntimeError(f"network:{reason}")
         if last_err is not None:
@@ -1666,6 +1687,9 @@ class Reporter:
             if str(p.get("appid")) == str(appid) and p.get("state") == "ask":
                 p["state"] = "superseded"
         entry = {"key": key, "appid": str(appid), "at": int(self.now()), "why": fl["why"], "flags": fl, "state": "ask"}
+        if (fl.get("gpu_hang") or fl.get("gpu_faults")) and kernel:
+            entry["kernel_snapshot"] = [self.anon(x) for x in kernel[-100:]]
+            entry["kernel_window"] = [start, end]
         self._write("pending.json", (pend + [entry])[-KEEP_PENDING:])
         self.log(f"report: {appid} run {key} looks bad ({', '.join(fl['why'])}): the panel asks")
         return entry

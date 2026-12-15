@@ -115,10 +115,18 @@ static inline uint64_t cwReadProcStartTicks(pid_t pid) {
 static inline void cwMakeShmName(uid_t uid, pid_t pid, uint64_t startTicks, char* shmOut, size_t shmCap,
                                  char* fileOut, size_t fileCap) {
   snprintf(shmOut, shmCap, "/vela-cw-%u-%d-%llu", (unsigned)uid, (int)pid, (unsigned long long)startTicks);
+#ifdef __ANDROID__
+  snprintf(fileOut, fileCap, "/data/waydroid_tmp/vela-npu/cw-%u-%d-%llu.shm", (unsigned)uid, (int)pid, (unsigned long long)startTicks);
+#else
   snprintf(fileOut, fileCap, "/tmp/vela-live/cw-%u-%d-%llu.shm", (unsigned)uid, (int)pid, (unsigned long long)startTicks);
+#endif
 }
 
 static inline void cwPruneStaleShm(uid_t uid) {
+#ifdef __ANDROID__
+  (void)uid;
+  return;
+#else
   char pfx[48];
   snprintf(pfx, sizeof(pfx), "vela-cw-%u-", (unsigned)uid);
   size_t pfxLen = strlen(pfx);
@@ -144,6 +152,7 @@ static inline void cwPruneStaleShm(uid_t uid) {
     }
     closedir(d);
   }
+#endif
 }
 
 static inline void cwFutexWakeAll(std::atomic<uint32_t>& word) {
@@ -189,12 +198,22 @@ static inline VelaClockworkShm* cwAttachOrCreate(bool* outIsFallback = nullptr) 
   cwMakeShmName(uid, pid, startTicks, shmName, sizeof(shmName), filePath, sizeof(filePath));
 
   auto openChannel = [&](bool useFile, int flags) -> int {
+#ifdef __ANDROID__
+    (void)useFile;
+    mkdir("/data/waydroid_tmp/vela-npu", 0777);
+    return open(filePath, flags | O_CLOEXEC, 0600);
+#else
     if (!useFile) return shm_open(shmName, flags, 0600);
     mkdir("/tmp/vela-live", 0755);
     return open(filePath, flags | O_CLOEXEC, 0600);
+#endif
   };
 
+#ifdef __ANDROID__
+  for (int useFile = 1; useFile <= 1; useFile++) {
+#else
   for (int useFile = 0; useFile <= 1; useFile++) {
+#endif
     if (useFile == 0) cwPruneStaleShm(uid);
     for (int attempt = 0; attempt < 3; attempt++) {
       int fd = openChannel(useFile != 0, O_CREAT | O_EXCL | O_RDWR);
@@ -203,15 +222,21 @@ static inline VelaClockworkShm* cwAttachOrCreate(bool* outIsFallback = nullptr) 
         do { tr = ftruncate(fd, (off_t)sizeof(VelaClockworkShm)); } while (tr < 0 && errno == EINTR);
         if (tr < 0) {
           close(fd);
+#ifndef __ANDROID__
           if (!useFile) shm_unlink(shmName);
-          else unlink(filePath);
+          else
+#endif
+          unlink(filePath);
           return nullptr;
         }
         void* p = mmap(nullptr, sizeof(VelaClockworkShm), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         close(fd);
         if (p == MAP_FAILED) {
+#ifndef __ANDROID__
           if (!useFile) shm_unlink(shmName);
-          else unlink(filePath);
+          else
+#endif
+          unlink(filePath);
           return nullptr;
         }
         memset(p, 0, sizeof(VelaClockworkShm));
@@ -276,7 +301,10 @@ static inline void cwDetach(VelaClockworkShm*& shm) {
   if (prev <= 1u) {
     char shmName[128]{}, filePath[128]{};
     cwMakeShmName(getuid(), pid, st, shmName, sizeof(shmName), filePath, sizeof(filePath));
+#ifndef __ANDROID__
     if (!useFile) shm_unlink(shmName);
-    else unlink(filePath);
+    else
+#endif
+    unlink(filePath);
   }
 }

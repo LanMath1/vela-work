@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.28.0 (2026-12-15)
+
+- **Fixed freezes when switching Universal Upscaling modes mid-game:**
+  - Fixed a graphics freeze when switching between Light and Balanced or Quality while Anti-Shimmer was turned on. You can now switch freely between all Universal Upscaling modes during gameplay without restarting.
+- **Better support for 4:3 screens and high-resolution displays:**
+  - Added full support for 4:3 handheld displays (such as Nova) in both Universal Upscaling and Frame Generation, including lower-resolution 4:3 games like 640x480.
+  - Fixed Universal Upscaling lowering sharpness on higher-resolution displays (such as 1080p to 1440p and 900p to 1800p): Vela now keeps your full game resolution instead of downscaling it first, and added a 900p quick option on 1800p displays.
+  - Made the native-resolution hint clearer for games that keep their own resolution (such as *Middle-earth: Shadow of War*).
+- **More flexible NPU and GPU controls:**
+  - Added a **Run FSR 4 on GPU** switch per game on FSR 4 and FSR 4 Fast, so you can easily keep a specific game on the GPU whenever you want.
+  - Added a **Try FrameGen on NPU (FG-only)** option in the System tab for handhelds whose NPU fails the FSR 4 check: Frame Generation can still run on the NPU while FSR 4 runs on the GPU (requires NPU Package 42).
+- **Cleaner warnings, faster bug reports, and player guide:**
+  - Fixed a false "Steam FPS cap set to 60" warning on high-refresh displays when the frame limit was already off.
+  - Bug reports no longer get stuck on "Sending..." on flaky connections, and crash details are now saved immediately so they are never lost before you send a report.
+  - Softened the ArmadaOS preview warning wording and updated all 11 languages.
+  - Added a plain-language [Player Guide](docs/GUIDE.md) covering upscaling modes, Frame Generation, and common troubleshooting.
+- *Includes NPU Package 42 (recommended if you want the new FG-only NPU option; otherwise Package 41 continues to work). Available via the in-panel NPU updater or `install-vela-npu.sh`.*
+
 ## 0.27.4 (2026-12-15)
 
 - **Much cleaner HUD and motion in Frame Generation:**

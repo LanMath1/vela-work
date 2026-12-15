@@ -96,12 +96,26 @@ int fsr4npu_raw_recv(fsr4npu* h, struct fsr4npu_msg* m, int* fds, int* nfd, int 
 static void msg_init(struct fsr4npu_msg* m, uint32_t type) { memset(m, 0, sizeof *m); m->magic = FSR4NPU_MAGIC; m->version = FSR4NPU_VERSION; m->type = type; }
 
 static int do_connect(fsr4npu* h, int timeout_ms, fsr4npu_info* info) {
+  const char* sock_dir = getenv("VELA_NPU_SOCK_DIR");
+#ifdef __ANDROID__
+  if (!sock_dir || !sock_dir[0]) sock_dir = "/data/waydroid_tmp/vela-npu";
+#endif
   uint64_t t0 = now_ns();
   for (;;) {
     int s = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0); if (s < 0) return E_SYS;
-    struct sockaddr_un a; memset(&a, 0, sizeof a); a.sun_family = AF_UNIX; size_t L = strlen(h->name);
-    memcpy(a.sun_path + 1, h->name, L); /* abstract: leading NUL */
-    if (connect(s, (struct sockaddr*)&a, (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + L)) == 0) { h->sock = s; break; }
+    struct sockaddr_un a; memset(&a, 0, sizeof a); a.sun_family = AF_UNIX;
+    socklen_t addr_len = 0;
+    if (sock_dir && sock_dir[0]) {
+      int plen = snprintf(a.sun_path, sizeof a.sun_path, "%s/%s.sock", sock_dir, h->name);
+      if (plen <= 0 || plen >= (int)sizeof a.sun_path) { close(s); return E_SYS; }
+      addr_len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + (size_t)plen + 1);
+    } else {
+      size_t L = strlen(h->name);
+      if (L >= sizeof(a.sun_path) - 1) { close(s); return E_SYS; }
+      memcpy(a.sun_path + 1, h->name, L); /* abstract: leading NUL */
+      addr_len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + L);
+    }
+    if (connect(s, (struct sockaddr*)&a, addr_len) == 0) { h->sock = s; break; }
     close(s);
     if ((int)((now_ns() - t0) / 1000000ull) >= timeout_ms) return E_DISCONNECTED;
     usleep(20000);

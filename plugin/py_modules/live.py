@@ -79,6 +79,8 @@ def clean(values):
         elif k == "fastgrid" and str(v).isdigit() and not isinstance(v, (float, bool)) and int(v) in FAST_GRID:
             if int(v) != 0:
                 out[k] = int(v)
+        elif k == "npugpu" and str(v) == "1" and not isinstance(v, (float, bool)):
+            out[k] = 1
     return out
 
 

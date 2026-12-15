@@ -224,23 +224,35 @@ _GS_LIMIT_TTL = 10.0
 
 def _refresh_gamescope_limits_sync():
     fps, refresh = 0, 0
-    try:
-        env = {**os.environ, "DISPLAY": os.environ.get("DISPLAY") or ":0"}
-        out = subprocess.check_output(
-            ["xprop", "-root", "GAMESCOPE_FPS_LIMIT", "GAMESCOPE_DYNAMIC_REFRESH"],
-            env=env, stderr=subprocess.DEVNULL, timeout=0.4, text=True,
-        )
-        for line in out.splitlines():
-            if "GAMESCOPE_FPS_LIMIT" in line and "=" in line:
-                m = re.search(r"=\s*(\d+)", line)
-                if m:
-                    fps = int(m.group(1))
-            elif "GAMESCOPE_DYNAMIC_REFRESH" in line and "=" in line:
-                m = re.search(r"=\s*(\d+)", line)
-                if m:
-                    refresh = int(m.group(1))
-    except (OSError, subprocess.SubprocessError):
-        pass
+    cur_disp = os.environ.get("DISPLAY")
+    displays = []
+    for d in (cur_disp, ":1", ":0"):
+        if d and d not in displays:
+            displays.append(d)
+    for disp in displays:
+        try:
+            env = {**os.environ, "DISPLAY": disp}
+            out = subprocess.check_output(
+                ["xprop", "-root", "GAMESCOPE_FPS_LIMIT", "GAMESCOPE_DYNAMIC_REFRESH"],
+                env=env, stderr=subprocess.DEVNULL, timeout=0.4, text=True,
+            )
+            found_fps = None
+            found_refresh = None
+            for line in out.splitlines():
+                if "GAMESCOPE_FPS_LIMIT" in line and "=" in line:
+                    m = re.search(r"=\s*(\d+)", line)
+                    if m:
+                        found_fps = int(m.group(1))
+                elif "GAMESCOPE_DYNAMIC_REFRESH" in line and "=" in line:
+                    m = re.search(r"=\s*(\d+)", line)
+                    if m:
+                        found_refresh = int(m.group(1))
+            if found_fps is not None or found_refresh is not None:
+                fps = found_fps or 0
+                refresh = found_refresh or 0
+                break
+        except (OSError, subprocess.SubprocessError):
+            continue
     _GS_LIMIT_CACHE.update({"ts": time.monotonic(), "fps": fps, "refresh": refresh, "refreshing": False})
     return fps, refresh
 
@@ -570,7 +582,7 @@ def detect_conflicts(launch_options, sr="off", fg=False, home=None):
 class NpuExtra:
     def __init__(self, assets_dir, home, settings_dir, log=print, proc_net_unix="/proc/net/unix",
                  graph_dir=npu.GRAPH_DIR, chip=None, live_dir=LIVE_DIR, proc_root="/proc",
-                 service_ok=None):
+                 service_ok=None, fg_service_ok=None):
         self.assets = assets_dir
         self.home = home
         self.dir = os.path.join(settings_dir, "npu_extra")
@@ -582,6 +594,7 @@ class NpuExtra:
         self._live_dir = live_dir
         self._proc_root = proc_root
         self._service_ok = service_ok
+        self._fg_service_ok = fg_service_ok
         self._rt_cache = {}  # appid -> (ts, pid, rt_dict) for real /proc mid-game zero-overhead caching
 
     def _socks(self):
@@ -648,6 +661,14 @@ class NpuExtra:
             return bool(self._service_ok())
         except Exception:
             return False
+
+    def _fg_svc_ok(self):
+        if self._fg_service_ok is not None:
+            try:
+                return bool(self._fg_service_ok())
+            except Exception:
+                return False
+        return self._svc_ok()
 
     def sr_installed(self):
         if self._has_pack("sr.wpack"):
@@ -720,13 +741,13 @@ class NpuExtra:
         return models
 
     def fg_ready(self):
-        return self._chip_ok() and self._svc_ok() and self.fg_layer_found() and self.fg_installed()
+        return self._chip_ok() and self._fg_svc_ok() and self.fg_layer_found() and self.fg_installed()
 
     def fg_rife_ready(self):
         socks = self._socks()
         return (
             self._chip_ok()
-            and self._svc_ok()
+            and self._fg_svc_ok()
             and self.fg_layer_found()
             and any(s in socks for s in FG_RIFE_SOCKETS)
         )
@@ -734,7 +755,7 @@ class NpuExtra:
     def fg_ultra_ready(self):
         """True when High-Res Ultra RIFE (576x320 / 448x256, Pkg 41+) is available on any supported chip,
         or legacy 320p RIFE on v79/v81."""
-        if not (self._chip_ok() and self._svc_ok() and self.fg_layer_found()):
+        if not (self._chip_ok() and self._fg_svc_ok() and self.fg_layer_found()):
             return False
         socks = self._socks()
         if any(s in socks for s in FG_HIRES_ULTRA_SOCKETS):
@@ -1325,10 +1346,18 @@ class NpuExtra:
         gs_fps, gs_refresh = read_gamescope_limits() if (fg and running) else (0, 0)
         if fg and gs_fps > 0:
             mult_num = 2 if fg_mult == "auto" else int(fg_mult or 2)
+            tel_active = isinstance(fg_tel, dict) and fg_tel.get("state") == "active"
+            shown_fps = float(fg_tel.get("shownFps") or 0.0) if tel_active else 0.0
+            base_fps = float(fg_tel.get("baseFps") or 0.0) if tel_active else 0.0
+            exceeding_atom = tel_active and (shown_fps > gs_fps + 3.0 or base_fps > (gs_fps / max(2, mult_num)) + 3.0)
+            pinned_to_cap = tel_active and ((gs_fps - 4.0) <= shown_fps <= (gs_fps + 3.0)) and (base_fps >= (gs_fps / max(2, mult_num)) - 3.0)
+            # When FrameGen telemetry is active on a >gs_fps Hz display (e.g. 120 Hz panel with stale GAMESCOPE_FPS_LIMIT=60),
+            # suppress the cap warning unless live telemetry confirms output is actively pinned near gs_fps.
+            stale_high_hz = bool(tel_active and gs_refresh > gs_fps and not pinned_to_cap)
             over_cap = (fg_cap > 0 and fg_cap * mult_num > gs_fps + 5)
             over_tfps = (fg_target_fps > 0 and fg_target_fps > gs_fps + 5)
             low_gs = (mult_num >= 3 and gs_fps <= 60)
-            if over_cap or over_tfps or low_gs:
+            if (over_cap or over_tfps or low_gs) and not exceeding_atom and not stale_high_hz:
                 conflicts.append({
                     "id": "gamescope_fps_cap",
                     "scope": "fg",

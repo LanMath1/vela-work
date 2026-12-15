@@ -128,6 +128,7 @@ class Plugin:
             os.path.join(ASSETS, "npu"), home, settings,
             log=decky.logger.info, chip=self.chip,
             service_ok=lambda: bool(self.npu.service().get("running")),
+            fg_service_ok=self._fg_service_ok,
         )
         try:
             self.npu_extra.sync_manifests()
@@ -451,6 +452,10 @@ class Plugin:
                 self.live.mirror(appid, rid)
                 on.add(str(appid))
         self.live.unmirror(keep=on)
+
+    def _fg_service_ok(self):
+        svc = self.npu.service()
+        return bool(svc.get("running") or (svc.get("fg_only") and svc.get("fg_running")))
 
     def _game_state(self, appid, window=None, launch=None):
         """window: Steam's resolution override for the game as the panel read it (GetResolutionOverrideForApp; None = not
@@ -1410,6 +1415,20 @@ class Plugin:
 
     async def set_npu_exact(self, appid, exact):
         return await self._run(self._set_npu_exact, str(appid), bool(exact))
+
+    def _set_fsr4_gpu_fallback(self, appid, gpu_only):
+        want = {"npu": 0, "npuexact": None, "npugpu": 1} if gpu_only else {"npu": 2, "npuexact": 1, "npugpu": None}
+        lv = self.live.set(appid, want)
+        adv = getattr(self, "advisor", None)
+        if adv is not None:
+            adv.clear_streak(appid)
+        return {"npu": lv.get("npu", 0 if gpu_only else 2), "live": lv}
+
+    async def set_fsr4_gpu_fallback(self, appid, gpu_only):
+        return await self._run(self._set_fsr4_gpu_fallback, str(appid), bool(gpu_only))
+
+    async def set_npu_selfcheck_mode(self, mode):
+        return await self._run(self.npu.set_selfcheck_mode, str(mode))
 
     def _reset_game(self, appid, launch_options):
         """1-click Reset This Game: disables OptiScaler kit, Universal SR, FrameGen, live keys, target override, and latency."""

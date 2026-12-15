@@ -109,6 +109,9 @@ inline std::string cache_dir() {
   }
   return "Z:\\tmp\\vela_vk_pipe_cache";
 #else
+#ifdef __ANDROID__
+  return "/data/waydroid_tmp/vela-npu/vk_pipe_cache";
+#else
   if (const char* xdg = getenv("XDG_CACHE_HOME")) {
     if (*xdg) return std::string(xdg) + "/vela/vk_pipe_cache";
   }
@@ -116,6 +119,7 @@ inline std::string cache_dir() {
     if (*home) return std::string(home) + "/.cache/vela/vk_pipe_cache";
   }
   return "/tmp/vela_vk_pipe_cache";
+#endif
 #endif
 }
 

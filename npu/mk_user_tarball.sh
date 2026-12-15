@@ -1,12 +1,13 @@
 #!/bin/sh
-# Builds the rootless Vela NPU user bundle, package 41: vela-npu-user-41.tar.zst (Vela v0.26.0).
+# Builds the rootless Vela NPU user bundle, package 42: vela-npu-user-42.tar.zst (Vela v0.28.0).
+# Includes updated fsr4npud with FG-only NPU fallback mode (--selfcheck fg_only) when FSR 4 self-check fails.
 # Extracts atomically into ~/.local/share/vela/npu/ for rootless Armada Store (armadaOS PR #1035+).
 # Excludes OS-provided cdsprpcd, libcdsprpc.so*, libcdsp_default_listener.so*, fastrpc_shell_unsigned_3, libc++.so.1, libc++abi.so.1.
 # Reproducible: fixed SOURCE_DATE_EPOCH, owner=0/group=0, sorted tar, single-threaded zstd -19.
 set -e
 umask 022
 export LC_ALL=C
-VER=41
+VER=42
 EPOCH=1761955200   # 2025-11-01 00:00 UTC
 export SOURCE_DATE_EPOCH=$EPOCH
 dnf -y -q install tar zstd patchelf binutils >/dev/null 2>&1 || true

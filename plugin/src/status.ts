@@ -17,7 +17,19 @@ export type S3Log = {
 };
 export type Live = { model?: string; npu?: number; npuexact?: number; fastgrid?: number };
 export type NpuStatus = {
-  service?: { installed?: boolean; running?: boolean; unit_state?: string | null; install_mode?: "user" | "sysext" | null; cdsp_missing?: boolean; selfcheck_failed?: boolean; reason?: string | null } | null;
+  ready?: boolean;
+  service?: {
+    installed?: boolean;
+    running?: boolean;
+    fg_only?: boolean;
+    fg_running?: boolean;
+    selfcheck_mode?: string;
+    unit_state?: string | null;
+    install_mode?: "user" | "sysext" | null;
+    cdsp_missing?: boolean;
+    selfcheck_failed?: boolean;
+    reason?: string | null;
+  } | null;
   layer?: { daemon?: boolean | null; jobs?: number | null; htp_ms?: number | null } | null;
 };
 export type TargetCandidate = { rel: string; name: string; size: number; auto?: boolean };

@@ -118,7 +118,7 @@ def npu_ready(npu_state):
     """The NPU can go on: the plugin has the layer, the system component is installed, and the service has not failed."""
     st = npu_state or {}
     svc = st.get("service") or {}
-    return bool(st.get("layer_found") and svc.get("installed") and svc.get("unit_state") != "failed")
+    return bool(st.get("layer_found") and svc.get("installed") and svc.get("unit_state") != "failed" and not svc.get("fg_only"))
 
 
 def _norm(size):
@@ -166,10 +166,12 @@ def plan(kind, live):
 
 def live_wanted(model, npu_state, cur_live=None):
     """0.8.15/0.22.0: the live values of a model: FSR 4 on the NPU when ready; preserves user's live Low Latency
-    (npuexact=0) preference on FSR 4 / FSR 4 Fast while keeping ANF exact."""
+    (npuexact=0) and Force GPU (npu=0) preferences on FSR 4 / FSR 4 Fast while keeping ANF exact."""
     on = model in NPU_MODELS and npu_ready(npu_state)
     if not on:
         return {"model": model, "npu": None, "npuexact": None}
+    if model in FSR4_MODELS and isinstance(cur_live, dict) and cur_live.get("npugpu") == 1:
+        return {"model": model, "npu": 0, "npuexact": None, "npugpu": 1}
     exact = 1
     if model in FSR4_MODELS and isinstance(cur_live, dict) and cur_live.get("npuexact") in (0, 1):
         exact = int(cur_live["npuexact"])
@@ -221,7 +223,7 @@ def hint(p, st):
             # daemons cannot start -> the installer again; a failed unit -> reboot, then reinstall; else not started yet
             if svc.get("qnn") is False:
                 return {"id": "npu_qnn"}
-            if svc.get("reason") == "selfcheck_failed" or svc.get("selfcheck_failed"):
+            if svc.get("reason") == "selfcheck_failed" or svc.get("selfcheck_failed") or svc.get("fg_only"):
                 return {"id": "npu_selfcheck_off"}
             if svc.get("unit_state") == "failed":
                 return {"id": "npu_failed"}

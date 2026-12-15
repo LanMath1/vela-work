@@ -2798,6 +2798,7 @@ static void loaderMain() {
 
 static string loadedList() { string s; for (Graph* g : graphs) if (g->st == Graph::LOADED) s += (s.empty() ? "" : " ") + g->sock; return s.empty() ? "none" : s; }
 static string optGraphSet = "auto", optSelfCheck = "auto", gSetTxt = "released (no self-check)";
+static bool gFgOnlyMode = false;
 static string jsonEsc(const string& in) {
   string o; o.reserve(in.size() + 8);
   for (unsigned char ch : in) {
@@ -2837,6 +2838,7 @@ static void diagWriteStatus(bool force) {
     "  \"htp_arch\": %d,\n"
     "  \"alloc\": \"%s\",\n"
     "  \"graph_set\": \"%s\",\n"
+    "  \"fg_only\": %s,\n"
     "  \"loaded_graphs\": %s,\n"
     "  \"active_clients\": %zu,\n"
     "  \"total_jobs\": %llu,\n"
@@ -2856,7 +2858,7 @@ static void diagWriteStatus(bool force) {
     "}\n",
     (int)getpid(), optBackend.c_str(), effectiveHtpArch(),
     jsonEsc(isQnn ? gAllocName : string(stubAllocName())).c_str(),
-    jsonEsc(gSetTxt).c_str(), lg.c_str(), clients.size(),
+    jsonEsc(gSetTxt).c_str(), gFgOnlyMode ? "true" : "false", lg.c_str(), clients.size(),
     (unsigned long long)gTotalJobs, (unsigned long long)gTotalErrors, (unsigned long long)gSoftTotal,
     gConsecQnnErr.load(std::memory_order_relaxed), jsonEsc(lastErr).c_str(),
     jsonEsc(gPowerModeName).c_str(), gVoted ? "true" : "false",
@@ -3034,9 +3036,55 @@ static int graphSetChoose() {
   if (optGraphSet == "low") { useLow(); gSetTxt = "low4 (forced)"; logf("graph set: LOW, the 4 MB-plan graphs of %s for every graph, no self-check (--graph-set low)", low.c_str()); return 0; }
   const bool warnOnly = (optSelfCheck == "warn");
   const bool forceStrict = (optSelfCheck == "strict");
+  const bool fgOnlyMode = (optSelfCheck == "fg_only");
+  gFgOnlyMode = false;
   const int arch = effectiveHtpArch();
   const bool isV79Plus = (arch >= 79);
   const bool useTolerance = isV79Plus && !forceStrict;
+  auto tryFgOnlyFallback = [&]() -> bool {
+    if (!fgOnlyMode) return false;
+    static const char* kFgProbes[] = {
+      "rife415_lite_288x160_pyr_gs16_b23",
+      "rife415_lite_256x160_pyr_gs16_b23",
+      "mlfi_s3_320",
+    };
+    Graph* gFg = nullptr;
+    for (const char* pk : kFgProbes) {
+      for (Graph* g : graphs) if (g->key == pk) { gFg = g; break; }
+      if (gFg) break;
+    }
+    if (!gFg) {
+      for (Graph* g : graphs) if (isFgName(g->key)) { gFg = g; break; }
+    }
+    if (!gFg) {
+      logf("WARN graph set: FG-ONLY requested, but no FrameGen graph is available");
+      return false;
+    }
+    if (gFg->fromWpack && !compileGraphIfNeeded(gFg, gFg->path, gUseLow4)) {
+      logf("WARN graph set: FG-ONLY probe %s failed on-device compile", gFg->key.c_str());
+      return false;
+    }
+    uint64_t gotFg = 0; double exFg = 0; string whyFg; SelfCheckMetrics metFg;
+    const int rFg = selfCheckRun(gFg->path, 0, useTolerance, &gotFg, &exFg, &whyFg, &metFg);
+    if (rFg != 1) {
+      logf("WARN graph set: FG-ONLY probe %s also failed repeatability (%s, last hash %016llx)",
+           gFg->key.c_str(), whyFg.c_str(), (unsigned long long)gotFg);
+      return false;
+    }
+    vector<Graph*> kept;
+    kept.reserve(graphs.size());
+    for (Graph* g : graphs) {
+      if (isFgName(g->key)) kept.push_back(g);
+      else delete g;
+    }
+    graphs.swap(kept);
+    gFgOnlyMode = true;
+    gSetTxt = "fg_only (FSR4 failed, FG self-check ok)";
+    logf("WARN graph set: FG-ONLY. FSR 4 self-check failed, but FrameGen graph %s passed repeatability (execute %.2f ms) -> serving %zu FrameGen socket(s) only; FSR 4 runs on GPU",
+         gFg->key.c_str(), exFg, graphs.size());
+    sdNotify("STATUS=DEGRADED FG-only mode: FrameGen on NPU, FSR 4 on GPU");
+    return true;
+  };
   string gname; uint64_t want = 0;
   if (!useTolerance) {
     FILE* f = fopen((low + "/SELFCHECK").c_str(), "r"); char n[64], h[32];
@@ -3083,6 +3131,7 @@ static int graphSetChoose() {
            probe.c_str(), why.c_str(), (unsigned long long)got);
       return 0;
     }
+    if (tryFgOnlyFallback()) return 0;
     logf("FAIL graph set: NONE. REPEATABILITY SELF-CHECK FAILED for %s (%s, last hash %016llx, mode=%s, arch=v%d). "
          "The NPU of this unit is unstable: exit 4, no restart; Vela runs FSR 4 on the GPU",
          probe.c_str(), why.c_str(), (unsigned long long)got, useTolerance ? "v79/v81-tolerance" : "strict", arch);
@@ -3115,6 +3164,7 @@ static int graphSetChoose() {
          gname.c_str(), (unsigned long long)got, (unsigned long long)want, lw);
     return 0;
   }
+  if (tryFgOnlyFallback()) return 0;
   logf("FAIL graph set: NONE. SELF-CHECK FAILED for the released %s (hash %016llx, expected %016llx) and %s. The NPU of this unit cannot give right results: "
        "exit 4, no restart; Vela runs FSR 4 on the GPU", gname.c_str(), (unsigned long long)got, (unsigned long long)want, lw);
   sdNotify("STATUS=FAIL NPU self-check: released and low4 graphs wrong, NPU off"); return 4; }
@@ -3266,7 +3316,7 @@ int main(int argc, char** argv) {
   if (!optGraphs.empty() && (optGraphDir.empty() || !optCtx.empty())) { fprintf(stderr, "--graphs needs --graph-dir and excludes --ctx\n"); return 2; }
   if (optMaxLoaded < 1) { fprintf(stderr, "--max-loaded must be at least 1\n"); return 2; }
   if (optGraphSet != "auto" && optGraphSet != "released" && optGraphSet != "low") { fprintf(stderr, "--graph-set / FSR4NPUD_GRAPH_SET must be auto, released or low\n"); return 2; }
-  if (optSelfCheck != "auto" && optSelfCheck != "strict" && optSelfCheck != "warn" && optSelfCheck != "off") { fprintf(stderr, "--selfcheck / FSR4NPUD_SELFCHECK must be auto, strict, warn or off\n"); return 2; }
+  if (optSelfCheck != "auto" && optSelfCheck != "strict" && optSelfCheck != "warn" && optSelfCheck != "fg_only" && optSelfCheck != "off") { fprintf(stderr, "--selfcheck / FSR4NPUD_SELFCHECK must be auto, strict, warn, fg_only or off\n"); return 2; }
   if (optPowerLive == "off" || optPowerLive == "0") optPowerLive.clear();
   if (!optPowerLive.empty() && optPowerLive[0] != '/') { fprintf(stderr, "--power-live / FSR4NPUD_POWER_LIVE must be an absolute path or off\n"); return 2; }
   if (optDiagDir == "off" || optDiagDir == "0") optDiagDir.clear();
@@ -3756,7 +3806,7 @@ static void resetRunState() {
   gLiveSig = {}; gModeSig = {};
   clientSeq = clientsDone = 0; gExiting = gJobQuit = false;
   gDelayUs = dtHash = gStInv = gCivacThreads = -1; gPhaseBad = gSelfCheckRuns = 0;
-  optGraphSet = optSelfCheck = "auto"; gSetTxt = "released (no self-check)";
+  optGraphSet = optSelfCheck = "auto"; gSetTxt = "released (no self-check)"; gFgOnlyMode = false;
 }
 
 int fsr4npud_run_main(int argc, char** argv) {

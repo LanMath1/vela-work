@@ -14,12 +14,12 @@
 set -u
 umask 022
 export LC_ALL=C
-VER=41
-# TAG: the release that carries vela-npu-sysext-41.raw (Vela 0.27.0; the image is attached to that release as an asset)
-TAG=v0.27.0
+VER=42
+# TAG: the release that carries vela-npu-sysext-42.raw (Vela 0.28.0; the image is attached to that release as an asset)
+TAG=v0.28.0
 BASE_URL="https://github.com/zrprod9-cmyk/vela/releases/download/$TAG"
 IMAGE=vela-npu-sysext-$VER.raw
-IMAGE_SHA256=1b79b363ab48acecac5ccd410cc5dd3c93947206b6390aaec4012f940200ca91
+IMAGE_SHA256=c4d90fe399387dd695d1fae1c3d4d3a5c212f1120936d6b95f205dd37c0b845b
 EXT=/var/lib/extensions
 QDIR=/var/lib/extensions/armada-vela-npu-qnn
 # One daemon serves all graphs (one cDSP session). The graphs are loaded on first use, so the check below loads each one in turn.

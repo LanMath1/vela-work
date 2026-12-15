@@ -490,11 +490,19 @@ class Advisor:
         if fg_state == "low_fps":
             self._clear_streak(st)
             return None
+        gs_refresh = int(nx.get("gs_refresh") or 0)
+        exceeding_atom = ((shown_fps or 0.0) > gs_fps_limit + 3.0) or ((base_fps or 0.0) > (gs_fps_limit / max(2, fg_mult_num)) + 3.0)
+        pinned_to_cap = (
+            fg_state == "active"
+            and ((gs_fps_limit - 4.0) <= (shown_fps or 0.0) <= (gs_fps_limit + 3.0))
+            and ((base_fps or 0.0) >= (gs_fps_limit / max(2, fg_mult_num)) - 3.0)
+        )
+        stale_high_hz = bool(fg_state == "active" and gs_refresh > gs_fps_limit and not pinned_to_cap)
         fg_steam_cap = bool(
             nx.get("fg")
             and 0 < gs_fps_limit <= 60
-            and not ((shown_fps or 0.0) > gs_fps_limit + 5.0)
-            and not ((base_fps or 0.0) > (gs_fps_limit / max(2, fg_mult_num)) + 5.0)
+            and not exceeding_atom
+            and not stale_high_hz
         )
         if fg_steam_cap:
             self._clear_streak(st)

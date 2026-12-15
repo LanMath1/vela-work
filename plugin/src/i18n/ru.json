@@ -289,7 +289,7 @@
   "npu_extra.sr.surfCap": "Экран ограничен {inW}×{inH} (макс {outW}×{outH}) — сбросьте разрешение Steam на «По умолчанию» и снизьте его в самой игре.",
   "npu_extra.sr.resetRes": "Сбросить разрешение Steam",
   "npu_extra.sr.npuErr": "NPU-апскейлер не смог подключиться к службе NPU — проверьте вкладку «Система».",
-  "npu_extra.sr.idleRes": "Апскейл на паузе (игра в {inW}×{inH}). Снизьте разрешение в настройках игры для прироста FPS или выберите режим ниже (для Unity / «Без рамки»):",
+  "npu_extra.sr.idleRes": "Игра в нативном {inW}×{inH} (внутреннее масштабирование или нативное окно). Выберите входное разрешение ниже или режим Light (0 мс):",
   "npu_extra.sr.hint": "Оставьте разрешение Steam «По умолчанию» и снизьте его в игре (Полный экран/Окно, напр. 720p или 540p) — Vela апскейлит на NPU.",
   "npu_extra.fg.modeLabel": "Модель",
   "npu_extra.fg.quality": "Качество",
@@ -422,8 +422,8 @@
   "npu_reason.selfcheck_failed": "самопроверка NPU на этом устройстве не пройдена — работает на GPU",
   "sys.npuGpuFallback": "Резерв GPU",
   "sys.npuSelfcheckNote": "Самопроверка NPU на этом устройстве не пройдена. Vela автоматически отключила NPU и использует GPU.",
-  "sys.outdatedOs": "Устаревшая система ({os}, Mesa {mesa}) — обновите ArmadaOS для лучшей совместимости и работы NPU.",
-  "sys.outdatedOsNoMesa": "Устаревшая система ({os}) — обновите ArmadaOS для лучшей совместимости и работы NPU.",
+  "sys.outdatedOs": "Рекомендуется обновление Armada ({os}, Mesa {mesa}) для свежих драйверов и поддержки NPU.",
+  "sys.outdatedOsNoMesa": "Рекомендуется обновление Armada ({os}) для свежих драйверов и поддержки NPU.",
   "warn.llvmpipe_env": "В параметрах запуска принудительно включён программный рендер (llvmpipe) — уберите LIBGL_ALWAYS_SOFTWARE или MESA_LOADER_DRIVER_OVERRIDE.",
   "warn.llvmpipe_gpu": "Игра переключилась на программный рендер (llvmpipe) — проверьте обновление ОС и драйвера Mesa.",
   "warn.adapter_index": "В конфиге графики игры указан нестандартный adapterIndex GPU — сбросьте его в 0, если настройки графики сбрасываются.",
@@ -447,5 +447,12 @@
   "target.nvidiaSpoof": "Имитация видеокарты NVIDIA (DLSS)",
   "target.nvidiaSpoofHint": "Авто включает только там, где это безопасно. Вкл откроет DLSS в меню игры при следующем запуске.",
   "target.spoofOn": "Вкл",
-  "target.spoofOff": "Выкл"
+  "target.spoofOff": "Выкл",
+  "rp.timeout": "Превышено время ожидания отправки. Проверьте интернет и нажмите «Отправить» снова.",
+  "fsr4.gpuFallback": "Запускать FSR 4 на GPU",
+  "fsr4.gpuFallbackDesc": "В обход NPU, если хватает запаса GPU · сразу",
+  "sys.npuFgOnly": "Только FG (NPU)",
+  "sys.npuFgOnlyNote": "Генерация кадров работает на NPU, а FSR 4 на GPU после провала самопроверки апскейлера.",
+  "sys.selfcheckFgMode": "Пробовать FrameGen на NPU (FG-only)",
+  "sys.selfcheckFgModeDesc": "Оставляет генерацию кадров на NPU при ошибке проверки FSR 4."
 }

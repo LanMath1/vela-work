@@ -289,7 +289,7 @@
   "npu_extra.sr.surfCap": "Pantalla bloqueada en {inW}×{inH} (máx. {outW}×{outH}) — restablece la resolución de Steam a Predeterminado y bájala en el juego.",
   "npu_extra.sr.resetRes": "Restablecer resolución de Steam",
   "npu_extra.sr.npuErr": "El reescalador NPU no pudo conectar con el servicio NPU — revisa la pestaña Sistema.",
-  "npu_extra.sr.idleRes": "Escalado en pausa (juego en {inW}×{inH}). Baja la resolución en el juego para más FPS o elige una resolución de origen abajo (para Sin bordes / Unity):",
+  "npu_extra.sr.idleRes": "El juego está en {inW}×{inH} nativo. Elige abajo una resolución de origen o cambia a Light (0 ms):",
   "npu_extra.sr.hint": "Deja la resolución de Steam en Predeterminado y bájala en el juego (Pantalla completa/Ventana, ej. 720p o 540p) — Vela reescalará en la NPU.",
   "npu_extra.fg.modeLabel": "Modelo",
   "npu_extra.fg.quality": "Calidad",
@@ -422,8 +422,8 @@
   "npu_reason.selfcheck_failed": "la autocomprobación de NPU falló en este dispositivo — ejecutándose en GPU",
   "sys.npuGpuFallback": "Respaldo GPU",
   "sys.npuSelfcheckNote": "La autocomprobación de la NPU falló en este dispositivo. Vela desactivó la NPU automáticamente y usa la GPU.",
-  "sys.outdatedOs": "Sistema desactualizado ({os}, Mesa {mesa}) — actualiza ArmadaOS para la mejor compatibilidad y soporte NPU.",
-  "sys.outdatedOsNoMesa": "Sistema desactualizado ({os}) — actualiza ArmadaOS para la mejor compatibilidad y soporte NPU.",
+  "sys.outdatedOs": "Se recomienda Armada preview ({os}, Mesa {mesa}) para las últimas mejoras de NPU y controladores.",
+  "sys.outdatedOsNoMesa": "Se recomienda Armada preview ({os}) para las últimas mejoras de NPU y controladores.",
   "warn.llvmpipe_env": "El renderizado por software (llvmpipe) está forzado en los parámetros de lanzamiento — elimina LIBGL_ALWAYS_SOFTWARE o MESA_LOADER_DRIVER_OVERRIDE.",
   "warn.llvmpipe_gpu": "El juego volvió al renderizado por software (llvmpipe) — comprueba la actualización de tu sistema/Mesa.",
   "warn.adapter_index": "La configuración gráfica apunta a un GPU adapterIndex no predeterminado — restablécelo a 0 si se reinician los ajustes gráficos.",
@@ -447,5 +447,12 @@
   "target.nvidiaSpoof": "Suplantación de GPU NVIDIA (DLSS)",
   "target.nvidiaSpoofHint": "Auto solo la activa cuando es seguro. Activar fuerza DLSS en el menú del juego al reiniciar.",
   "target.spoofOn": "Sí",
-  "target.spoofOff": "No"
+  "target.spoofOff": "No",
+  "rp.timeout": "Tiempo de espera agotado al enviar. Revisa tu conexión e inténtalo de nuevo.",
+  "fsr4.gpuFallback": "Ejecutar FSR 4 en GPU",
+  "fsr4.gpuFallbackDesc": "Omite la NPU si sobra rendimiento de GPU · al vuelo",
+  "sys.npuFgOnly": "Solo FG (NPU)",
+  "sys.npuFgOnlyNote": "FrameGen funciona en la NPU mientras FSR 4 usa la GPU tras fallar la autoprueba de la NPU.",
+  "sys.selfcheckFgMode": "Probar FrameGen en NPU (solo FG)",
+  "sys.selfcheckFgModeDesc": "Mantiene FrameGen en la NPU cuando falla la prueba de FSR 4."
 }
