@@ -836,6 +836,7 @@ struct FgSwapState {
   bool wUseFused = false;
   bool wForceCut = false;
   bool wLastCut = false;
+  bool wLastStatic = false;
   bool wLastHasGameMv = false;
   bool wLastSkipS1 = false;
   bool wLastUsedFused = false;
@@ -1949,6 +1950,7 @@ static void runMlfiPipeline(FgSwapState* s, int pair, int npuSlot, bool waitFenc
 
   double s1Ms = 0.0, bridgeMs = 0.0, s3Ms = 0.0;
   bool isCut = forceCut;
+  bool isStaticFrame = false;
   bool doSkipS1 = hasGameMv && skipS1;
   const volatile uint32_t* cutSlot = s->cutPtr ? (s->cutPtr + inSl * 64) : nullptr;
 
@@ -1957,7 +1959,7 @@ static void runMlfiPipeline(FgSwapState* s, int pair, int npuSlot, bool waitFenc
     s->wLastBrCopyMs = 0.0;
     s->wLastBrNeonMs = 0.0;
     if (s->fusedIsRife) {
-      /* pack_rife.comp accumulated 4-metric adaptive cut stats (SDR / dark / scRGB / HDR10 PQ) -> 0ms NPU on cuts! */
+      /* pack_rife.comp accumulated 4-metric adaptive cut stats (SDR / dark / scRGB / HDR10 PQ) -> 0ms NPU on cuts & static menus! */
       if (cutSlot && s->cutThresh > 0.0f) {
         float nPix = (float)s->fusedInW * (float)s->fusedInH;
         float meanDy    = (float)cutSlot[0] / (nPix * 255.0f);
@@ -1969,9 +1971,11 @@ static void runMlfiPipeline(FgSwapState* s, int pair, int npuSlot, bool waitFenc
             (std::isfinite(meanWeber) && meanWeber > 0.50f && meanDy > 0.045f && highFrac > 0.40f) ||
             (std::isfinite(highFrac) && highFrac > 0.68f && meanDy > 0.08f)) {
           isCut = true;
+        } else if (std::isfinite(meanDy) && meanDy < 0.0004f && cutSlot[3] == 0u) {
+          isStaticFrame = true;
         }
       }
-      if (!isCut) {
+      if (!isCut && !isStaticFrame) {
         rc = runNpuSlot2(&s->fused, inSl, outSl, 1000, &s3Ms);
       }
     } else {
@@ -2100,6 +2104,7 @@ static void runMlfiPipeline(FgSwapState* s, int pair, int npuSlot, bool waitFenc
   std::lock_guard<std::mutex> lk(s->wMu);
   s->wLastRc = rc;
   s->wLastCut = isCut;
+  s->wLastStatic = isStaticFrame;
   s->wLastHasGameMv = hasGameMv;
   s->wLastSkipS1 = doSkipS1;
   s->wLastUsedFused = (useFused && s->hasFusedNpu && s->fused.h);
@@ -2449,6 +2454,7 @@ static void presenterLoop(FgSwapState* s) {
     int o0 = s->subOutParity;
     bool canWarp = false;
     bool isCut = false;
+    bool isStaticFrame = false;
     bool hasGm = false;
     bool skipS1 = false;
     bool usedFused = false;
@@ -2471,6 +2477,7 @@ static void presenterLoop(FgSwapState* s) {
 
       canWarp = (s->wLastRc == 0) && (q != VK_NULL_HANDLE) && (nWarp > 0);
       isCut = s->wLastCut;
+      isStaticFrame = s->wLastStatic;
       hasGm = s->wLastHasGameMv;
       skipS1 = s->wLastSkipS1;
       usedFused = s->wLastUsedFused;
@@ -2479,12 +2486,20 @@ static void presenterLoop(FgSwapState* s) {
       if (isCut) s->sceneCuts++;
       if (hasGm) s->gameMvFrames++;
       if (job.zeroLag && canWarp) {
-        bool nextRealWaiting = false;
+        bool nextRealReady = false;
+        int nextPackSlot = -1;
         {
           std::lock_guard<std::mutex> plk(s->presMu);
-          nextRealWaiting = (s->presCnt > 0);
+          if (s->presCnt > 0) {
+            nextPackSlot = s->presQ[s->presHead].parity;
+          }
         }
-        if (isCut || nextRealWaiting) canWarp = false;
+        if (nextPackSlot >= 0 && nextPackSlot < 3 && d->getFenceStatus && s->fencePack[nextPackSlot] != VK_NULL_HANDLE) {
+          if (d->getFenceStatus(d->dev, s->fencePack[nextPackSlot]) == VK_SUCCESS) {
+            nextRealReady = true;
+          }
+        }
+        if (isCut || nextRealReady) canWarp = false;
       }
     }
 
@@ -2514,7 +2529,7 @@ static void presenterLoop(FgSwapState* s) {
     auto recordDecode = [&](int o, VkCommandBuffer cb, float decT, float splatT, bool usePrevFl, bool transitionHud, bool isMultiT) {
       VkImage wtDst = (usedFused && s->weightsFusedImg[o]) ? s->weightsFusedImg[o] : s->weightsImg[o];
       bool doSplat = (!skipS1 && !isCut && usedFused && s->useSplatFlow && s->pSplatFlow != VK_NULL_HANDLE);
-      bool skipCutSplat = (!skipS1 && isCut && usedFused && s->useSplatFlow);
+      bool skipCutSplat = isStaticFrame || (!skipS1 && isCut && usedFused && s->useSplatFlow);
       if (skipCutSplat) {
         if (transitionHud) {
           imgBar(d, cb, s->hudMaskImg[o], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
@@ -2761,7 +2776,8 @@ static void presenterLoop(FgSwapState* s) {
                                     uint32_t dstIdx, float tFrac, bool markProf, bool updHud, bool flowNativeT, bool weightsNativeT,
                                     bool forceCutCopy = false, bool passResetHud = false, bool useGmSlot = false) {
       bool doDir = s->canDirectWarp && dstIdx < s->realViews.size();
-      bool effCut = isCut || forceCutCopy;
+      bool effCut = isCut || isStaticFrame || forceCutCopy;
+      bool isStaticCut = isStaticFrame && !isCut && !forceCutCopy;
       bool useSplatOcc = (!isRife && !hasGm && !effCut && !skipS1 && usedFused && s->useSplatFlow && s->pSplatFlow != VK_NULL_HANDLE);
       int effMvW = hasGm ? (int)s->mvW : (int)s->flowW;
       int effMvH = hasGm ? (int)s->mvH : (int)s->flowH;
@@ -2770,7 +2786,8 @@ static void presenterLoop(FgSwapState* s) {
         (effCut ? 1 : 0) | (s->isHdrFloat ? 2 : 0) | (hasGm ? 4 : 0) | (s->hudGuardEnabled ? 8 : 0) |
         (updHud ? 16 : 0) | (passResetHud ? 32 : 0) | (isUnbiased ? 64 : 0) | (isRife ? 128 : 0) |
         (weightsNativeT ? 256 : 0) | (useSplatOcc ? 512 : 0) | ((s->isPq && !s->isHdrFloat) ? 1024 : 0) |
-        (((!flowNativeT && !hasGm) && (fabsf(tFrac - 0.5f) > 0.01f || tFrac > 1.01f)) ? 2048 : 0),
+        (((!flowNativeT && !hasGm) && (fabsf(tFrac - 0.5f) > 0.01f || tFrac > 1.01f)) ? 2048 : 0) |
+        (isStaticCut ? 4096 : 0),
         tFrac, effMvW, effMvH
       };
       bool is3xSpec = ((!flowNativeT) && (fabsf(tFrac - 0.5f) > 0.01f)) || (tFrac > 1.01f);
@@ -3630,10 +3647,11 @@ static void outPresenterLoop(FgSwapState* s) {
         /* Clamp maxLead ONLY on Gen0 (subIdx == 0) so Gen1/Gen2/Real preserve exact dtSubNs spacing.
          * Micro-Lag v2 (fgLatencyMode == 0) enforces maxLead=0 on Gen0 when queueTarget==0 (0 extra VBlank cushion). */
         if (job.subIdx == 0) {
+          uint64_t slotGuard = (dtSubNs > rEff + rEff / 3ULL) ? (dtSubNs - rEff / 2ULL) : 0ULL;
           uint64_t maxLead = (s->queueTarget == 0 && s->fgLatencyMode == 0)
-              ? 0ULL
+              ? slotGuard
               : ((s->queueTarget == 0)
-                  ? std::min<uint64_t>((uint64_t)((double)dtSubNs * 0.60), rEff + rEff / 2ULL)
+                  ? std::max(slotGuard, std::min<uint64_t>((uint64_t)((double)dtSubNs * 0.60), rEff + rEff / 2ULL))
                   : (uint64_t)((double)dtSubNs * (1.05 + (double)s->queueTarget)));
           if (s->nextSlotTargetNs > nowNs + maxLead) s->nextSlotTargetNs = nowNs + maxLead;
           if (s->nextSlotTargetNs < earliestVbNs) s->nextSlotTargetNs = earliestVbNs;
@@ -4747,7 +4765,7 @@ static void teardownFgResources(DevData* d, FgSwapState* s) {
   s->lastCopiedSlot = -1;
   s->wStop = false; s->wPending = false; s->wDone = false; s->wNeedFenceWait = false;
   s->wHasGameMv = false; s->wSkipS1 = false; s->wGpuBridgeGmDone = false; s->wForceCut = false;
-  s->wLastCut = false; s->wLastHasGameMv = false; s->wLastSkipS1 = false; s->wLastRc = 0;
+  s->wLastCut = false; s->wLastStatic = false; s->wLastHasGameMv = false; s->wLastSkipS1 = false; s->wLastRc = 0;
   s->hStop = false; s->hGen = 0; s->hDoneCount = 0;
   s->realFrames = 0; s->genFrames = 0; s->sceneCuts = 0; s->gameMvFrames = 0;
   s->deadGameMvConsec = 0; s->deadGameMvCooldown = 0; s->deadGameMvFallbacks = 0;
@@ -6458,6 +6476,7 @@ static bool initFgNpu(DevData* d, FgSwapState* s, bool allowShortWait = true) {
 static VKAPI_ATTR VkResult VKAPI_CALL vl_CreateSwapchain(VkDevice dev, const VkSwapchainCreateInfoKHR* pCI, const VkAllocationCallbacks* pA, VkSwapchainKHR* pSC) {
   DevData* d = nullptr;
   std::shared_ptr<FgSwapState> oldS;
+  std::vector<std::shared_ptr<FgSwapState>> replacedSwaps;
   bool otherActiveSwap = false;
   uint64_t newArea = (uint64_t)pCI->imageExtent.width * (uint64_t)pCI->imageExtent.height;
   {
@@ -6467,18 +6486,31 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_CreateSwapchain(VkDevice dev, const VkS
       auto it = gSwap.find(pCI->oldSwapchain);
       if (it != gSwap.end()) oldS = it->second;
     }
-    for (const auto& kv : gSwap) {
-      if (kv.first == pCI->oldSwapchain || !kv.second || kv.second->d != d) continue;
-      uint64_t exArea = (uint64_t)kv.second->W * (uint64_t)kv.second->H;
-      if ((kv.second->active || kv.second->wantActive) && exArea >= newArea) {
-        otherActiveSwap = true;
-        break;
+    for (auto it = gSwap.begin(); it != gSwap.end(); ) {
+      auto& st = it->second;
+      if (it->first != pCI->oldSwapchain && st && st->d == d && (st->active || st->wantActive)) {
+        uint64_t exArea = (uint64_t)st->W * (uint64_t)st->H;
+        if (st->surface == pCI->surface || newArea >= exArea) {
+          replacedSwaps.push_back(st);
+          it = gSwap.erase(it);
+          continue;
+        } else {
+          otherActiveSwap = true;
+        }
       }
+      ++it;
     }
   }
   /* Flush AND teardown oldSwapchain BEFORE allocating new swapchain (halves resize peak VRAM & prevents WSI deadlocks!) */
   if (oldS) {
     teardownFgResources(d, oldS.get());
+  }
+  for (auto& st : replacedSwaps) {
+    LOGF("FG swapchain takeover: tore down replaced %ux%u swapchain for %ux%u (sameSurf=%d)",
+         st->W, st->H, pCI->imageExtent.width, pCI->imageExtent.height, (int)(st->surface == pCI->surface));
+    teardownFgResources(d, st.get());
+  }
+  if (oldS || !replacedSwaps.empty()) {
     if (d) {
       bool hasRetired = false;
       {
@@ -6498,6 +6530,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_CreateSwapchain(VkDevice dev, const VkS
   const bool smallSwap = (!forceEnable) &&
                          (pCI->imageExtent.width < 640 || pCI->imageExtent.height < 400 || newArea < 800ULL * 450ULL);
   if (isExcludedProcess() || smallSwap || otherActiveSwap) {
+    LOGF("FG bypass %ux%u: small=%d otherActive=%d",
+         pCI->imageExtent.width, pCI->imageExtent.height, (int)smallSwap, (int)otherActiveSwap);
     return d->createSwapchain(dev, pCI, pA, pSC);
   }
 
@@ -8674,6 +8708,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
   bool readyHasGameMv = false;
   bool readySkipS1 = false;
   bool readyUsedFused = false;
+  bool readyStatic = false;
   int readyPair = -1;
   double wMs = 0.0;
   if (s->pendingPair >= 0) {
@@ -8681,6 +8716,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
     if (s->wLastRc == 0) {
       haveReadyFlow = true;
       readyCut = s->wLastCut;
+      readyStatic = s->wLastStatic;
       readyHasGameMv = s->wLastHasGameMv;
       readySkipS1 = s->wLastSkipS1;
       readyUsedFused = s->wLastUsedFused;
@@ -9420,10 +9456,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
       int effMvH2 = readyHasGameMv ? (int)s->mvH : (int)s->flowH;
       struct { int outW, outH, swapRB, flags; float t; int mvW, mvH; } pcW{
         (int)s->W, (int)s->H, doDir ? s->swapRB : s->swapRBGen,
-        (readyCut ? 1 : 0) | (s->isHdrFloat ? 2 : 0) | (readyHasGameMv ? 4 : 0) | (s->hudGuardEnabled ? 8 : 0) |
+        ((readyCut || readyStatic) ? 1 : 0) | (s->isHdrFloat ? 2 : 0) | (readyHasGameMv ? 4 : 0) | (s->hudGuardEnabled ? 8 : 0) |
         (updHud ? 16 : 0) | (passResetHud ? 32 : 0) |
         (isUnbiased ? 64 : 0) | (isRife ? 128 : 0) | (isNativeT ? 256 : 0) | (useSplatOcc ? 512 : 0) |
-        ((s->isPq && !s->isHdrFloat) ? 1024 : 0) | ((is3xWarp && !readyHasGameMv) ? 2048 : 0),
+        ((s->isPq && !s->isHdrFloat) ? 1024 : 0) | ((is3xWarp && !readyHasGameMv) ? 2048 : 0) |
+        ((readyStatic && !readyCut) ? 4096 : 0),
         tFrac, effMvW2, effMvH2
       };
       if (doDir) {

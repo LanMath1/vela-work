@@ -351,6 +351,29 @@ def _env_matches_appid(env, appid):
     return bool(compat and os.path.basename(compat) == aid)
 
 
+_WINE_ORPHAN_HELPERS = (
+    "plugplay.exe", "svchost.exe", "explorer.exe", "rpcss.exe",
+    "tabtip.exe", "xalia.exe", "winedevice.exe", "services.exe",
+)
+
+
+def _is_orphaned_wine_helper(proc, pid):
+    try:
+        with open(os.path.join(proc, pid, "status"), "r", encoding="utf-8", errors="ignore") as f:
+            ppid = None
+            for line in f:
+                if line.startswith("PPid:"):
+                    ppid = line.split()[1]
+                    break
+        if ppid != "1":
+            return False
+        with open(os.path.join(proc, pid, "cmdline"), "rb") as f:
+            cmd = f.read().replace(b"\0", b" ").decode("utf-8", "ignore").lower()
+        return any(h in cmd for h in _WINE_ORPHAN_HELPERS)
+    except OSError:
+        return False
+
+
 def running_layer_state(appid, proc="/proc", check_maps=True):
     """Inspect /proc/<pid>/environ (and optionally /proc/<pid>/maps) of running processes for `appid` to see whether the FG / SR Vulkan layers are attached."""
     out = {"fg_loaded": False, "fg_live": False, "fg_anti_lag_loaded": False, "sr_mode": "off", "sr_live": False, "sr_standby": False, "pid": None}
@@ -377,6 +400,8 @@ def running_layer_state(appid, proc="/proc", check_maps=True):
                           "VELA_NPUSR_MODEL", "VELA_NPUSR_RES", "VELA_NPUSR_LIVE_FILE"):
                     env[ks] = v.decode("utf-8", "ignore")
         if not _env_matches_appid(env, appid):
+            continue
+        if _is_orphaned_wine_helper(proc, pid):
             continue
         if out["pid"] is None:
             out["pid"] = pid

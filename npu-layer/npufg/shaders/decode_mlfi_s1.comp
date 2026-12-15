@@ -299,6 +299,17 @@ void main() {
     if (inBounds && isActive) {
         // 1-texel diagonal patch on 480x270 L2-resident R8 luma pyramid (aspect-ratio-invariant across 16:9 / 16:10 / 21:9)
         vec2 tapStep = vec2(1.0 / 480.0, 1.0 / 270.0);
+        if (isMid) {
+            vec2 vTotC = vec2(bestFl.zw - bestFl.xy);
+            vec2 mShiftC = 0.5 * vec2(bestFl.xy + bestFl.zw);
+            float vLen2C = dot(vTotC, vTotC);
+            float mLen2C = dot(mShiftC, mShiftC);
+            if (mLen2C > 0.0144 * vLen2C) {
+                float mScaleC = sqrt((0.0144 * vLen2C) / max(mLen2C, 1e-12));
+                mShiftC *= mScaleC;
+                bestFl = f16vec4(mShiftC - 0.5 * vTotC, mShiftC + 0.5 * vTotC);
+            }
+        }
         bestE = patchSad4(uv, bestFl, tapStep);
 
         // A) Collinear / symmetrized midpoint candidate (fixes W8A8 asymmetry between fl0 and fl1)
@@ -332,14 +343,11 @@ void main() {
             float16_t za3 = float16_t(texture(uImg0, uv + oz1).r), zb3 = float16_t(texture(uImg1, uv + oz1).r);
             float16_t eZero = (abs(za0 - zb0) + abs(za1 - zb1) + abs(za2 - zb2) + abs(za3 - zb3)) * float16_t(0.25);
             if (eZero < float16_t(0.012)) {
-                vec2 p0 = uv + vec2(bestFl.xy);
-                vec2 p1 = uv + vec2(bestFl.zw);
-                float16_t ep0 = abs(float16_t(texture(uImg0, p0).r) - float16_t(texture(uImg1, p0).r));
-                float16_t ep1 = abs(float16_t(texture(uImg0, p1).r) - float16_t(texture(uImg1, p1).r));
                 float16_t zMin = min(zc0, min(min(za0, za1), min(za2, za3)));
                 float16_t zMax = max(zc0, max(max(za0, za1), max(za2, za3)));
-                bool lockZero = (max(ep0, ep1) < float16_t(0.016)) ||
-                                ((zMax - zMin) > float16_t(0.028) && eZero < bestE * float16_t(0.68));
+                float16_t zSpan = zMax - zMin;
+                float16_t eMin = (eZero < float16_t(0.004)) ? float16_t(0.014) : float16_t(0.025);
+                bool lockZero = (zSpan > float16_t(0.020)) && (bestE > eMin) && (eZero < bestE * float16_t(0.45));
                 if (lockZero) {
                     bestFl = f16vec4(0.0);
                     bestE = float16_t(0.0);
@@ -376,7 +384,7 @@ void main() {
         }
 
         // C) Wide +/-2 coarse-cell spatial neighbor recovery when residual is still high
-        if (bestE > float16_t(0.012)) {
+        if (bestE > float16_t(0.038)) {
             ivec2 ci = clamp(ivec2(round(cPos)) - medOrig, ivec2(2), ivec2(15));
             f16vec4 nbrs[4] = f16vec4[4](
                 unpackV4h(sMed[ci.y][ci.x - 2]),
@@ -386,11 +394,11 @@ void main() {
             );
             for (int k = 0; k < 4; k++) {
                 float16_t en = patchSad4(uv, nbrs[k], tapStep);
-                if (en < bestE * float16_t(0.72) && (bestE - en) > float16_t(0.006)) { bestFl = nbrs[k]; bestE = en; }
+                if (en < float16_t(0.035) && en < bestE * float16_t(0.60) && (bestE - en) > float16_t(0.015)) { bestFl = nbrs[k]; bestE = en; }
             }
         }
 
-        // D) 2-scale sub-pixel refinement (+/-3.0 px, +/-1.25 px at outW x outH; Track 2 raised gate 0.014/0.008)
+        // D) 2-scale sub-pixel refinement (+/-2.0 px, +/-1.0 px at outW x outH; smooth-pan guarded)
         f16vec2 r0px = bestFl.xy * outSzH;
         f16vec2 r1px = bestFl.zw * outSzH;
         mvPx2 = max(dot(r0px, r0px), dot(r1px, r1px));
@@ -399,24 +407,25 @@ void main() {
         );
         float16_t k0 = float16_t(2.0) * tFrac;
         float16_t k1 = float16_t(2.0) * (float16_t(1.0) - tFrac);
-        if (mvPx2 > float16_t(6.25) && bestE > float16_t(0.014)) {
-            f16vec2 step1 = invOut * float16_t(3.0);
+        bool allowRefine = (spread > float16_t(1.5)) || (bestE > float16_t(0.045));
+        if (allowRefine && mvPx2 > float16_t(6.25) && bestE > float16_t(0.032)) {
+            f16vec2 step1 = invOut * float16_t(2.0);
             f16vec4 baseFl = bestFl;
             for (int k = 0; k < 4; k++) {
                 f16vec2 d = dirs[k] * step1;
                 f16vec4 cand = baseFl + f16vec4(d * k0, -d * k1);
                 float16_t e = patchSad4(uv, cand, tapStep);
-                if (e < bestE * float16_t(0.88) && (bestE - e) > float16_t(0.0012)) { bestFl = cand; bestE = e; }
+                if (e < bestE * float16_t(0.72) && (bestE - e) > float16_t(0.010)) { bestFl = cand; bestE = e; }
             }
         }
-        if (mvPx2 > float16_t(6.25) && bestE > float16_t(0.008)) {
-            f16vec2 step2 = invOut * float16_t(1.25);
+        if (allowRefine && mvPx2 > float16_t(6.25) && bestE > float16_t(0.020)) {
+            f16vec2 step2 = invOut * float16_t(1.0);
             f16vec4 baseFl = bestFl;
             for (int k = 0; k < 4; k++) {
                 f16vec2 d = dirs[k] * step2;
                 f16vec4 cand = baseFl + f16vec4(d * k0, -d * k1);
                 float16_t e = patchSad4(uv, cand, tapStep);
-                if (e < bestE * float16_t(0.90) && (bestE - e) > float16_t(0.0008)) { bestFl = cand; bestE = e; }
+                if (e < bestE * float16_t(0.78) && (bestE - e) > float16_t(0.006)) { bestFl = cand; bestE = e; }
             }
         }
     }
@@ -443,9 +452,9 @@ void main() {
             unpackV4h(sRaw[ly1][lid2.x])
         );
         f16vec2 dvMed = ((finalFl.zw - finalFl.xy) - (bestFl.zw - bestFl.xy)) * outSzH;
-        if (bestE < float16_t(0.028) && dot(dvMed, dvMed) > float16_t(6.25)) {
+        if (bestE < float16_t(0.018) && dot(dvMed, dvMed) > float16_t(6.25)) {
             float16_t eMed = patchSad4(uv, finalFl, vec2(1.0 / 480.0, 1.0 / 270.0));
-            if (bestE < eMed * float16_t(0.75) && (eMed - bestE) > float16_t(0.008)) {
+            if (bestE < eMed * float16_t(0.55) && (eMed - bestE) > float16_t(0.020)) {
                 finalFl = bestFl;
             }
         }

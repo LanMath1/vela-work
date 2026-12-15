@@ -34,6 +34,16 @@ vec4 unpackShared(uvec2 pk) {
     return vec4(unpackHalf2x16(pk.x), unpackHalf2x16(pk.y));
 }
 
+float patchSad4(vec2 uv, vec4 fl, vec2 oz0, vec2 oz1) {
+    vec2 p0 = uv + fl.xy;
+    vec2 p1 = uv + fl.zw;
+    float a0 = texture(uImg0, p0 - oz0).r, b0 = texture(uImg1, p1 - oz0).r;
+    float a1 = texture(uImg0, p0 + oz0).r, b1 = texture(uImg1, p1 + oz0).r;
+    float a2 = texture(uImg0, p0 - oz1).r, b2 = texture(uImg1, p1 - oz1).r;
+    float a3 = texture(uImg0, p0 + oz1).r, b3 = texture(uImg1, p1 + oz1).r;
+    return (abs(a0 - b0) + abs(a1 - b1) + abs(a2 - b2) + abs(a3 - b3)) * 0.25;
+}
+
 void main() {
     ivec2 wgOrigin = ivec2(gl_WorkGroupID.xy) * ivec2(16, 8) - ivec2(1, 1);
     ivec2 maxCoord = ivec2(pc.s1W - 1, pc.s1H - 1);
@@ -68,50 +78,64 @@ void main() {
     vec2 d1 = c.zw - avg4.zw;
     float dev2 = max(dot(d0, d0), dot(d1, d1));
     float ref2 = max(dot(avg4.xy, avg4.xy), dot(avg4.zw, avg4.zw));
-    float lim2 = max(0.25 * ref2, 2.25 * pc.invW * pc.invW);
+    float lim2 = max(0.10 * ref2, 1.50 * pc.invW * pc.invW);
     if (dev2 > lim2) {
         c = clamp(c, lo, hi);
+    }
+    vec2 vTot = c.zw - c.xy;
+    vec2 mShift = 0.5 * (c.xy + c.zw);
+    float vLen2 = dot(vTot, vTot);
+    float mLen2 = dot(mShift, mShift);
+    if (mLen2 > 0.0144 * vLen2) {
+        float mScale = sqrt((0.0144 * vLen2) / max(mLen2, 1e-12));
+        mShift *= mScale;
+        c = vec4(mShift - 0.5 * vTot, mShift + 0.5 * vTot);
     }
     float mag2 = max(dot(c.xy, c.xy), dot(c.zw, c.zw));
     if (mag2 < 5.5e-8 && ref2 < 1.2e-7) {
         c = vec4(0.0);
     } else if (mag2 >= 5.5e-8) {
-        // Short-circuit Zero-Motion & Endpoint-Stationarity Lock on 480x270 L2-resident R8 luma pyramid:
-        //   - Moving pixels (|I0(uv)-I1(uv)| >= 0.014) exit after just 2 L2 taps!
-        //   - Stationary pixels (contours, solid UI boxes, AND flat ice) lock phantom RIFE-U8 quantization
-        //     flow to 0.0 whenever neither endpoint p0/p1 moved or zero-motion beats shifted patch SAD!
+        // Short-circuit Zero-Motion Lock & Neighbor-Consensus Flow Cleanup on 480x270 L2-resident R8 luma pyramid:
+        //   - Moving textured regions only lock when local texture exists AND zero-motion clearly beats shifted SAD
+        //   - Photometric neighbor-consensus cleans slow-drift smears along repeating lines
         vec2 uv = (vec2(gid) + 0.5) * vec2(pc.invW, pc.invH);
+        vec2 tapStep = max(vec2(1.0 / 480.0, 1.0 / 270.0), vec2(pc.invW * 0.65, pc.invH * 0.65));
+        vec2 oz0 = vec2(tapStep.x * 0.75,  tapStep.y * 0.75);
+        vec2 oz1 = vec2(tapStep.x * 0.75, -tapStep.y * 0.75);
+        bool locked = false;
         float zc0 = texture(uImg0, uv).r;
         float zc1 = texture(uImg1, uv).r;
         if (abs(zc0 - zc1) < 0.014) {
-            vec2 tapStep = max(vec2(1.0 / 480.0, 1.0 / 270.0), vec2(pc.invW * 0.65, pc.invH * 0.65));
-            vec2 oz0 = vec2(tapStep.x * 0.75,  tapStep.y * 0.75);
-            vec2 oz1 = vec2(tapStep.x * 0.75, -tapStep.y * 0.75);
             float za0 = texture(uImg0, uv - oz0).r, zb0 = texture(uImg1, uv - oz0).r;
             float za1 = texture(uImg0, uv + oz0).r, zb1 = texture(uImg1, uv + oz0).r;
             float za2 = texture(uImg0, uv - oz1).r, zb2 = texture(uImg1, uv - oz1).r;
             float za3 = texture(uImg0, uv + oz1).r, zb3 = texture(uImg1, uv + oz1).r;
             float eZero = (abs(za0 - zb0) + abs(za1 - zb1) + abs(za2 - zb2) + abs(za3 - zb3)) * 0.25;
             if (eZero < 0.012) {
-                vec2 p0 = uv + c.xy;
-                vec2 p1 = uv + c.zw;
-                float ep0 = abs(texture(uImg0, p0).r - texture(uImg1, p0).r);
-                float ep1 = abs(texture(uImg0, p1).r - texture(uImg1, p1).r);
-                bool lockZero = (max(ep0, ep1) < 0.016);
-                if (!lockZero) {
-                    float zMin = min(zc0, min(min(za0, za1), min(za2, za3)));
-                    float zMax = max(zc0, max(max(za0, za1), max(za2, za3)));
-                    if ((zMax - zMin) > 0.028) {
-                        float wa0 = texture(uImg0, p0 - oz0).r, wb0 = texture(uImg1, p1 - oz0).r;
-                        float wa1 = texture(uImg0, p0 + oz0).r, wb1 = texture(uImg1, p1 + oz0).r;
-                        float wa2 = texture(uImg0, p0 - oz1).r, wb2 = texture(uImg1, p1 - oz1).r;
-                        float wa3 = texture(uImg0, p0 + oz1).r, wb3 = texture(uImg1, p1 + oz1).r;
-                        float eFlow = (abs(wa0 - wb0) + abs(wa1 - wb1) + abs(wa2 - wb2) + abs(wa3 - wb3)) * 0.25;
-                        lockZero = (eZero < eFlow * 0.68);
+                float zMin = min(zc0, min(min(za0, za1), min(za2, za3)));
+                float zMax = max(zc0, max(max(za0, za1), max(za2, za3)));
+                float zSpan = zMax - zMin;
+                if (zSpan > 0.020) {
+                    float eFlow = patchSad4(uv, c, oz0, oz1);
+                    float eMin = (eZero < 0.004) ? 0.014 : 0.025;
+                    bool fastNb = (ref2 > 4.0 * pc.invW * pc.invW);
+                    bool okLock = fastNb
+                        ? (eZero < 0.005 && zSpan > 0.065 && eFlow > 0.055 && eZero < eFlow * 0.45)
+                        : (eFlow > eMin && eZero < eFlow * 0.45);
+                    if (okLock) {
+                        c = vec4(0.0);
+                        locked = true;
                     }
                 }
-                if (lockZero) {
-                    c = vec4(0.0);
+            }
+        }
+        if (!locked && mag2 > 4.0 * pc.invW * pc.invW && dev2 > 0.25 * pc.invW * pc.invW) {
+            float cErr = abs(texture(uImg0, uv + c.xy).r - texture(uImg1, uv + c.zw).r);
+            if (cErr > 0.025) {
+                float eFlow = patchSad4(uv, c, oz0, oz1);
+                float eAvg = patchSad4(uv, avg4, oz0, oz1);
+                if (eAvg < eFlow * 0.60 && (eFlow - eAvg) > 0.018) {
+                    c = avg4;
                 }
             }
         }

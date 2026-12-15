@@ -196,7 +196,7 @@ f16vec3 applyPostRcas(f16vec3 e, f16vec3 b, f16vec3 d, f16vec3 f, f16vec3 h,
 
         float16_t worstV = max(max(vH, vV), max(vD1, vD2));
         float16_t dirConf = smoothsteph(float16_t(0.15), float16_t(0.55), (worstV - bestV) / max(lRange, float16_t(1e-3)));
-        float16_t aaGain = wAA * dirConf * float16_t(0.36) * (float16_t(1.0) - uiProtect * float16_t(0.55));
+        float16_t aaGain = wAA * dirConf * float16_t(0.36) * (float16_t(1.0) - uiProtect * float16_t(0.85));
         if (aaGain > float16_t(0.01)) {
             e = mix(e, edgeNb, aaGain);
             le = dot(e, kLuma);
@@ -228,8 +228,8 @@ f16vec3 applyPostRcas(f16vec3 e, f16vec3 b, f16vec3 d, f16vec3 f, f16vec3 h,
         ((dV1 * (lb2 - le) > float16_t(0.0)) && (abs(dV0) < float16_t(0.20) * lRange) && (min(abs(dV1), abs(lb2 - le)) > float16_t(0.25) * lRange)));
     bool isThinDiag = (abs(float16_t(4.0) * le - (lb + ld + lf + lh)) > float16_t(0.65) * lRange);
     float16_t contrastGate = smoothsteph(float16_t(0.024), float16_t(0.070), lRange);
-    float16_t shimmerDamp = float16_t(1.0) - wAA * float16_t(0.82);
-    lobe *= ((isThin1 || isThin2 || isThinDiag) ? thinMul : normMul) * contrastGate * shimmerDamp * (float16_t(1.0) - uiProtect * float16_t(0.75));
+    float16_t shimmerDamp = float16_t(1.0) - wAA * float16_t(0.50);
+    lobe *= ((isThin1 || isThin2 || isThinDiag) ? thinMul : normMul) * contrastGate * shimmerDamp * (float16_t(1.0) - uiProtect * float16_t(0.40));
     float16_t lSharp = (lobe * (lb + ld + lf + lh) + le) / max(float16_t(4.0) * lobe + float16_t(1.0), float16_t(1e-3));
     lSharp = clamp(lSharp, mn, mx);
     f16vec3 mnRGB = min(min(min(b, d), min(f, h)), e);
@@ -498,7 +498,8 @@ void main() {
                             f16vec3 hullEx = max(max(mn - rawHistYcc, rawHistYcc - mx), f16vec3(0.0));
                             float16_t hullDist = hullEx.x + float16_t(0.5) * (hullEx.y + hullEx.z);
                             float16_t lSpan = mx.x - mn.x;
-                            float16_t movingShimmer = smoothsteph(float16_t(0.08), float16_t(0.65), speedPx);
+                            float16_t movingShimmer = smoothsteph(float16_t(0.08), float16_t(0.55), speedPx)
+                                                    * (float16_t(1.0) - smoothsteph(float16_t(1.8), float16_t(4.5), speedPx));
                             float16_t staticShimmer = (float16_t(1.0) - smoothsteph(float16_t(0.05), float16_t(0.30), speedPx))
                                                       * smoothsteph(float16_t(0.06), float16_t(0.20), lSpan);
                             float16_t shimmerConf = (pc.hasFlow != 0)
@@ -514,8 +515,9 @@ void main() {
                             f16vec3 hiClamp = mix((mx + mx5) * float16_t(0.5), mx, shimmerConf);
                             f16vec3 bLo = max(loClamp, mu - gammaV * sigma);
                             f16vec3 bHi = min(hiClamp, mu + gammaV * sigma);
-                            f16vec3 boxMin = min(bLo, min(curYcc, mn5));
-                            f16vec3 boxMax = max(bHi, max(curYcc, mx5));
+                            float16_t fastTight = smoothsteph(float16_t(2.5), float16_t(7.0), speedPx);
+                            f16vec3 boxMin = mix(min(bLo, min(curYcc, mn5)), min(bLo, curYcc), fastTight);
+                            f16vec3 boxMax = mix(max(bHi, max(curYcc, mx5)), max(bHi, curYcc), fastTight);
 
                             float16_t wrpLumaDiff = abs(curYcc.x - rawHistYcc.x);
                             float16_t wrpDiff = max(wrpLumaDiff, float16_t(0.5) * (abs(curYcc.y - rawHistYcc.y) + abs(curYcc.z - rawHistYcc.z)));
@@ -559,7 +561,7 @@ void main() {
                                 reject *= (float16_t(1.0) - float16_t(0.80) * shimmerConf);
                                 if (speedPx < float16_t(0.15) && lumaDiff < float16_t(0.012) && sigma.x > float16_t(0.04)) reject *= float16_t(0.25);
                                 if (speedPx < float16_t(0.22) && lumaDiff < float16_t(0.035)) {
-                                    wAA = baseSpatialAA;
+                                    wAA = mix(baseSpatialAA * float16_t(0.35), baseSpatialAA, shimmerConf);
                                 } else {
                                     wAA = clamp(max(baseSpatialAA, reject * (float16_t(1.0) - flowConf * float16_t(0.4)) + motionFac * float16_t(0.35) + shimmerConf * float16_t(0.55)),
                                                 float16_t(0.0), float16_t(1.0));

@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.27.4 (2026-12-15)
+
+- **Much cleaner HUD and motion in Frame Generation:**
+  - Eliminated double-vision, letter-gap ghosting, and vertical tearing on static HUD text, icons, and controller prompts when the camera pans quickly over bright or moving backgrounds (such as ice, snow, or sky).
+  - Removed 1-pixel breakup and speckled distortion on moving characters, logos, and arena or ground textures during 30 to 60 FPS motion in Ultra and Quality modes.
+  - Still menus and paused screens now pause frame generation work automatically so static scenes stay completely rock-solid and use less NPU power.
+  - Improved frame pacing stability in Instant (0 ms) response mode so generated frames are not skipped unnecessarily.
+- **Steadier Universal Upscaling and smoother window switching:**
+  - Improved motion sharpness and UI edge protection in Universal Upscaling so fast movement stays crisp without bringing back shimmer on fine outlines or text.
+  - Fixed games losing Frame Generation or Universal Upscaling after changing in-game resolution or switching between fullscreen and windowed mode.
+- **Cleaner plugin status detection:**
+  - Fixed Vela falsely showing a "Restart game" notice when old background processes from an earlier game session stayed open.
+- *Uses NPU Package 41 (no NPU reinstall needed if you already have Package 41; available via the in-panel NPU updater or `install-vela-npu.sh`).*
+
 ## 0.27.3 (2026-12-14)
 
 - **Cleaner motion in Frame Generation:**

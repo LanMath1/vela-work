@@ -8,6 +8,26 @@ layout(set = 0, binding = 2) uniform sampler2D uImg1;
 
 shared uvec2 sFl[16][16];
 
+float16_t patchSad4(vec2 uv, vec4 fl) {
+    vec2 u0 = uv + fl.xy;
+    vec2 u1 = uv + fl.zw;
+    bool oob = (u0.x < 0.0 || u0.x > 1.0 || u0.y < 0.0 || u0.y > 1.0 ||
+                u1.x < 0.0 || u1.x > 1.0 || u1.y < 0.0 || u1.y > 1.0);
+    const vec2 od0 = vec2(0.75 / 480.0,  0.75 / 270.0);
+    const vec2 od1 = vec2(0.75 / 480.0, -0.75 / 270.0);
+    float16_t a0 = float16_t(textureLod(uImg0, u0 - od0, 0.0).r);
+    float16_t b0 = float16_t(textureLod(uImg1, u1 - od0, 0.0).r);
+    float16_t a1 = float16_t(textureLod(uImg0, u0 + od0, 0.0).r);
+    float16_t b1 = float16_t(textureLod(uImg1, u1 + od0, 0.0).r);
+    float16_t d = abs(a0 - b0) + abs(a1 - b1);
+    float16_t a2 = float16_t(textureLod(uImg0, u0 - od1, 0.0).r);
+    float16_t b2 = float16_t(textureLod(uImg1, u1 - od1, 0.0).r);
+    float16_t a3 = float16_t(textureLod(uImg0, u0 + od1, 0.0).r);
+    float16_t b3 = float16_t(textureLod(uImg1, u1 + od1, 0.0).r);
+    d += abs(a2 - b2) + abs(a3 - b3);
+    return d * float16_t(0.25) + (oob ? float16_t(0.5) : float16_t(0.0));
+}
+
 void main() {
     const int W4 = 480;
     const int H4 = 270;
@@ -20,30 +40,43 @@ void main() {
     if (!inBounds) return;
 
     if (max(dot(fl.xy, fl.xy), dot(fl.zw, fl.zw)) <= 2.25e-6) return;
-    vec2 uv = (vec2(gid) + 0.5) * vec2(1.0 / 480.0, 1.0 / 270.0);
-    float16_t curW0 = float16_t(textureLod(uImg0, clamp(uv + fl.xy, vec2(0.0), vec2(1.0)), 0.0).r);
-    float16_t curW1 = float16_t(textureLod(uImg1, clamp(uv + fl.zw, vec2(0.0), vec2(1.0)), 0.0).r);
-    float16_t curErr = abs(curW0 - curW1);
-    if (curErr <= float16_t(0.055)) return;
 
     int maxLx = min(15, W4 - 1 - int(gl_WorkGroupID.x) * 16);
     int maxLy = min(15, H4 - 1 - int(gl_WorkGroupID.y) * 16);
+    vec2 vFl = fl.zw - fl.xy;
+    vec4 nCands[4];
+    float j2[4];
+    float maxJump2 = 0.0;
+    for (int k = 0; k < 4; k++) {
+        int dx = (k == 0) ? -1 : ((k == 1) ? 1 : 0);
+        int dy = (k == 2) ? -1 : ((k == 3) ? 1 : 0);
+        uvec2 pk = sFl[clamp(l2.y + dy, 0, maxLy)][clamp(l2.x + dx, 0, maxLx)];
+        vec4 nfl = vec4(unpackHalf2x16(pk.x), unpackHalf2x16(pk.y));
+        nCands[k] = nfl;
+        vec2 dv = ((nfl.zw - nfl.xy) - vFl) * vec2(480.0, 270.0);
+        j2[k] = dot(dv, dv);
+        maxJump2 = max(maxJump2, j2[k]);
+    }
+    if (maxJump2 <= 2.25) return;
+
+    vec2 uv = (vec2(gid) + 0.5) * vec2(1.0 / 480.0, 1.0 / 270.0);
+    float16_t cErr = abs(float16_t(textureLod(uImg0, clamp(uv + fl.xy, vec2(0.0), vec2(1.0)), 0.0).r) -
+                         float16_t(textureLod(uImg1, clamp(uv + fl.zw, vec2(0.0), vec2(1.0)), 0.0).r));
+    if (cErr <= float16_t(0.040)) return;
+    float16_t curErr = patchSad4(uv, fl);
+    if (curErr <= float16_t(0.065)) return;
+
     float16_t bestErr = curErr;
     vec4 bestFl = fl;
     for (int k = 0; k < 4; k++) {
-        int dx = (k == 0) ? -2 : ((k == 1) ? 2 : 0);
-        int dy = (k == 2) ? -2 : ((k == 3) ? 2 : 0);
-        uvec2 pk = sFl[clamp(l2.y + dy, 0, maxLy)][clamp(l2.x + dx, 0, maxLx)];
-        vec4 nfl = vec4(unpackHalf2x16(pk.x), unpackHalf2x16(pk.y));
-        float16_t cw0 = float16_t(textureLod(uImg0, clamp(uv + nfl.xy, vec2(0.0), vec2(1.0)), 0.0).r);
-        float16_t cw1 = float16_t(textureLod(uImg1, clamp(uv + nfl.zw, vec2(0.0), vec2(1.0)), 0.0).r);
-        float16_t cerr = abs(cw0 - cw1);
+        if (j2[k] <= 1.0) continue;
+        float16_t cerr = patchSad4(uv, nCands[k]);
         if (cerr < bestErr) {
             bestErr = cerr;
-            bestFl = nfl;
+            bestFl = nCands[k];
         }
     }
-    if (bestErr < curErr * float16_t(0.55) && (curErr - bestErr) > float16_t(0.025)) {
+    if (bestErr < curErr * float16_t(0.50) && (curErr - bestErr) > float16_t(0.035) && bestErr < float16_t(0.045)) {
         imageStore(uFlow, gid, bestFl);
     }
 }

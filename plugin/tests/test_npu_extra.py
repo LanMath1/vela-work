@@ -540,4 +540,27 @@ with tempfile.TemporaryDirectory() as tmp:
     assert not os.path.exists(sr_man_path)
     assert not os.path.exists(fg_man_path)
 
+with tempfile.TemporaryDirectory() as fake_proc:
+    orphan = os.path.join(fake_proc, "66521")
+    os.makedirs(orphan)
+    open(os.path.join(orphan, "status"), "w").write("Name:\tplugplay.exe\nPPid:\t1\n")
+    open(os.path.join(orphan, "cmdline"), "wb").write(b"C:\\windows\\system32\\plugplay.exe\x00")
+    open(os.path.join(orphan, "environ"), "wb").write(
+        b"STEAM_COMPAT_APP_ID=1566200\x00VELA_NPUFG=1\x00VELA_ANTI_LAG=1\x00"
+    )
+
+    live = os.path.join(fake_proc, "343397")
+    os.makedirs(live)
+    open(os.path.join(live, "status"), "w").write("Name:\tTape to Tape.exe\nPPid:\t343278\n")
+    open(os.path.join(live, "cmdline"), "wb").write(b"S:\\common\\Tape to Tape\\Tape to Tape.exe\x00")
+    open(os.path.join(live, "environ"), "wb").write(
+        b"STEAM_COMPAT_APP_ID=1566200\x00VELA_NPUFG=1\x00VELA_NPUFG_LIVE_FILE=/tmp/vela-live/npufg-1566200.ini\x00"
+    )
+
+    rt = npu_extra.running_layer_state("1566200", proc=fake_proc)
+    assert rt["fg_loaded"] is True, rt
+    assert rt["fg_live"] is True, rt
+    assert rt["fg_anti_lag_loaded"] is False, rt
+    assert rt["pid"] == "343397", rt
+
 print("test_npu_extra OK")

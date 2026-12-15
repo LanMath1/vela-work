@@ -3667,17 +3667,32 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_CreateSwapchain(VkDevice dev, const VkS
     }
   }
 
-  /* Single-active-SR-swapchain-per-device guard: prevent secondary splash/overlay swapchains from stealing NPU slots or clobbering statusPath */
+  /* Single-active-SR-swapchain-per-device guard: takeover replaced/same-surface/larger swapchains; only bypass strictly smaller secondary aux swapchains */
   if (wantUpscale) {
     bool anotherActive = false;
+    std::vector<std::shared_ptr<SwapState>> replacedSwaps;
+    uint64_t newArea = (uint64_t)inW * (uint64_t)inH;
     {
       std::lock_guard<std::mutex> lk(gMu);
-      for (const auto& kv : gSwap) {
-        if (kv.second && kv.second->ownerDev == d && kv.second->active) {
-          anotherActive = true;
-          break;
+      for (auto it = gSwap.begin(); it != gSwap.end(); ) {
+        auto& st = it->second;
+        if (st && st->ownerDev == d && st->active) {
+          uint64_t exArea = (uint64_t)st->inW * (uint64_t)st->inH;
+          if (st->surface == pCI->surface || newArea >= exArea) {
+            replacedSwaps.push_back(st);
+            it = gSwap.erase(it);
+            continue;
+          } else {
+            anotherActive = true;
+          }
         }
+        ++it;
       }
+    }
+    for (auto& st : replacedSwaps) {
+      LOGF("Single-active-SR takeover: tore down replaced %ux%u swapchain for %ux%u (sameSurf=%d)",
+           st->inW, st->inH, inW, inH, (int)(st->surface == pCI->surface));
+      teardownSwapState(d, st.get());
     }
     if (anotherActive) {
       LOGF("Single-active-SR guard: another SR swapchain is active on this device -> passthrough %ux%u", inW, inH);
