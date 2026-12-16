@@ -27,6 +27,9 @@ SPECS = [
     ("temporal_resolve",      "kTemporalResolveSpv"),
     ("post_aa",               "kPostAaSpv"),
     ("enhance_resolve",       "kEnhanceResolveSpv"),
+    ("scrgb_reconstruct",     "kScRgbReconstructSpv"),
+    ("compare_wipe",          "kCompareWipeSpv"),
+    ("stream_deblock",        "kStreamDeblockSpv"),
 ]
 
 for name, sym in SPECS:

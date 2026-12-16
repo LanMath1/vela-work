@@ -1,0 +1,52 @@
+#version 450
+// Vela scRGB RGBA16F Reconstruction Pass (NPU Perceptual Unpacked RGBA8 -> Linear Wide-Gamut scRGB FP16)
+// Inverse perceptual curve: y = sqrt(x / (1 + x)) -> x = y^2 / max(1 - y^2, 1e-4)
+// Preserves negative out-of-gamut BT.2020 scRGB primaries and extreme specular highlights (>12x) via bounded luma-ratio blend.
+layout(local_size_x = 16, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform mediump sampler2D uSrPercept;
+layout(set = 0, binding = 1) uniform sampler2D uLowHdr;
+layout(set = 0, binding = 2, rgba16f) writeonly uniform image2D uOut;
+
+layout(push_constant) uniform PC {
+    int outW;
+    int outH;
+    float invOutW;
+    float invOutH;
+} pc;
+
+vec3 sanitizeHdr(vec3 c) {
+    bvec3 bad = bvec3(isnan(c.x) || isinf(c.x), isnan(c.y) || isinf(c.y), isnan(c.z) || isinf(c.z));
+    return mix(clamp(c, vec3(-65000.0), vec3(65000.0)), vec3(0.0), bad);
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= pc.outW || gid.y >= pc.outH) return;
+
+    vec2 uv = (vec2(gid) + 0.5) * vec2(pc.invOutW, pc.invOutH);
+    vec3 srP = clamp(texelFetch(uSrPercept, gid, 0).rgb, vec3(0.0), vec3(0.996));
+    vec3 srP2 = srP * srP;
+    vec3 srLin = srP2 / max(vec3(1.0) - srP2, vec3(1e-4));
+
+    vec4 lowSample = textureLod(uLowHdr, uv, 0.0);
+    vec3 lowLin = sanitizeHdr(lowSample.rgb);
+
+    // Highlight + wide-gamut preservation: blend to luma-ratio-scaled lowLin where NPU percept compresses highlights or lowLin < 0
+    vec3 lowPos = max(lowLin, vec3(0.0));
+    vec3 lowP = sqrt(lowPos / (vec3(1.0) + lowPos));
+    const vec3 kRec709 = vec3(0.2126, 0.7152, 0.0722);
+    float srLumaP = dot(srP, kRec709);
+    float lowLumaP = dot(lowP, kRec709);
+    float detailGain = clamp((srLumaP + 0.02) / (lowLumaP + 0.02), 0.35, 2.8);
+
+    float maxLow = max(lowLin.r, max(lowLin.g, lowLin.b));
+    float minLow = min(lowLin.r, min(lowLin.g, lowLin.b));
+    float hiWeight = smoothstep(8.0, 24.0, maxLow);
+    float negWeight = smoothstep(0.0, -0.05, minLow);
+    float blendW = clamp(max(hiWeight, negWeight), 0.0, 1.0);
+
+    vec3 outLin = mix(srLin, lowLin * detailGain, blendW);
+    outLin = clamp(outLin, vec3(-65000.0), vec3(65000.0));
+    imageStore(uOut, gid, vec4(outLin, lowSample.a));
+}

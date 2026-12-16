@@ -1,0 +1,75 @@
+#version 450
+// Vela Zero-OptiScaler / ABI HUD Extraction & Crisp UI Re-composite (16x8 THREAD128, 0 B shared LM)
+// mode = 0: writes half-res (hudW x hudH) RG8 confidence mask from |uFinal - uHudless|
+// mode = 1: selectively writes crisp native UI pixels (or debug magenta overlay) onto uOut without needing ImageRead
+layout(local_size_x = 16, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform mediump sampler2D uFinal;
+layout(set = 0, binding = 1) uniform mediump sampler2D uHudless;
+layout(set = 0, binding = 2) writeonly uniform image2D uOut;
+
+layout(push_constant) uniform PC {
+    int outW;
+    int outH;
+    int swapRB;
+    int mode;      // 0 = half-res rg8 mask out, 1 = crisp UI / debug composite out
+    int debugTint; // 1 = magenta diagnostic overlay where UI differs from 3D scene
+    int cropX;
+    int cropY;
+    int cropR;     // exclusive right X bound
+    int cropB;     // exclusive bottom Y bound
+    float thresh;  // detection threshold (default 0.045)
+} pc;
+
+vec3 toPercept(vec3 c) {
+    vec3 p = max(c, vec3(0.0));
+    return sqrt(p / (vec3(1.0) + p));
+}
+
+float maxAbsDiffPercept(vec3 a, vec3 b) {
+    vec3 d = abs(toPercept(a) - toPercept(b));
+    return max(d.r, max(d.g, d.b));
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= pc.outW || gid.y >= pc.outH) return;
+
+    vec2 invSize = 1.0 / vec2(max(pc.outW, 1), max(pc.outH, 1));
+    vec2 uv = (vec2(gid) + 0.5) * invSize;
+    float thr = max(pc.thresh, 0.015);
+
+    if (pc.mode == 0) {
+        // Check viewport crop bounds (scaled to half-res grid: full crop coords passed in full-res or scaled)
+        int gx2 = gid.x * 2;
+        int gy2 = gid.y * 2;
+        if (gx2 < pc.cropX || gx2 >= pc.cropR || gy2 < pc.cropY || gy2 >= pc.cropB) {
+            imageStore(uOut, gid, vec4(0.0, 0.0, 0.0, 0.0));
+            return;
+        }
+        vec2 q = invSize * 0.25;
+        float d0 = maxAbsDiffPercept(textureLod(uFinal, uv + vec2(-q.x, -q.y), 0.0).rgb,
+                                     textureLod(uHudless, uv + vec2(-q.x, -q.y), 0.0).rgb);
+        float d1 = maxAbsDiffPercept(textureLod(uFinal, uv + vec2( q.x, -q.y), 0.0).rgb,
+                                     textureLod(uHudless, uv + vec2( q.x, -q.y), 0.0).rgb);
+        float d2 = maxAbsDiffPercept(textureLod(uFinal, uv + vec2(-q.x,  q.y), 0.0).rgb,
+                                     textureLod(uHudless, uv + vec2(-q.x,  q.y), 0.0).rgb);
+        float d3 = maxAbsDiffPercept(textureLod(uFinal, uv + vec2( q.x,  q.y), 0.0).rgb,
+                                     textureLod(uHudless, uv + vec2( q.x,  q.y), 0.0).rgb);
+        float md = max(max(d0, d1), max(d2, d3));
+        float conf = smoothstep(thr * 0.55, thr * 2.2, md);
+        imageStore(uOut, gid, vec4(conf, (conf > 0.1) ? 1.0 : 0.0, 0.0, 0.0));
+        return;
+    }
+
+    if (gid.x < pc.cropX || gid.x >= pc.cropR || gid.y < pc.cropY || gid.y >= pc.cropB) return;
+
+    vec4 fin = texelFetch(uFinal, gid, 0);
+    vec3 hl  = textureLod(uHudless, uv, 0.0).rgb;
+    float md = maxAbsDiffPercept(fin.rgb, hl);
+    if (md < thr) return;
+
+    vec3 outRgb = (pc.debugTint != 0) ? mix(fin.rgb, vec3(1.0, 0.08, 0.85), 0.72) : fin.rgb;
+    vec4 outCol = (pc.swapRB != 0) ? vec4(outRgb.bgr, fin.a) : vec4(outRgb, fin.a);
+    imageStore(uOut, gid, outCol);
+}

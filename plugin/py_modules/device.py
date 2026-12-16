@@ -40,8 +40,14 @@ GPUS = {"43050a01": "Adreno 740", "43051401": "Adreno 750", "44050000": "Adreno 
 NPU_ARCH = {SM8550: "v73", SM8650: "v75", SM8750: "v79", SM8850: "v81"}
 GPU_OF = {SM8550: "Adreno 740", SM8650: "Adreno 750", SM8750: "Adreno 830", SM8850: "Adreno 840"}
 # where a Hexagon v79 / v81 graph set may live: the user-space install, the system component's graph dir, or the plugin's assets
+V75_DIRS = ("/usr/lib64/vela-npu/v75",)
 V79_DIRS = ("/usr/lib64/vela-npu/v79",)
 V81_DIRS = ("/usr/lib64/vela-npu/v81",)
+
+
+def user_v75_dirs(home):
+    """User-space rootless NPU v75 graph directory (~/.local/share/vela/npu/graphs/v75)."""
+    return (os.path.join(home, ".local", "share", "vela", "npu", "graphs", "v75"),) if home else ()
 
 
 def user_v79_dirs(home):
@@ -104,17 +110,23 @@ def v79_graphs(dirs):
     return None
 
 
-def policy(dev, v79_dirs=V79_DIRS, v81_dirs=None):
+def policy(dev, v79_dirs=V79_DIRS, v81_dirs=None, v75_dirs=None):
     """What this chip may run. npu: the NPU path may be offered at all (the service checks still apply on top);
     fsr4: FSR 4 is offered at all (not on chips without a supported NPU); fsr4fast: FSR 4 Fast is offered; unavailable: English lines (logged, in game_state["device"]); note: one line, or None."""
     if v81_dirs is None:
         v81_dirs = V81_DIRS if v79_dirs is V79_DIRS else ()
+    if v75_dirs is None:
+        v75_dirs = V75_DIRS if v79_dirs is V79_DIRS else ()
     soc = dev.get("soc")
-    if soc in (SM8550, SM8650):  # SM8650: the v73 graphs on the V75 runtime
-        # anf: the ANF families are HTP v73 graphs, measured on the SM8550; on the SM8650 they run on the V75 runtime like FSR 4's
-        # (0.9.1: same rule), but ANF is offered there only after the NPU installer's check of the five families' output hashes
-        # passed on this unit (anf_check: npu.read_anf_check, the file the installer writes)
-        return {"npu": True, "npu_graphs": "v73", "fsr4": True, "fsr4fast": True, "anf": True, "anf_check": soc == SM8650,
+    if soc == SM8550:
+        return {"npu": True, "npu_graphs": "v73", "fsr4": True, "fsr4fast": True, "anf": True, "anf_check": False,
+                "unavailable": [], "note": None}
+    if soc == SM8650:
+        d75 = v79_graphs(v75_dirs)
+        if d75:
+            return {"npu": True, "npu_graphs": "v75", "graph_dir": d75, "fsr4": True, "fsr4fast": True,
+                    "anf": True, "anf_check": False, "unavailable": [], "note": None}
+        return {"npu": True, "npu_graphs": "v73", "fsr4": True, "fsr4fast": True, "anf": True, "anf_check": True,
                 "unavailable": [], "note": None}
     if soc == SM8750:
         d = v79_graphs(v79_dirs)
@@ -135,11 +147,11 @@ def policy(dev, v79_dirs=V79_DIRS, v81_dirs=None):
             "note": f"Chip {name}: {NO_FSR4}"}
 
 
-def refresh(owner, v79_dirs=V79_DIRS, v81_dirs=None, log=None):
+def refresh(owner, v79_dirs=V79_DIRS, v81_dirs=None, log=None, v75_dirs=None):
     """0.8.21: the NPU part can be installed or removed while the plugin runs. Without this the policy of the plugin's
     start stayed: on SM8750 the NPU and FSR 4 Fast stayed off until a reboot. owner has .dev, .chip and .npu.
     True when the policy changed."""
-    pol = policy(owner.dev, v79_dirs, v81_dirs)
+    pol = policy(owner.dev, v79_dirs, v81_dirs, v75_dirs=v75_dirs)
     if pol == owner.chip:
         return False
     owner.chip = pol

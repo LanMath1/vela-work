@@ -28,6 +28,9 @@ SPECS = [
     ("fg10_mv64_jfa",   "fg10_mv64_jfa_spv"),
     ("edge_snap480",    "edge_snap480_spv"),
     ("overlay_mini",    "overlay_mini_spv"),
+    ("crt_beam120",     "crt_beam120_spv"),
+    ("extract_hud",     "extract_hud_spv"),
+    ("compare_wipe",    "compare_wipe_spv"),
 ]
 
 for name, sym in SPECS:

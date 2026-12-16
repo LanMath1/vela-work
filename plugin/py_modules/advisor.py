@@ -31,12 +31,65 @@ VALID_IDS = (
     "gpu_generic",
     "cpu_try_fg",
     "cpu_fg_on",
+    "base_fps_low",
 )
 ACTION_COOLDOWN_S = 6.0
 
 _RX_DRM_DRIVER = re.compile(r"^drm-driver:\s*(\S+)", re.M)
 _RX_DRM_GPU_ENGINE = re.compile(r"^drm-engine-gpu:\s*(\d+)\s*(ns|us|ms)?", re.M)
 _RX_OUT_HEIGHT = re.compile(r"x(\d+)$")
+
+
+def read_power_state(power_supply_dir="/sys/class/power_supply"):
+    """Inspect sysfs power_supply nodes for AC mains / battery state (returns safe None fields on hosts without sysfs)."""
+    on_ac = None
+    discharging = None
+    capacity = None
+    source = None
+    try:
+        names = sorted(os.listdir(power_supply_dir))
+    except OSError:
+        return {"on_ac": on_ac, "discharging": discharging, "capacity": capacity, "source": source}
+    for name in names:
+        base = os.path.join(power_supply_dir, name)
+        ptype = ""
+        try:
+            with open(os.path.join(base, "type"), "r", encoding="utf-8", errors="ignore") as f:
+                ptype = f.read(64).strip().lower()
+        except OSError:
+            continue
+        if ptype in ("mains", "usb", "ac"):
+            try:
+                with open(os.path.join(base, "online"), "r", encoding="utf-8", errors="ignore") as f:
+                    online = f.read(16).strip() == "1"
+                if online:
+                    on_ac = True
+                    discharging = False
+                    source = name
+                elif on_ac is None:
+                    on_ac = False
+            except OSError:
+                pass
+        elif ptype == "battery":
+            try:
+                with open(os.path.join(base, "status"), "r", encoding="utf-8", errors="ignore") as f:
+                    st = f.read(64).strip().lower()
+                if st == "discharging":
+                    if on_ac is None:
+                        on_ac = False
+                    discharging = True
+                elif st in ("charging", "full", "not charging") and discharging is None:
+                    discharging = False
+            except OSError:
+                pass
+            try:
+                with open(os.path.join(base, "capacity"), "r", encoding="utf-8", errors="ignore") as f:
+                    cap_s = f.read(16).strip()
+                if cap_s.isdigit():
+                    capacity = max(0, min(100, int(cap_s)))
+            except OSError:
+                pass
+    return {"on_ac": on_ac, "discharging": discharging, "capacity": capacity, "source": source}
 
 
 def _clamp(val, lo, hi):
@@ -608,6 +661,7 @@ class Advisor:
                 if model == "fsr4" and _model_offered(gs, "fsr4fast"):
                     cand_id = "gpu_try_fsr4fast"
                     action = {"type": "model", "value": "fsr4fast"}
+                    tone = "blue"
                 elif model == "fsr4fast" and fastgrid in (0, 810) and out_h == 1080 and not (0 < render_h <= 400):
                     if is_elite:
                         cand_id = "gpu_try_720p"
@@ -615,9 +669,20 @@ class Advisor:
                     else:
                         cand_id = "gpu_try_648p"
                         action = {"type": "fastgrid", "value": 648}
+                    tone = "blue"
+                elif fg_active and base_fps is not None and 0.0 < base_fps < 28.0:
+                    cand_id = "base_fps_low"
+                    tone = "amber"
+                    params = {"fps": round(base_fps, 1)}
                 else:
                     cand_id = "gpu_generic"
-                tone = "blue"
+                    tone = "blue"
+
+        # 3.5. Base FPS < 28 while FG is active (catch-all when no specific GPU optimization applies)
+        if cand_id is None and fg_active and base_fps is not None and 0.0 < base_fps < 28.0:
+            cand_id = "base_fps_low"
+            tone = "amber"
+            params = {"fps": round(base_fps, 1)}
 
         # 4. CPU limited
         if cand_id is None:

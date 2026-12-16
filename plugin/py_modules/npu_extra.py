@@ -67,6 +67,8 @@ SR_LEGACY_MODES = ("off", "quality", "ultra", "performance", "sesr", "qsr")
 SR_MODES = ("off", "enhance", "cunny", "cunny_hq", "qsr", "sesr", "quality", "ultra", "performance")
 SR_SHARP_LEVELS = (0, 1, 2, 3)
 SR_SHARP_DEFAULT = 0
+SR_DEBLOCK_LEVELS = (0, 1, 2, 3)
+SR_DEBLOCK_DEFAULT = 0
 SR_EDGE_AA_LEVELS = (0, 1, 2)
 SR_EDGE_AA_DEFAULT = 2
 SR_IN_RESES = ("auto", "540p", "600p", "720p", "800p", "960p")
@@ -82,6 +84,74 @@ SR_RES_TO_STEAM = {
     "800p": "1280x800",
 }
 V015_STEAM_RESES = frozenset(v for k, v in SR_RES_TO_STEAM.items() if k != "game")
+AUTO_TRI_MODES = ("auto", "on", "off")
+STREAMING_APP_HINTS = (
+    "moonlight", "chiaki", "pxplay", "xbplay", "greenlight",
+    "sunshine", "apollo", "parsec", "steam link", "geforce now", "xcloud",
+)
+INTENT_PRESETS = ("custom", "endurance", "balanced", "sharpest", "streamboost")
+INTENT_PRESET_CFG = {
+    "endurance": {
+        "sr": "cunny",
+        "sr_res": "540p",
+        "sr_temporal": False,
+        "sr_sharp": 1,
+        "sr_edge_aa": 1,
+        "sr_deblock": 0,
+        "esports_bypass": False,
+        "fg": True,
+        "fg_mult": 2,
+        "fg_quality": "fast",
+        "fg_cap": 30,
+        "fg_latency": "microlag",
+        "fg_crt_beam": False,
+    },
+    "balanced": {
+        "sr": "cunny",
+        "sr_res": "720p",
+        "sr_temporal": True,
+        "sr_sharp": 1,
+        "sr_edge_aa": 2,
+        "sr_deblock": 0,
+        "esports_bypass": False,
+        "fg": True,
+        "fg_mult": "auto",
+        "fg_quality": "quality",
+        "fg_cap": 0,
+        "fg_latency": "microlag",
+        "fg_crt_beam": False,
+    },
+    "sharpest": {
+        "sr": "cunny_hq",
+        "sr_res": "720p",
+        "sr_temporal": True,
+        "sr_sharp": 2,
+        "sr_edge_aa": 2,
+        "sr_deblock": 0,
+        "esports_bypass": False,
+        "fg": True,
+        "fg_mult": "auto",
+        "fg_quality": "ultra",
+        "fg_cap": 0,
+        "fg_latency": "microlag",
+        "fg_crt_beam": False,
+    },
+    "streamboost": {
+        "sr": "cunny",
+        "sr_res": "game",
+        "sr_temporal": True,
+        "sr_sharp": 1,
+        "sr_edge_aa": 2,
+        "sr_deblock": 2,
+        "esports_bypass": False,
+        "fg": True,
+        "fg_mult": 2,
+        "fg_quality": "quality",
+        "fg_cap": 0,
+        "fg_latency": "zerolag",
+        "fg_crt_beam": False,
+    },
+}
 
 
 def normalize_sr_sharp(val):
@@ -93,6 +163,28 @@ def normalize_sr_sharp(val):
     except (TypeError, ValueError):
         return SR_SHARP_DEFAULT
     return n if n in SR_SHARP_LEVELS else SR_SHARP_DEFAULT
+
+
+def normalize_sr_deblock(val):
+    """Normalize StreamBoost stream cleanup level (0=Off, 1=Light, 2=Standard, 3=Strong)."""
+    if val is None or isinstance(val, bool):
+        return SR_DEBLOCK_DEFAULT
+    try:
+        n = int(val)
+    except (TypeError, ValueError):
+        return SR_DEBLOCK_DEFAULT
+    return n if n in SR_DEBLOCK_LEVELS else SR_DEBLOCK_DEFAULT
+
+
+def detect_streaming_app(name=None, install_dir=None, launch_options=None):
+    """Return matching streaming client identifier when app metadata matches Moonlight/Chiaki/cloud streaming."""
+    hay = f"{name or ''} {install_dir or ''} {launch_options or ''}".lower()
+    if not hay.strip():
+        return None
+    for hint in STREAMING_APP_HINTS:
+        if hint in hay:
+            return hint
+    return None
 
 
 def normalize_sr_edge_aa(val):
@@ -193,6 +285,54 @@ def normalize_fg_latency(val):
     if s in ("buffered", "1f", "classic", "2"):
         return "buffered"
     return FG_LATENCY_DEFAULT
+
+
+def normalize_auto_tri(val, default="auto"):
+    """Normalize 3-way auto/on/off flag ('auto', 'on', 'off')."""
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return "on" if val else "off"
+    if isinstance(val, int):
+        return "on" if val != 0 else "off"
+    s = str(val).strip().lower()
+    if s in ("1", "on", "true", "yes"):
+        return "on"
+    if s in ("0", "off", "false", "no"):
+        return "off"
+    if s == "auto":
+        return "auto"
+    return default
+
+
+def auto_tri_ini(val, default="auto"):
+    m = normalize_auto_tri(val, default)
+    return "1" if m == "on" else ("0" if m == "off" else "auto")
+
+
+def normalize_hud_offset(val):
+    if val is None or isinstance(val, bool):
+        return 0
+    try:
+        v = int(val)
+    except (TypeError, ValueError):
+        return 0
+    return max(0, min(9, v))
+
+
+def normalize_compare(val):
+    if val is None or isinstance(val, bool):
+        return 0
+    try:
+        v = int(val)
+    except (TypeError, ValueError):
+        return 0
+    return max(0, min(100, v))
+
+
+def normalize_intent_preset(val):
+    s = str(val or "custom").strip().lower()
+    return s if s in INTENT_PRESETS else "custom"
 
 
 def normalize_sr_state(sr, sr_res=None):
@@ -624,7 +764,7 @@ class NpuExtra:
         dirs = [self._graph_dir]
         if self._graph_dir == npu.GRAPH_DIR and self.home:
             ug = npu.user_graph_dir(self.home)
-            for d in (ug, os.path.join(ug, "v79"), os.path.join(ug, "v81")):
+            for d in (ug, os.path.join(ug, "v75"), os.path.join(ug, "v79"), os.path.join(ug, "v81")):
                 if d not in dirs:
                     dirs.append(d)
         gd = self.chip.get("graph_dir") if isinstance(self.chip, dict) else None
@@ -796,7 +936,9 @@ class NpuExtra:
         except (OSError, ValueError, TypeError):
             return None
 
-    def write_live_fg(self, appid, on, mult=2, cap=0, quality=FG_QUALITY_DEFAULT, lowfps_guard=True, target_fps=0, overlay=0, latency=FG_LATENCY_DEFAULT):
+    def write_live_fg(self, appid, on, mult=2, cap=0, quality=FG_QUALITY_DEFAULT, lowfps_guard=True, target_fps=0,
+                      overlay=0, latency=FG_LATENCY_DEFAULT, reflex=True, crt_beam=False, hud_auto=False,
+                      hud_offset=0, hud_debug=False, crop_4x3="auto", hw_pacing="auto", compare=0):
         path = self.live_fg_path(appid)
         m = normalize_fg_mult(mult)
         c = normalize_fg_cap(cap)
@@ -805,6 +947,14 @@ class NpuExtra:
         tfps = normalize_fg_target_fps(target_fps)
         ov = normalize_fg_overlay(overlay)
         lat = normalize_fg_latency(latency)
+        rfx = 1 if (reflex is None or bool(reflex)) else 0
+        crt = 1 if bool(crt_beam) else 0
+        ha = 1 if bool(hud_auto) else 0
+        ho = normalize_hud_offset(hud_offset)
+        hd = 1 if bool(hud_debug) else 0
+        c43 = auto_tri_ini(crop_4x3)
+        hwp = auto_tri_ini(hw_pacing)
+        cmp_v = normalize_compare(compare)
         if tfps > 0 and c > 0:
             c = 0
         try:
@@ -820,6 +970,14 @@ class NpuExtra:
                     f.write(f"target_fps={tfps}\n")
                     f.write(f"overlay={ov}\n")
                     f.write(f"fg_latency={lat}\n")
+                    f.write(f"reflex={rfx}\n")
+                    f.write(f"crt_beam={crt}\n")
+                    f.write(f"hud_auto={ha}\n")
+                    f.write(f"hud_offset={ho}\n")
+                    f.write(f"hud_debug={hd}\n")
+                    f.write(f"crop_4x3={c43}\n")
+                    f.write(f"hw_pacing={hwp}\n")
+                    f.write(f"compare={cmp_v}\n")
             os.replace(tmp, path)
             return True
         except OSError as e:
@@ -827,13 +985,16 @@ class NpuExtra:
             return False
 
     def write_live_sr(self, appid, mode, res="auto", temporal=False, sharp=SR_SHARP_DEFAULT,
-                      in_res=SR_IN_RES_DEFAULT, edge_aa=SR_EDGE_AA_DEFAULT):
+                      in_res=SR_IN_RES_DEFAULT, edge_aa=SR_EDGE_AA_DEFAULT, compare=0,
+                      deblock=SR_DEBLOCK_DEFAULT):
         path = self.live_sr_path(appid)
         m, r = normalize_sr_state(mode, res)
         t_on = 1 if bool(temporal) else 0
         sh = normalize_sr_sharp(sharp)
         ea = normalize_sr_edge_aa(edge_aa)
         ir = normalize_sr_in_res(in_res)
+        cmp_v = normalize_compare(compare)
+        db = normalize_sr_deblock(deblock)
         try:
             os.makedirs(self._live_dir, exist_ok=True)
             tmp = path + ".new"
@@ -845,6 +1006,8 @@ class NpuExtra:
                     f.write(f"sharp={sh}\n")
                     f.write(f"edgeaa={ea}\n")
                     f.write(f"in_res={ir}\n")
+                    f.write(f"compare={cmp_v}\n")
+                    f.write(f"deblock={db}\n")
             os.replace(tmp, path)
             return True
         except OSError as e:
@@ -860,12 +1023,20 @@ class NpuExtra:
                 path = self.live_fg_path(appid)
                 if not os.path.exists(path):
                     if self.write_live_fg(
-                        appid, True, st.get("fg_mult", 2), st.get("fg_cap", 0),
+                        appid, not bool(st.get("esports_bypass", False)), st.get("fg_mult", 2), st.get("fg_cap", 0),
                         normalize_fg_quality(st.get("fg_quality")),
                         lowfps_guard=st.get("fg_lowfps_guard", True),
                         target_fps=normalize_fg_target_fps(st.get("fg_target_fps")),
                         overlay=normalize_fg_overlay(st.get("fg_overlay")),
                         latency=normalize_fg_latency(st.get("fg_latency")),
+                        reflex=st.get("fg_reflex", True),
+                        crt_beam=bool(st.get("fg_crt_beam", False)),
+                        hud_auto=bool(st.get("fg_hud_auto", False)),
+                        hud_offset=normalize_hud_offset(st.get("fg_hud_offset")),
+                        hud_debug=bool(st.get("fg_hud_debug", False)),
+                        crop_4x3=normalize_auto_tri(st.get("fg_crop_4x3")),
+                        hw_pacing=normalize_auto_tri(st.get("fg_hw_pacing")),
+                        compare=normalize_compare(st.get("compare")),
                     ):
                         did = True
             sr_m, sr_r = normalize_sr_state(st.get("sr", "off"), st.get("sr_res"))
@@ -877,6 +1048,8 @@ class NpuExtra:
                         normalize_sr_sharp(st.get("sr_sharp")),
                         in_res=normalize_sr_in_res(st.get("sr_in_res")),
                         edge_aa=normalize_sr_edge_aa(st.get("sr_edge_aa")),
+                        compare=normalize_compare(st.get("compare")),
+                        deblock=normalize_sr_deblock(st.get("sr_deblock")),
                     ):
                         did = True
             if did:
@@ -981,7 +1154,9 @@ class NpuExtra:
 
     def tokens_for(self, sr, fg, appid=None, fg_mult=2, sr_res="auto", sr_sharp=SR_SHARP_DEFAULT,
                    fg_quality=FG_QUALITY_DEFAULT, sr_in_res=SR_IN_RES_DEFAULT, fg_target_fps=0,
-                   sr_edge_aa=SR_EDGE_AA_DEFAULT, fg_anti_lag=False, fg_overlay=0, fg_latency=FG_LATENCY_DEFAULT):
+                   sr_edge_aa=SR_EDGE_AA_DEFAULT, fg_anti_lag=False, fg_overlay=0, fg_latency=FG_LATENCY_DEFAULT,
+                   fg_reflex=True, fg_crt_beam=False, fg_hud_auto=False, fg_hud_offset=0, fg_hud_debug=False,
+                   fg_crop_4x3="auto", fg_hw_pacing="auto", compare=0, sr_deblock=SR_DEBLOCK_DEFAULT):
         out = []
         sr_m, sr_r = normalize_sr_state(sr, sr_res)
         sh = normalize_sr_sharp(sr_sharp)
@@ -991,6 +1166,15 @@ class NpuExtra:
         tfps = normalize_fg_target_fps(fg_target_fps)
         ov = normalize_fg_overlay(fg_overlay)
         fl = normalize_fg_latency(fg_latency)
+        rfx = True if fg_reflex is None else bool(fg_reflex)
+        crt = bool(fg_crt_beam)
+        ha = bool(fg_hud_auto)
+        ho = normalize_hud_offset(fg_hud_offset)
+        hd = bool(fg_hud_debug)
+        c43 = auto_tri_ini(fg_crop_4x3)
+        hwp = auto_tri_ini(fg_hw_pacing)
+        cmp_v = normalize_compare(compare)
+        db = normalize_sr_deblock(sr_deblock)
         if sr_m != "off":
             out.extend([
                 "ENABLE_GAMESCOPE_WSI=1",
@@ -1001,8 +1185,12 @@ class NpuExtra:
                 f"VELA_NPUSR_SHARP={sh}",
                 f"VELA_NPUSR_EDGEAA={ea}",
             ])
+            if db > 0:
+                out.append(f"VELA_NPUSR_DEBLOCK={db}")
             if ir != SR_IN_RES_DEFAULT:
                 out.append(f"VELA_NPUSR_IN_RES={ir}")
+            if cmp_v > 0:
+                out.append(f"VELA_NPUSR_COMPARE={cmp_v}")
             if appid is not None:
                 out.append(f"VELA_NPUSR_LIVE_FILE={self.live_sr_path(appid)}")
                 out.append(f"VELA_NPUSR_LOG_FILE={os.path.join(self._live_dir, f'npusr-{appid}.log')}")
@@ -1030,6 +1218,22 @@ class NpuExtra:
                 out.append(f"VELA_NPUFG_OVERLAY={ov}")
             if fl != FG_LATENCY_DEFAULT:
                 out.append(f"VELA_FG_LATENCY={fl}")
+            if not rfx:
+                out.append("VELA_FG_REFLEX=0")
+            if crt:
+                out.append("VELA_FG_CRT_BEAM=1")
+            if ha:
+                out.append("VELA_FG_HUD_AUTO=1")
+                if ho > 0:
+                    out.append(f"VELA_FG_HUD_OFFSET={ho}")
+                if hd:
+                    out.append("VELA_FG_HUD_DEBUG=1")
+            if c43 != "auto":
+                out.append(f"VELA_FG_CROP_4X3={c43}")
+            if hwp != "auto":
+                out.append(f"VELA_FG_HW_PACING={hwp}")
+            if cmp_v > 0:
+                out.append(f"VELA_FG_COMPARE={cmp_v}")
             if appid is not None:
                 out.append(f"VELA_NPUFG_LIVE_FILE={self.live_fg_path(appid)}")
                 out.append(f"VELA_NPUFG_LOG_FILE={os.path.join(self._live_dir, f'npufg-{appid}.log')}")
@@ -1094,8 +1298,12 @@ class NpuExtra:
     def apply(self, appid, launch_options, sr=None, fg=None, fg_mult=None, fg_cap=None,
               sr_res=None, sr_temporal=None, sr_sharp=None, fg_quality=None,
               sr_in_res=None, fg_lowfps_guard=None, npu_upscaler_active=False, fg_target_fps=None,
-              sr_edge_aa=None, fg_anti_lag=None, fg_overlay=None, fg_latency=None):
-        """Update per-game Universal NPU Upscaler (sr, sr_res, sr_temporal, sr_sharp=0..3, sr_edge_aa=0..2, sr_in_res) and/or NPU FrameGen (fg, fg_mult=auto|2|3|4, fg_cap=0|30|36|40|45|60, fg_quality=ultra|quality|fast, fg_lowfps_guard=bool, fg_target_fps=0|60|90|120|144)."""
+              sr_edge_aa=None, fg_anti_lag=None, fg_overlay=None, fg_latency=None,
+              fg_reflex=None, fg_crt_beam=None, fg_hud_auto=None, fg_hud_offset=None,
+              fg_hud_debug=None, fg_crop_4x3=None, fg_hw_pacing=None, compare=None,
+              ac_auto_switch=None, intent_preset=None, last_ac_state=None,
+              sr_deblock=None, esports_bypass=None):
+        """Update per-game Universal NPU Upscaler and NPU FrameGen settings + Wave 1-4 live options."""
         appid = str(appid)
         st = self.read(appid) or {}
         cur_sr, cur_res = normalize_sr_state(st.get("sr", "off"), st.get("sr_res"))
@@ -1134,13 +1342,24 @@ class NpuExtra:
                 raise ValueError(f"unknown npu_fg target_fps {fg_target_fps}") from exc
             if tfps_int not in FG_TARGET_FPS:
                 raise ValueError(f"unknown npu_fg target_fps {fg_target_fps}")
+        if sr_deblock is not None:
+            if isinstance(sr_deblock, bool):
+                raise ValueError(f"unknown npu_sr deblock {sr_deblock}")
+            try:
+                db_int = int(sr_deblock)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"unknown npu_sr deblock {sr_deblock}") from exc
+            if db_int not in SR_DEBLOCK_LEVELS:
+                raise ValueError(f"unknown npu_sr deblock {sr_deblock}")
         new_sr, new_res = normalize_sr_state(cur_sr if sr is None else sr, cur_res if sr_res is None else sr_res)
         new_temporal = bool(st.get("sr_temporal")) if sr_temporal is None else bool(sr_temporal)
         new_sharp = normalize_sr_sharp(st.get("sr_sharp")) if sr_sharp is None else normalize_sr_sharp(sr_sharp)
+        new_deblock = normalize_sr_deblock(st.get("sr_deblock")) if sr_deblock is None else normalize_sr_deblock(sr_deblock)
         new_edge_aa = normalize_sr_edge_aa(st.get("sr_edge_aa")) if sr_edge_aa is None else normalize_sr_edge_aa(sr_edge_aa)
         new_in_res = normalize_sr_in_res(st.get("sr_in_res")) if sr_in_res is None else normalize_sr_in_res(sr_in_res)
         was_fg = bool(st.get("fg"))
         new_fg = was_fg if fg is None else bool(fg)
+        new_esports = bool(st.get("esports_bypass", False)) if esports_bypass is None else bool(esports_bypass)
         cur_mult = normalize_fg_mult(st.get("fg_mult"))
         new_mult = cur_mult if fg_mult is None else normalize_fg_mult(fg_mult)
         cur_cap = normalize_fg_cap(st.get("fg_cap"))
@@ -1194,27 +1413,61 @@ class NpuExtra:
             elif str(fg_latency).strip().lower() not in ("microlag", "micro", "0", "zerolag", "zero", "0ms", "1", "buffered", "1f", "classic", "2"):
                 raise ValueError(f"unknown npu_fg latency {fg_latency}")
         new_lat = normalize_fg_latency(st.get("fg_latency")) if fg_latency is None else normalize_fg_latency(fg_latency)
+        new_reflex = bool(st.get("fg_reflex", True)) if fg_reflex is None else bool(fg_reflex)
+        new_crt = bool(st.get("fg_crt_beam", False)) if fg_crt_beam is None else bool(fg_crt_beam)
+        new_hud_auto = bool(st.get("fg_hud_auto", False)) if fg_hud_auto is None else bool(fg_hud_auto)
+        new_hud_offset = normalize_hud_offset(st.get("fg_hud_offset")) if fg_hud_offset is None else normalize_hud_offset(fg_hud_offset)
+        new_hud_debug = bool(st.get("fg_hud_debug", False)) if fg_hud_debug is None else bool(fg_hud_debug)
+        new_crop_4x3 = normalize_auto_tri(st.get("fg_crop_4x3")) if fg_crop_4x3 is None else normalize_auto_tri(fg_crop_4x3)
+        new_hw_pacing = normalize_auto_tri(st.get("fg_hw_pacing")) if fg_hw_pacing is None else normalize_auto_tri(fg_hw_pacing)
+        new_compare = normalize_compare(st.get("compare")) if compare is None else normalize_compare(compare)
+        new_ac_auto = bool(st.get("ac_auto_switch", False)) if ac_auto_switch is None else bool(ac_auto_switch)
+        manual_tune = any(x is not None for x in (sr, fg, fg_mult, fg_cap, sr_res, sr_temporal, sr_sharp, fg_quality, sr_in_res, fg_target_fps, fg_crt_beam, sr_deblock, esports_bypass))
+        if intent_preset is not None:
+            new_intent = normalize_intent_preset(intent_preset)
+        elif manual_tune:
+            new_intent = "custom"
+        else:
+            new_intent = normalize_intent_preset(st.get("intent_preset"))
+        new_last_ac = st.get("last_ac_state") if last_ac_state is None else last_ac_state
         if new_sr != "off" and not self.sr_layer_found():
             raise RuntimeError(f"plugin files assets/npu ({SR_LIB}, {SR_MANIFEST}) are missing")
         if new_fg and not self.fg_layer_found():
             raise RuntimeError(f"plugin files assets/npu ({FG_LIB}, {FG_MANIFEST}) are missing")
 
         # Always update the live control files so a running game reacts immediately
-        if (fg is not None or fg_mult is not None or fg_cap is not None or fg_quality is not None
-                or fg_lowfps_guard is not None or fg_target_fps is not None or fg_overlay is not None
-                or fg_latency is not None):
+        fg_live_touch = (
+            fg is not None or fg_mult is not None or fg_cap is not None or fg_quality is not None
+            or fg_lowfps_guard is not None or fg_target_fps is not None or fg_overlay is not None
+            or fg_latency is not None or fg_reflex is not None or fg_crt_beam is not None
+            or fg_hud_auto is not None or fg_hud_offset is not None or fg_hud_debug is not None
+            or fg_crop_4x3 is not None or fg_hw_pacing is not None or compare is not None
+            or esports_bypass is not None
+        )
+        if fg_live_touch:
             self.write_live_fg(
-                appid, new_fg, new_mult, new_cap, new_fg_quality,
+                appid, bool(new_fg and not new_esports), new_mult, new_cap, new_fg_quality,
                 lowfps_guard=new_lfg, target_fps=new_tfps, overlay=new_ov, latency=new_lat,
+                reflex=new_reflex, crt_beam=new_crt, hud_auto=new_hud_auto,
+                hud_offset=new_hud_offset, hud_debug=new_hud_debug,
+                crop_4x3=new_crop_4x3, hw_pacing=new_hw_pacing, compare=new_compare,
             )
-        if sr is not None or sr_res is not None or sr_temporal is not None or sr_sharp is not None or sr_in_res is not None or sr_edge_aa is not None:
-            self.write_live_sr(appid, new_sr, new_res, new_temporal, new_sharp, in_res=new_in_res, edge_aa=new_edge_aa)
+        if sr is not None or sr_res is not None or sr_temporal is not None or sr_sharp is not None or sr_in_res is not None or sr_edge_aa is not None or compare is not None or sr_deblock is not None:
+            self.write_live_sr(
+                appid, new_sr, new_res, new_temporal, new_sharp,
+                in_res=new_in_res, edge_aa=new_edge_aa, compare=new_compare,
+                deblock=new_deblock,
+            )
 
         tokens = self.tokens_for(
             new_sr, new_fg, appid=appid, fg_mult=new_mult, sr_res=new_res,
             sr_sharp=new_sharp, fg_quality=new_fg_quality, sr_in_res=new_in_res,
             fg_target_fps=new_tfps, sr_edge_aa=new_edge_aa,
             fg_anti_lag=new_al, fg_overlay=new_ov, fg_latency=new_lat,
+            fg_reflex=new_reflex, fg_crt_beam=new_crt, fg_hud_auto=new_hud_auto,
+            fg_hud_offset=new_hud_offset, fg_hud_debug=new_hud_debug,
+            fg_crop_4x3=new_crop_4x3, fg_hw_pacing=new_hw_pacing, compare=new_compare,
+            sr_deblock=new_deblock,
         )
         had = bool(st.get("tokens"))
         if not tokens:
@@ -1247,8 +1500,10 @@ class NpuExtra:
             "sr_in_res": new_in_res,
             "sr_temporal": new_temporal,
             "sr_sharp": new_sharp,
+            "sr_deblock": new_deblock,
             "sr_edge_aa": new_edge_aa,
             "fg": new_fg,
+            "esports_bypass": new_esports,
             "fg_mult": new_mult,
             "fg_cap": new_cap,
             "fg_target_fps": new_tfps,
@@ -1258,6 +1513,17 @@ class NpuExtra:
             "fg_anti_lag": new_al,
             "fg_overlay": new_ov,
             "fg_latency": new_lat,
+            "fg_reflex": new_reflex,
+            "fg_crt_beam": new_crt,
+            "fg_hud_auto": new_hud_auto,
+            "fg_hud_offset": new_hud_offset,
+            "fg_hud_debug": new_hud_debug,
+            "fg_crop_4x3": new_crop_4x3,
+            "fg_hw_pacing": new_hw_pacing,
+            "compare": new_compare,
+            "ac_auto_switch": new_ac_auto,
+            "intent_preset": new_intent,
+            "last_ac_state": new_last_ac,
             "tokens": tokens,
             "added": rec,
             "launch_set": new,
@@ -1271,6 +1537,56 @@ class NpuExtra:
             f"fg={int(new_fg)} mult={mult_lbl} cap={new_cap} target_fps={new_tfps} fg_quality={new_fg_quality} lowfps_guard={int(new_lfg)}, launch: {new}"
         )
         return new
+
+    def apply_intent_preset(self, appid, launch_options, preset):
+        """Apply one-tap handheld intent preset: endurance | balanced | sharpest | streamboost."""
+        key = str(preset or "").strip().lower()
+        if key not in INTENT_PRESET_CFG:
+            raise ValueError(f"unknown intent preset {preset}")
+        cfg = dict(INTENT_PRESET_CFG[key])
+        if key == "sharpest" and not self.sr_cunny_hq_ready():
+            cfg["sr"] = "cunny"
+        if cfg.get("sr") != "off" and not self.sr_ready():
+            cfg["sr"] = "enhance" if self.sr_layer_found() else "off"
+        if cfg.get("fg") and not self.fg_ready():
+            cfg["fg"] = False
+        return self.apply(
+            appid, launch_options,
+            sr=cfg["sr"], sr_res=cfg["sr_res"], sr_temporal=cfg["sr_temporal"],
+            sr_sharp=cfg["sr_sharp"], sr_edge_aa=cfg["sr_edge_aa"],
+            sr_deblock=cfg.get("sr_deblock", SR_DEBLOCK_DEFAULT),
+            esports_bypass=cfg.get("esports_bypass", False),
+            fg=cfg["fg"], fg_mult=cfg["fg_mult"], fg_quality=cfg["fg_quality"],
+            fg_cap=cfg["fg_cap"], fg_latency=cfg["fg_latency"],
+            fg_crt_beam=cfg["fg_crt_beam"], intent_preset=key,
+        )
+
+    def apply_ac_auto_switch(self, appid, launch_options, on_ac):
+        """Automatically switch between AC ('balanced') and Battery ('endurance') when enabled."""
+        appid = str(appid)
+        st = self.read(appid)
+        if not isinstance(st, dict) or not st.get("ac_auto_switch"):
+            return None
+        if st.get("sr", "off") == "off" and not st.get("fg"):
+            return None
+        tag = "ac" if on_ac else "battery"
+        if st.get("last_ac_state") == tag:
+            return None
+        preset = "balanced" if on_ac else "endurance"
+        cfg = INTENT_PRESET_CFG[preset]
+        sr_m = cfg["sr"] if self.sr_ready() else ("enhance" if self.sr_layer_found() else "off")
+        fg_on = bool(cfg["fg"]) and self.fg_ready()
+        return self.apply(
+            appid, launch_options,
+            sr=sr_m if st.get("sr", "off") != "off" else None,
+            sr_res=cfg["sr_res"] if st.get("sr", "off") != "off" else None,
+            sr_temporal=cfg["sr_temporal"] if st.get("sr", "off") != "off" else None,
+            fg=fg_on if st.get("fg") else None,
+            fg_mult=cfg["fg_mult"] if st.get("fg") else None,
+            fg_quality=cfg["fg_quality"] if st.get("fg") else None,
+            fg_cap=cfg["fg_cap"] if st.get("fg") else None,
+            ac_auto_switch=True, intent_preset=preset, last_ac_state=tag,
+        )
 
     def remove_conflict(self, appid, launch_options, tokens):
         """Remove player-confirmed conflicting launch tokens cleanly without touching any other option."""
@@ -1299,11 +1615,12 @@ class NpuExtra:
         self.log(f"npu_extra: {appid} removed conflict tokens {toks}, launch: {cleaned}")
         return cleaned
 
-    def status(self, appid, running=False, launch_options=None, window=None):
+    def status(self, appid, running=False, launch_options=None, window=None, app_name=None, install_dir=None):
         appid = str(appid)
         st = self.read(appid) or {}
         sr, sr_res = normalize_sr_state(st.get("sr", "off"), st.get("sr_res"))
         fg = bool(st.get("fg"))
+        esports_bypass = bool(st.get("esports_bypass", False))
         fg_mult = normalize_fg_mult(st.get("fg_mult"))
         fg_target_fps = normalize_fg_target_fps(st.get("fg_target_fps"))
         fg_cap = 0 if fg_target_fps > 0 else normalize_fg_cap(st.get("fg_cap"))
@@ -1313,7 +1630,7 @@ class NpuExtra:
         fg_anti_lag = bool(st.get("fg_anti_lag", False))
         fg_overlay = normalize_fg_overlay(st.get("fg_overlay"))
         fg_latency = normalize_fg_latency(st.get("fg_latency"))
-        fg_running = bool(running and ((fg_live and fg) or (fg_loaded and not fg_live)))
+        fg_running = bool(running and ((fg_live and fg and not esports_bypass) or (fg_loaded and not fg_live)))
         fg_needs_restart = bool(running and (
             (fg and not fg_loaded)
             or (not fg and fg_loaded and not fg_live)
@@ -1374,9 +1691,12 @@ class NpuExtra:
             "sr_in_res": normalize_sr_in_res(st.get("sr_in_res")),
             "sr_temporal": bool(st.get("sr_temporal")),
             "sr_sharp": normalize_sr_sharp(st.get("sr_sharp")),
+            "sr_deblock": normalize_sr_deblock(st.get("sr_deblock")),
             "sr_edge_aa": normalize_sr_edge_aa(st.get("sr_edge_aa")),
             "sr_models": self.sr_models(),
             "fg": fg,
+            "esports_bypass": esports_bypass,
+            "streaming_app": detect_streaming_app(app_name, install_dir, lo_check),
             "fg_mult": fg_mult,
             "fg_cap": fg_cap,
             "fg_target_fps": fg_target_fps,
@@ -1386,6 +1706,16 @@ class NpuExtra:
             "fg_anti_lag": fg_anti_lag,
             "fg_overlay": fg_overlay,
             "fg_latency": fg_latency,
+            "fg_reflex": bool(st.get("fg_reflex", True)),
+            "fg_crt_beam": bool(st.get("fg_crt_beam", False)),
+            "fg_hud_auto": bool(st.get("fg_hud_auto", False)),
+            "fg_hud_offset": normalize_hud_offset(st.get("fg_hud_offset")),
+            "fg_hud_debug": bool(st.get("fg_hud_debug", False)),
+            "fg_crop_4x3": normalize_auto_tri(st.get("fg_crop_4x3")),
+            "fg_hw_pacing": normalize_auto_tri(st.get("fg_hw_pacing")),
+            "compare": normalize_compare(st.get("compare")),
+            "ac_auto_switch": bool(st.get("ac_auto_switch", False)),
+            "intent_preset": normalize_intent_preset(st.get("intent_preset")),
             "fg_rife_ready": self.fg_rife_ready(),
             "fg_ultra_ready": self.fg_ultra_ready(),
             "gs_fps_limit": gs_fps,

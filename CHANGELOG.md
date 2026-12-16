@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.29.0 (2026-12-16)
+
+- **120 Hz OLED motion clarity (CRT Rolling Scan) and lower input lag:**
+  - Added an optional **CRT Rolling Scan (120Hz)** mode in Frame Generation that improves fast-motion sharpness on 120 Hz OLED screens with zero extra NPU load.
+  - Added automatic low-latency pacing (**Low-Latency Reflex**) and hardware display timing support so games respond faster while keeping smooth frame delivery.
+- **Automatic HUD protection and 4:3 crop in Frame Generation:**
+  - Added **Auto-HUDless Protection** so menus, minimaps, health bars, and subtitles stay crisp during camera motion without needing extra setup mods. Includes a **UI Pass Offset** slider and a **HUD Mask Preview** tint to fine-tune tricky games.
+  - Added a **4:3 Active Crop** setting (Auto / On / Off) so letterboxed 4:3 retro games ignore black side bars when generating frames.
+- **Full HDR Upscaling and live Split Compare Wipe:**
+  - Universal Upscaling now works natively with full HDR floating-point games, keeping bright highlights and wide colors rich and accurate without dulling or clipping.
+  - Added a live **Split Compare Wipe** (Off / 25% / 50% / 75%) in both Universal Upscaling and Frame Generation so you can see the before-and-after difference directly in-game.
+- **Vela StreamBoost for Remote Play and Cloud Gaming:**
+  - Added live **Stream Cleanup** (Off / Light / Standard / Strong) in Universal Upscaling to smooth out compressed video blocks and dark-scene color banding from Moonlight, Chiaki, and cloud streams while keeping text and HUD edges sharp.
+  - Added a one-tap **StreamBoost** preset paired with automatic streaming client detection for fast low-latency upscaling and smooth frame pacing.
+  - Added **Esports Bypass** in Frame Generation to pause generated frames instantly on the fly for minimum input lag without restarting your game or stream.
+- **One-tap Presets, AC / Battery switching, and Snapdragon 8 Gen 3 improvements:**
+  - Added one-tap **Battery**, **Balanced**, **Sharpest**, and **StreamBoost** presets plus automatic **AC / Battery** switching that adjusts upscaling and Frame Generation when you plug or unplug the charger.
+  - Added a live base frame rate tip when Frame Generation runs below 28 FPS, native NPU support improvements on Snapdragon 8 Gen 3 handhelds, and updated translations across all 11 languages.
+- *Uses NPU Package 42 (no NPU reinstall needed if you already have Package 42; Package 41 also continues to work). Available via the in-panel NPU updater or `install-vela-npu.sh`.*
+
 ## 0.28.0 (2026-12-15)
 
 - **Fixed freezes when switching Universal Upscaling modes mid-game:**

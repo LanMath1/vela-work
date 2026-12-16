@@ -115,9 +115,10 @@ class Plugin:
         # 0.8.16: the chip (device-tree / socinfo) decides whether the NPU and FSR 4 Fast are offered at all
         self.dev = device.detect()
         self.os_info = device.detect_os()
+        self.v75_dirs = device.user_v75_dirs(home) + device.V75_DIRS + (os.path.join(ASSETS, "npu", "v75"),)
         self.v79_dirs = device.user_v79_dirs(home) + device.V79_DIRS + (os.path.join(ASSETS, "npu", "v79"),)
         self.v81_dirs = device.user_v81_dirs(home) + device.V81_DIRS + (os.path.join(ASSETS, "npu", "v81"),)
-        self.chip = device.policy(self.dev, self.v79_dirs, self.v81_dirs)
+        self.chip = device.policy(self.dev, self.v79_dirs, self.v81_dirs, v75_dirs=self.v75_dirs)
         decky.logger.info(f"Vela device: {device.state(self.dev, self.chip)}")
         self.npu = npu.Npu(os.path.join(ASSETS, "npu"), home, settings, log=decky.logger.info, chip=self.chip)
         try:
@@ -461,7 +462,7 @@ class Plugin:
         """window: Steam's resolution override for the game as the panel read it (GetResolutionOverrideForApp; None = not
         read): the steps say when it is not the window the mode needs (0.8.11)."""
         if getattr(self, "chip", None) is not None:
-            if device.refresh(self, self.v79_dirs, self.v81_dirs, log=decky.logger.info):  # 0.8.21: NPU part installed while the plugin runs
+            if device.refresh(self, self.v79_dirs, self.v81_dirs, log=decky.logger.info, v75_dirs=getattr(self, "v75_dirs", None)):  # 0.8.21: NPU part installed while the plugin runs
                 if getattr(self, "npu_extra", None) is not None:
                     try:
                         self.npu_extra.sync_manifests()
@@ -518,7 +519,20 @@ class Plugin:
         launch_seen = getattr(self, "_launch_seen", {}).get(appid)
         nx_st = nx.status(appid, running=(appid in running),
                           launch_options=launch_seen,
-                          window=window) if nx is not None else None
+                          window=window,
+                          app_name=scan.get("name"),
+                          install_dir=scan.get("install_dir")) if nx is not None else None
+        pwr = advisor.read_power_state()
+        if nx is not None and nx_st and nx_st.get("ac_auto_switch") and pwr.get("on_ac") is not None:
+            try:
+                switched = nx.apply_ac_auto_switch(appid, launch_seen, bool(pwr["on_ac"]))
+                if switched is not None:
+                    if isinstance(switched, str):
+                        self._launch_seen = {**getattr(self, "_launch_seen", {}), appid: switched}
+                        launch_seen = switched
+                    nx_st = nx.status(appid, running=(appid in running), launch_options=launch_seen, window=window)
+            except Exception as e:
+                decky.logger.info(f"npu_extra: ac_auto_switch skipped for {appid}: {e}")
         self._sync_gamescope(appid, s3["installed"], ag["installed"] or bool(nx_st and nx_st.get("sr") != "off"))
         if s3["installed"]:
             kept = self.s3.keep_runs(appid, appid in running)
@@ -539,6 +553,7 @@ class Plugin:
         )
         out = {"appid": appid, "running": appid in running, "scan": scan, "sgsr3": s3, "anygame": ag,
                "latency": lat, "suggest": suggest(scan, s3, ag), "npu_extra": nx_st,
+               "power_state": pwr,
                "launch_warnings": launch_warnings,
                # PANELWHY: how long this run has been going (None: not running / unknown); the panel's waiting card uses it
                "run_secs": max(0, int(time.time() - started)) if started else None}
@@ -720,7 +735,7 @@ class Plugin:
             if getattr(self, "npu", None) is not None:
                 self.npu.service(fresh=True)
             if getattr(self, "chip", None) is not None:
-                device.refresh(self, self.v79_dirs, self.v81_dirs, log=decky.logger.info)
+                device.refresh(self, self.v79_dirs, self.v81_dirs, log=decky.logger.info, v75_dirs=getattr(self, "v75_dirs", None))
             if getattr(self, "npu_extra", None) is not None:
                 self.npu_extra.sync_manifests()
         except Exception:
@@ -1468,7 +1483,10 @@ class Plugin:
     def _apply_npu_extra(self, appid, launch_options, sr=None, fg=None, fg_mult=None, fg_cap=None,
                          sr_res=None, sr_temporal=None, sr_sharp=None, fg_quality=None,
                          sr_in_res=None, fg_lowfps_guard=None, fg_target_fps=None, sr_edge_aa=None,
-                         fg_anti_lag=None, fg_overlay=None, fg_latency=None):
+                         fg_anti_lag=None, fg_overlay=None, fg_latency=None,
+                         fg_reflex=None, fg_crt_beam=None, fg_hud_auto=None, fg_hud_offset=None,
+                         fg_hud_debug=None, fg_crop_4x3=None, fg_hw_pacing=None, compare=None,
+                         ac_auto_switch=None, sr_deblock=None, esports_bypass=None):
         if launch_options is None:
             raise RuntimeError(sgsr3.NOT_READ)
         nx = getattr(self, "npu_extra", None)
@@ -1492,11 +1510,23 @@ class Plugin:
             fg_anti_lag=fg_anti_lag,
             fg_overlay=fg_overlay,
             fg_latency=fg_latency,
+            fg_reflex=fg_reflex,
+            fg_crt_beam=fg_crt_beam,
+            fg_hud_auto=fg_hud_auto,
+            fg_hud_offset=fg_hud_offset,
+            fg_hud_debug=fg_hud_debug,
+            fg_crop_4x3=fg_crop_4x3,
+            fg_hw_pacing=fg_hw_pacing,
+            compare=compare,
+            ac_auto_switch=ac_auto_switch,
+            sr_deblock=sr_deblock,
+            esports_bypass=esports_bypass,
         )
         if isinstance(new_launch, str):
             self._launch_seen = {**getattr(self, "_launch_seen", {}), appid: new_launch}
         running = appid in gameutil.running_appids()
-        st = nx.status(appid, running=running, launch_options=new_launch)
+        st = nx.status(appid, running=running, launch_options=new_launch,
+                       app_name=scan.get("name"), install_dir=scan.get("install_dir"))
         ag_on = bool(self.ag.status(appid, scan).get("installed"))
         if fg is not None and scan.get("engine") == "Unreal":
             # Auto Low-Latency Engine.ini (r.OneFrameThreadLag=0) for Unreal games only; never inject ForceLatencyFlex!
@@ -1543,6 +1573,53 @@ class Plugin:
             None if anti_lag is None else bool(anti_lag),
             None if overlay is None else int(overlay),
             None if latency is None else str(latency),
+        )
+
+    def _apply_intent_preset(self, appid, preset, launch_options):
+        if launch_options is None:
+            raise RuntimeError(sgsr3.NOT_READ)
+        nx = getattr(self, "npu_extra", None)
+        if nx is None:
+            raise RuntimeError("npu_extra is not initialized")
+        scan = self.s3.scan(appid)
+        if scan.get("anticheat"):
+            raise RuntimeError(f"anti-cheat in the game ({', '.join(scan['anticheat'])}), Vela is not enabled")
+        new_launch = nx.apply_intent_preset(appid, launch_options, preset)
+        if isinstance(new_launch, str):
+            self._launch_seen = {**getattr(self, "_launch_seen", {}), appid: new_launch}
+        running = appid in gameutil.running_appids()
+        st = nx.status(appid, running=running, launch_options=new_launch,
+                       app_name=scan.get("name"), install_dir=scan.get("install_dir"))
+        s3_on = bool(self.s3.status(appid).get("installed"))
+        ag_on = bool(self.ag.status(appid, scan).get("installed"))
+        self._sync_gamescope(appid, s3_on, ag_on or st["sr"] != "off")
+        resolution = None if s3_on else npu_extra.steam_resolution_for(st["sr"], st.get("sr_res", "auto"))
+        adv = getattr(self, "advisor", None)
+        if adv is not None:
+            adv.clear_streak(appid)
+        return {"launch_options": new_launch, "npu_extra": st, "resolution": resolution}
+
+    async def apply_intent_preset(self, appid, preset, launch_options):
+        return await self._run(self._apply_intent_preset, str(appid), str(preset), launch_options)
+
+    async def apply_npu_waves(self, appid, launch_options, fg_reflex=None, fg_crt_beam=None,
+                              fg_hud_auto=None, fg_hud_offset=None, fg_hud_debug=None,
+                              fg_crop_4x3=None, fg_hw_pacing=None, compare=None, ac_auto_switch=None,
+                              sr_deblock=None, esports_bypass=None):
+        return await self._run(
+            self._apply_npu_extra, str(appid), launch_options,
+            None, None, None, None, None, None, None, None, None, None, None, None, None, None, None,
+            None if fg_reflex is None else bool(fg_reflex),
+            None if fg_crt_beam is None else bool(fg_crt_beam),
+            None if fg_hud_auto is None else bool(fg_hud_auto),
+            None if fg_hud_offset is None else int(fg_hud_offset),
+            None if fg_hud_debug is None else bool(fg_hud_debug),
+            None if fg_crop_4x3 is None else str(fg_crop_4x3),
+            None if fg_hw_pacing is None else str(fg_hw_pacing),
+            None if compare is None else int(compare),
+            None if ac_auto_switch is None else bool(ac_auto_switch),
+            None if sr_deblock is None else int(sr_deblock),
+            None if esports_bypass is None else bool(esports_bypass),
         )
 
     def _fix_conflict(self, appid, tokens, launch_options):

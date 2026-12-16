@@ -96,9 +96,12 @@ type NpuExtraState = {
   sr_in_res?: SrInResId;
   sr_temporal?: boolean;
   sr_sharp?: number;
+  sr_deblock?: number;
   sr_edge_aa?: number;
   sr_models?: SrModelInfo[];
   fg: boolean;
+  esports_bypass?: boolean;
+  streaming_app?: string | null;
   fg_mult?: FgMultId;
   fg_cap?: number;
   fg_target_fps?: number;
@@ -108,6 +111,16 @@ type NpuExtraState = {
   fg_anti_lag?: boolean;
   fg_overlay?: number;
   fg_latency?: FgLatencyId;
+  fg_reflex?: boolean;
+  fg_crt_beam?: boolean;
+  fg_hud_auto?: boolean;
+  fg_hud_offset?: number;
+  fg_hud_debug?: boolean;
+  fg_crop_4x3?: "auto" | "on" | "off";
+  fg_hw_pacing?: "auto" | "on" | "off";
+  compare?: number;
+  ac_auto_switch?: boolean;
+  intent_preset?: "custom" | "endurance" | "balanced" | "sharpest" | "streamboost";
   fg_rife_ready?: boolean;
   fg_ultra_ready?: boolean;
   gs_fps_limit?: number;
@@ -144,6 +157,7 @@ type GameState = {
   not_in_launch?: "wrapped" | "left_out" | null;
   report?: ReportPanel | null;
   npu_extra?: NpuExtraState | null;
+  power_state?: { on_ac?: boolean | null; discharging?: boolean | null; capacity?: number | null; source?: string | null } | null;
   launch_warnings?: NpuConflict[];
   advisor?: AdvisorHint | null;
   advisor_metrics?: AdvisorMetrics | null;
@@ -213,6 +227,8 @@ const api = {
   setNvidiaSpoof: wrap<[appid: string, mode: "auto" | "on" | "off"], { nvidia_spoof: "auto" | "on" | "off"; reapplied: boolean }>("set_nvidia_spoof"),
   applyNpuSr: wrap<[appid: string, mode: string | null, launch: string | null, res?: string | null, temporal?: boolean | null, sharp?: number | null, inRes?: SrInResId | null, edgeAa?: number | null], { launch_options: string | null; npu_extra: NpuExtraState; resolution?: string | null }>("apply_npu_sr"),
   applyNpuFg: wrap<[appid: string, on: boolean, launch: string | null, mult?: FgMultId | null, cap?: number | null, quality?: FgQualityId | null, lowfpsGuard?: boolean | null, targetFps?: number | null, antiLag?: boolean | null, overlay?: number | null, latency?: FgLatencyId | null], { launch_options: string | null; npu_extra: NpuExtraState }>("apply_npu_fg"),
+  applyIntentPreset: wrap<[appid: string, preset: "endurance" | "balanced" | "sharpest" | "streamboost", launch: string | null], { launch_options: string | null; npu_extra: NpuExtraState; resolution?: string | null }>("apply_intent_preset"),
+  applyNpuWaves: wrap<[appid: string, launch: string | null, fgReflex?: boolean | null, fgCrtBeam?: boolean | null, fgHudAuto?: boolean | null, fgHudOffset?: number | null, fgHudDebug?: boolean | null, fgCrop4x3?: "auto" | "on" | "off" | null, fgHwPacing?: "auto" | "on" | "off" | null, compare?: number | null, acAutoSwitch?: boolean | null, srDeblock?: number | null, esportsBypass?: boolean | null], { launch_options: string | null; npu_extra: NpuExtraState }>("apply_npu_waves"),
   getSettings: wrap<[], UserSettings>("get_settings"),
   setLang: wrap<[code: LangPref], { lang: LangPref }>("set_lang"),
   setNpuPowerMode: wrap<[mode: NpuPowerMode, autoEco?: boolean | null], { npu_power_mode: NpuPowerMode; auto_eco_battery: boolean }>("set_npu_power_mode"),
@@ -1241,6 +1257,99 @@ function Content() {
     const r = await api.applyNpuFg(game.appid, fgOn, launch, mult ?? null, cap ?? null, quality ?? null, lowfpsGuard ?? null, targetFps ?? null, antiLag ?? null, overlay ?? null, latency ?? null);
     if (typeof r.launch_options === "string" && r.launch_options !== launch) await setLaunch(r.launch_options);
   });
+  const pickIntentPreset = (preset: "endurance" | "balanced" | "sharpest" | "streamboost") => run(async () => {
+    if (!game) return;
+    const launch = await launchOptions(game.appid);
+    const r = await api.applyIntentPreset(game.appid, preset, launch);
+    if (typeof r.launch_options === "string" && r.launch_options !== launch) await setLaunch(r.launch_options);
+    if (r.resolution) await setOverride(r.resolution);
+  });
+  const updateNpuWaves = (opts: {
+    fgReflex?: boolean; fgCrtBeam?: boolean; fgHudAuto?: boolean; fgHudOffset?: number;
+    fgHudDebug?: boolean; fgCrop4x3?: "auto" | "on" | "off"; fgHwPacing?: "auto" | "on" | "off";
+    compare?: number; acAutoSwitch?: boolean; srDeblock?: number; esportsBypass?: boolean;
+  }) => run(async () => {
+    if (!game) return;
+    const launch = await launchOptions(game.appid);
+    const r = await api.applyNpuWaves(
+      game.appid, launch,
+      opts.fgReflex ?? null, opts.fgCrtBeam ?? null,
+      opts.fgHudAuto ?? null, opts.fgHudOffset ?? null, opts.fgHudDebug ?? null,
+      opts.fgCrop4x3 ?? null, opts.fgHwPacing ?? null,
+      opts.compare ?? null, opts.acAutoSwitch ?? null,
+      opts.srDeblock ?? null, opts.esportsBypass ?? null,
+    );
+    if (typeof r.launch_options === "string" && r.launch_options !== launch) await setLaunch(r.launch_options);
+  });
+  const renderIntentBar = () => {
+    if (!nx) return null;
+    const curIntent = nx.intent_preset ?? "custom";
+    const pwr = gs?.power_state;
+    const pwrTag = pwr?.on_ac === true ? t("npu_extra.pwr.ac") : pwr?.on_ac === false ? t("npu_extra.pwr.bat") : null;
+    const presetRows = chunkPairs(["endurance", "balanced", "sharpest", "streamboost"] as const);
+    return (
+      <Focusable style={{ display: "flex", flexDirection: "column", gap: 4 }} flow-children="column">
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "1px 2px 0" }}>
+          <span style={SECTION_LABEL}>{t("npu_extra.intent.label")}</span>
+          {nx.streaming_app ? (
+            <span style={{ fontSize: 10.5, color: "#7dd3fc", fontWeight: 600 }}>
+              {t("npu_extra.intent.streamTag")} · {nx.streaming_app}
+            </span>
+          ) : pwrTag ? (
+            <span style={{ fontSize: 10.5, color: "#94a3b8" }}>{pwrTag}</span>
+          ) : null}
+        </div>
+        {presetRows.map((pair, rIdx) => (
+          <Focusable key={rIdx} style={{ display: "flex", gap: 4 }} flow-children="row">
+            {pair.map((pid) => {
+              const lit = curIntent === pid;
+              return (
+                <VelaBtn key={pid} variant="tile" active={lit} busy={busy}
+                  onClick={() => pickIntentPreset(pid)}
+                  style={{ flex: 1, padding: "6px 4px", textAlign: "center", fontSize: 11, fontWeight: lit ? 700 : 600, ...ELLIPSIS }}>
+                  {t(`npu_extra.intent.${pid}` as Key)}
+                </VelaBtn>
+              );
+            })}
+          </Focusable>
+        ))}
+        <VelaToggleRow
+          label={t("npu_extra.acAuto.label")}
+          description={t("npu_extra.acAuto.desc")}
+          checked={!!nx.ac_auto_switch}
+          busy={busy}
+          onChange={(v: boolean) => updateNpuWaves({ acAutoSwitch: v })}
+        />
+      </Focusable>
+    );
+  };
+  const renderCompareBar = () => {
+    if (!nx) return null;
+    const curCmp = nx.compare ?? 0;
+    const cmpSteps = [0, 25, 50, 75] as const;
+    return (
+      <Focusable style={{ display: "flex", flexDirection: "column", gap: 4 }} flow-children="column">
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "1px 2px 0" }}>
+          <span style={SECTION_LABEL}>{t("npu_extra.compare.label")}</span>
+          <span style={{ fontSize: 10.5, color: curCmp > 0 ? "#7dd3fc" : "#94a3b8" }}>
+            {curCmp > 0 ? `${curCmp}%` : t("npu_extra.sr.sharp.0")}
+          </span>
+        </div>
+        <Focusable style={{ display: "flex", gap: 4 }} flow-children="row">
+          {cmpSteps.map((pct) => {
+            const lit = curCmp === pct;
+            return (
+              <VelaBtn key={pct} variant="tile" active={lit} busy={busy}
+                onClick={() => !lit && updateNpuWaves({ compare: pct })}
+                style={{ flex: 1, padding: "6px 2px", textAlign: "center", fontSize: 11, fontWeight: lit ? 700 : 600 }}>
+                {pct === 0 ? t("npu_extra.sr.sharp.0") : `${pct}%`}
+              </VelaBtn>
+            );
+          })}
+        </Focusable>
+      </Focusable>
+    );
+  };
   const fixConflictTokens = (tokens: string[]) => run(async () => {
     if (!game || !tokens.length) return;
     const launch = await launchOptions(game.appid);
@@ -1467,6 +1576,9 @@ function Content() {
         if (fgNeedsRestart) {
           fgPillText = `FG ${multLabel} ↻`;
           fgPillTone = "amber";
+        } else if (nx.esports_bypass) {
+          fgPillText = `FG · ${t("npu_extra.fg.esportsBypassShort")}`;
+          fgPillTone = "muted";
         } else if (fgConflicts.length > 0) {
           fgPillText = `FG · ${t("ui.pill.conflict")}`;
           fgPillTone = "amber";
@@ -1624,6 +1736,7 @@ function Content() {
         })),
       ];
       const curSharp = typeof nx.sr_sharp === "number" ? nx.sr_sharp : 0;
+      const curDeblock = typeof nx.sr_deblock === "number" ? nx.sr_deblock : 0;
       const curEdgeAa = typeof nx.sr_edge_aa === "number" ? nx.sr_edge_aa : 2;
       const sharpLevels: readonly number[] = [0, 1, 2, 3];
       const curInRes: SrInResId = nx.sr_in_res ?? "auto";
@@ -1727,6 +1840,27 @@ function Content() {
               </Focusable>
             </Focusable>
           )}
+          {srModel !== "off" && (
+            <Focusable style={{ display: "flex", flexDirection: "column", gap: 4 }} flow-children="column">
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "1px 2px 0" }}>
+                <span style={SECTION_LABEL}>{t("npu_extra.sr.deblock")}</span>
+                <span style={{ fontSize: 10.5, color: "#94a3b8" }}>{t("npu_extra.sr.sharpLive")}</span>
+              </div>
+              <Focusable style={{ display: "flex", gap: 4 }} flow-children="row">
+                {sharpLevels.map((lvl) => {
+                  const lit = curDeblock === lvl;
+                  return (
+                    <VelaBtn key={lvl} variant="tile" active={lit} busy={busy}
+                      onClick={() => !lit && updateNpuWaves({ srDeblock: lvl })}
+                      style={{ flex: 1, padding: "6px 2px", textAlign: "center", fontSize: 11, fontWeight: lit ? 700 : 600 }}>
+                      {t(`npu_extra.sr.deblock.${lvl}` as Key)}
+                    </VelaBtn>
+                  );
+                })}
+              </Focusable>
+            </Focusable>
+          )}
+          {srModel !== "off" && renderCompareBar()}
           {busy ? (
             <div style={HINT_LINE}>{t("t.busy")}</div>
           ) : srNeedsRestart ? (
@@ -2127,6 +2261,7 @@ function Content() {
             )}
           </Focusable>
         )}
+        {renderIntentBar()}
         {renderUniversalSr(false)}
         {renderConflicts(launchWarnings)}
         {renderTargetOverride()}
@@ -2190,6 +2325,7 @@ function Content() {
     ];
     return (
       <Focusable style={{ display: "flex", flexDirection: "column", gap: 7 }} flow-children="column">
+        {renderIntentBar()}
         <VelaToggleRow
           label={t("npu_extra.fg.label")}
           description={fgDesc}
@@ -2351,6 +2487,15 @@ function Content() {
         )}
         {nx.fg && (
           <VelaToggleRow
+            label={t("npu_extra.fg.esportsBypass")}
+            description={t("npu_extra.fg.esportsBypassDesc")}
+            checked={!!nx.esports_bypass}
+            busy={busy}
+            onChange={(v: boolean) => updateNpuWaves({ esportsBypass: v })}
+          />
+        )}
+        {nx.fg && (
+          <VelaToggleRow
             label={t("npu_extra.fg.antiLag")}
             description={t("npu_extra.fg.antiLagDesc")}
             checked={curAntiLag}
@@ -2358,6 +2503,93 @@ function Content() {
             onChange={(v: boolean) => toggleNpuFg(true, curMult, curCap, curQual, nx.fg_lowfps_guard ?? true, curTargetFps, v, curOverlay)}
           />
         )}
+        {nx.fg && (
+          <VelaToggleRow
+            label={t("npu_extra.fg.reflex")}
+            description={t("npu_extra.fg.reflexDesc")}
+            checked={nx.fg_reflex ?? true}
+            busy={busy}
+            onChange={(v: boolean) => updateNpuWaves({ fgReflex: v })}
+          />
+        )}
+        {nx.fg && (
+          <VelaToggleRow
+            label={t("npu_extra.fg.crtBeam")}
+            description={t("npu_extra.fg.crtBeamDesc")}
+            checked={!!nx.fg_crt_beam}
+            busy={busy}
+            onChange={(v: boolean) => updateNpuWaves({ fgCrtBeam: v })}
+          />
+        )}
+        {nx.fg && (
+          <Focusable style={{ display: "flex", flexDirection: "column", gap: 4 }} flow-children="column">
+            <VelaToggleRow
+              label={t("npu_extra.fg.hudAuto")}
+              description={t("npu_extra.fg.hudAutoDesc")}
+              checked={!!nx.fg_hud_auto}
+              busy={busy}
+              onChange={(v: boolean) => updateNpuWaves({ fgHudAuto: v })}
+            />
+            {nx.fg_hud_auto && (
+              <>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "1px 2px 0" }}>
+                  <span style={SECTION_LABEL}>{t("npu_extra.fg.hudOffset")}</span>
+                  <span style={{ fontSize: 10.5, color: "#7dd3fc" }}>{nx.fg_hud_offset ?? 0}</span>
+                </div>
+                <Focusable style={{ display: "flex", gap: 3 }} flow-children="row">
+                  {([0, 1, 2, 3, 4] as const).map((off) => {
+                    const lit = (nx.fg_hud_offset ?? 0) === off;
+                    return (
+                      <VelaBtn key={off} variant="tile" active={lit} busy={busy}
+                        onClick={() => !lit && updateNpuWaves({ fgHudOffset: off })}
+                        style={{ flex: 1, padding: "5px 2px", textAlign: "center", fontSize: 11, fontWeight: lit ? 700 : 600 }}>
+                        {off}
+                      </VelaBtn>
+                    );
+                  })}
+                </Focusable>
+                <VelaToggleRow
+                  label={t("npu_extra.fg.hudDebug")}
+                  description={t("npu_extra.fg.hudDebugDesc")}
+                  checked={!!nx.fg_hud_debug}
+                  busy={busy}
+                  onChange={(v: boolean) => updateNpuWaves({ fgHudDebug: v })}
+                />
+              </>
+            )}
+          </Focusable>
+        )}
+        {nx.fg && (
+          <Focusable style={{ display: "flex", flexDirection: "column", gap: 4 }} flow-children="column">
+            <div style={SECTION_LABEL}>{t("npu_extra.fg.crop4x3")}</div>
+            <Focusable style={{ display: "flex", gap: 4 }} flow-children="row">
+              {(["auto", "on", "off"] as const).map((m) => {
+                const lit = (nx.fg_crop_4x3 ?? "auto") === m;
+                return (
+                  <VelaBtn key={m} variant="tile" active={lit} busy={busy}
+                    onClick={() => !lit && updateNpuWaves({ fgCrop4x3: m })}
+                    style={{ flex: 1, padding: "5px 3px", textAlign: "center", fontSize: 11, fontWeight: lit ? 700 : 600 }}>
+                    {t(`npu_extra.tri.${m}` as Key)}
+                  </VelaBtn>
+                );
+              })}
+            </Focusable>
+            <div style={SECTION_LABEL}>{t("npu_extra.fg.hwPacing")}</div>
+            <Focusable style={{ display: "flex", gap: 4 }} flow-children="row">
+              {(["auto", "on", "off"] as const).map((m) => {
+                const lit = (nx.fg_hw_pacing ?? "auto") === m;
+                return (
+                  <VelaBtn key={m} variant="tile" active={lit} busy={busy}
+                    onClick={() => !lit && updateNpuWaves({ fgHwPacing: m })}
+                    style={{ flex: 1, padding: "5px 3px", textAlign: "center", fontSize: 11, fontWeight: lit ? 700 : 600 }}>
+                    {t(`npu_extra.tri.${m}` as Key)}
+                  </VelaBtn>
+                );
+              })}
+            </Focusable>
+          </Focusable>
+        )}
+        {nx.fg && renderCompareBar()}
         {fgSteamCap && (
           <div style={AMBER_PILL}>
             {(nx.gs_refresh ?? 0) > (nx.gs_fps_limit ?? 0)

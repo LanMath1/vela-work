@@ -54,6 +54,12 @@ export type NpuExtraBrief = {
   fg_mult?: number | "auto";
   sr_ready?: boolean;
   fg_ready?: boolean;
+  fg_reflex?: boolean;
+  fg_crt_beam?: boolean;
+  fg_hud_auto?: boolean;
+  compare?: number;
+  ac_auto_switch?: boolean;
+  intent_preset?: string;
 };
 // the part of the game state the card reads
 export type StatusIn = {

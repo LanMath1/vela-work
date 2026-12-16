@@ -20,7 +20,7 @@
 
 layout(local_size_x = 16, local_size_y = 8) in;
 
-layout(constant_id = 0) const int kHdrPq        = 0; // 0=SDR (DCE uPqLut), 1=HDR10 512x2 1D PQ LUT
+layout(constant_id = 0) const int kHdrPq        = 0; // 0=SDR (DCE uPqLut), 1=HDR10 512x2 1D PQ LUT, 2=scRGB FP16 perceptual
 layout(constant_id = 1) const int kResampleMode = 0; // 0=directOrPadX, 1=exact15x, 2=exact20x, 3=CR5
 
 layout(set = 0, binding = 0) uniform mediump sampler2D uSrc;
@@ -56,6 +56,24 @@ f16vec3 unpackRgb10(uint p) {
     return f16vec3(float16_t(p & 1023u), float16_t((p >> 10u) & 1023u), float16_t((p >> 20u) & 1023u)) * float16_t(1.0 / 1023.0);
 }
 
+f16vec3 fetchSrc(ivec2 xy) {
+    f16vec3 c = f16vec3(texelFetch(uSrc, xy, 0).rgb);
+    if (kHdrPq == 2) {
+        vec3 p = clamp(vec3(c), vec3(0.0), vec3(65000.0));
+        c = f16vec3(sqrt(p / (vec3(1.0) + p)));
+    }
+    return c;
+}
+
+f16vec3 sampleSrc(vec2 uv) {
+    f16vec3 c = f16vec3(textureLod(uSrc, uv, 0.0).rgb);
+    if (kHdrPq == 2) {
+        vec3 p = clamp(vec3(c), vec3(0.0), vec3(65000.0));
+        c = f16vec3(sqrt(p / (vec3(1.0) + p)));
+    }
+    return c;
+}
+
 f16vec3 sampleCatmullRom5(vec2 uv, vec2 texSize, vec2 invSize) {
     vec2 pos = uv * texSize;
     vec2 tc1 = floor(pos - 0.5) + 0.5;
@@ -80,11 +98,11 @@ f16vec3 sampleCatmullRom5(vec2 uv, vec2 texSize, vec2 invSize) {
     float16_t s4 = w12.x * w3.y;
     float16_t invSum = float16_t(1.0) / max(w12.x + w12.y - s2, float16_t(1e-3));
 
-    f16vec3 c0 = f16vec3(textureLod(uSrc, vec2(tc12.x, tc0.y ), 0.0).rgb);
-    f16vec3 c1 = f16vec3(textureLod(uSrc, vec2(tc0.x,  tc12.y), 0.0).rgb);
-    f16vec3 c2 = f16vec3(textureLod(uSrc, vec2(tc12.x, tc12.y), 0.0).rgb);
-    f16vec3 c3 = f16vec3(textureLod(uSrc, vec2(tc3.x,  tc12.y), 0.0).rgb);
-    f16vec3 c4 = f16vec3(textureLod(uSrc, vec2(tc12.x, tc3.y ), 0.0).rgb);
+    f16vec3 c0 = sampleSrc(vec2(tc12.x, tc0.y ));
+    f16vec3 c1 = sampleSrc(vec2(tc0.x,  tc12.y));
+    f16vec3 c2 = sampleSrc(vec2(tc12.x, tc12.y));
+    f16vec3 c3 = sampleSrc(vec2(tc3.x,  tc12.y));
+    f16vec3 c4 = sampleSrc(vec2(tc12.x, tc3.y ));
 
     f16vec3 cMin = min(min(min(c0, c1), min(c3, c4)), c2);
     f16vec3 cMax = max(max(max(c0, c1), max(c3, c4)), c2);
@@ -110,16 +128,16 @@ void invBilin15Pair(f16vec3 jm1, f16vec3 j0, f16vec3 j1, f16vec3 j2, f16vec3 j3,
 // Unrolled H-fetch: batches all 8 texelFetches into 1-2 SY stalls while packing 4 pixels into 1 uvec4 (4 regs vs 6)!
 uvec4 fetchHRow15P(int sy, int sx0, int maxSrcX, int maxSrcY) {
     int cy = clamp(sy, 0, maxSrcY);
-    f16vec3 t0 = f16vec3(texelFetch(uSrc, ivec2(clamp(sx0 - 1, 0, maxSrcX), cy), 0).rgb);
-    f16vec3 t1 = f16vec3(texelFetch(uSrc, ivec2(clamp(sx0 + 0, 0, maxSrcX), cy), 0).rgb);
-    f16vec3 t2 = f16vec3(texelFetch(uSrc, ivec2(clamp(sx0 + 1, 0, maxSrcX), cy), 0).rgb);
-    f16vec3 t3 = f16vec3(texelFetch(uSrc, ivec2(clamp(sx0 + 2, 0, maxSrcX), cy), 0).rgb);
-    f16vec3 t4 = f16vec3(texelFetch(uSrc, ivec2(clamp(sx0 + 3, 0, maxSrcX), cy), 0).rgb);
+    f16vec3 t0 = fetchSrc(ivec2(clamp(sx0 - 1, 0, maxSrcX), cy));
+    f16vec3 t1 = fetchSrc(ivec2(clamp(sx0 + 0, 0, maxSrcX), cy));
+    f16vec3 t2 = fetchSrc(ivec2(clamp(sx0 + 1, 0, maxSrcX), cy));
+    f16vec3 t3 = fetchSrc(ivec2(clamp(sx0 + 2, 0, maxSrcX), cy));
+    f16vec3 t4 = fetchSrc(ivec2(clamp(sx0 + 3, 0, maxSrcX), cy));
     f16vec3 c0, c1, c2, c3;
     invBilin15Pair(t0, t1, t2, t3, t4, c0, c1);
-    f16vec3 t5 = f16vec3(texelFetch(uSrc, ivec2(clamp(sx0 + 4, 0, maxSrcX), cy), 0).rgb);
-    f16vec3 t6 = f16vec3(texelFetch(uSrc, ivec2(clamp(sx0 + 5, 0, maxSrcX), cy), 0).rgb);
-    f16vec3 t7 = f16vec3(texelFetch(uSrc, ivec2(clamp(sx0 + 6, 0, maxSrcX), cy), 0).rgb);
+    f16vec3 t5 = fetchSrc(ivec2(clamp(sx0 + 4, 0, maxSrcX), cy));
+    f16vec3 t6 = fetchSrc(ivec2(clamp(sx0 + 5, 0, maxSrcX), cy));
+    f16vec3 t7 = fetchSrc(ivec2(clamp(sx0 + 6, 0, maxSrcX), cy));
     invBilin15Pair(t3, t4, t5, t6, t7, c2, c3);
     return uvec4(packRgb10(c0), packRgb10(c1), packRgb10(c2), packRgb10(c3));
 }
@@ -139,19 +157,19 @@ f16vec3 invBilin20One(f16vec3 jm1, f16vec3 j0, f16vec3 j1, f16vec3 j2) {
 
 uvec4 fetchHRow20P(int sy, int sx0, int maxSrcX, int maxSrcY) {
     int cy = clamp(sy, 0, maxSrcY);
-    f16vec3 t0 = f16vec3(texelFetch(uSrc, ivec2(clamp(sx0 - 1, 0, maxSrcX), cy), 0).rgb);
-    f16vec3 t1 = f16vec3(texelFetch(uSrc, ivec2(clamp(sx0 + 0, 0, maxSrcX), cy), 0).rgb);
-    f16vec3 t2 = f16vec3(texelFetch(uSrc, ivec2(clamp(sx0 + 1, 0, maxSrcX), cy), 0).rgb);
-    f16vec3 t3 = f16vec3(texelFetch(uSrc, ivec2(clamp(sx0 + 2, 0, maxSrcX), cy), 0).rgb);
+    f16vec3 t0 = fetchSrc(ivec2(clamp(sx0 - 1, 0, maxSrcX), cy));
+    f16vec3 t1 = fetchSrc(ivec2(clamp(sx0 + 0, 0, maxSrcX), cy));
+    f16vec3 t2 = fetchSrc(ivec2(clamp(sx0 + 1, 0, maxSrcX), cy));
+    f16vec3 t3 = fetchSrc(ivec2(clamp(sx0 + 2, 0, maxSrcX), cy));
     uint p0 = packRgb10(invBilin20One(t0, t1, t2, t3));
-    f16vec3 t4 = f16vec3(texelFetch(uSrc, ivec2(clamp(sx0 + 3, 0, maxSrcX), cy), 0).rgb);
-    f16vec3 t5 = f16vec3(texelFetch(uSrc, ivec2(clamp(sx0 + 4, 0, maxSrcX), cy), 0).rgb);
+    f16vec3 t4 = fetchSrc(ivec2(clamp(sx0 + 3, 0, maxSrcX), cy));
+    f16vec3 t5 = fetchSrc(ivec2(clamp(sx0 + 4, 0, maxSrcX), cy));
     uint p1 = packRgb10(invBilin20One(t2, t3, t4, t5));
-    f16vec3 t6 = f16vec3(texelFetch(uSrc, ivec2(clamp(sx0 + 5, 0, maxSrcX), cy), 0).rgb);
-    f16vec3 t7 = f16vec3(texelFetch(uSrc, ivec2(clamp(sx0 + 6, 0, maxSrcX), cy), 0).rgb);
+    f16vec3 t6 = fetchSrc(ivec2(clamp(sx0 + 5, 0, maxSrcX), cy));
+    f16vec3 t7 = fetchSrc(ivec2(clamp(sx0 + 6, 0, maxSrcX), cy));
     uint p2 = packRgb10(invBilin20One(t4, t5, t6, t7));
-    f16vec3 t8 = f16vec3(texelFetch(uSrc, ivec2(clamp(sx0 + 7, 0, maxSrcX), cy), 0).rgb);
-    f16vec3 t9 = f16vec3(texelFetch(uSrc, ivec2(clamp(sx0 + 8, 0, maxSrcX), cy), 0).rgb);
+    f16vec3 t8 = fetchSrc(ivec2(clamp(sx0 + 7, 0, maxSrcX), cy));
+    f16vec3 t9 = fetchSrc(ivec2(clamp(sx0 + 8, 0, maxSrcX), cy));
     uint p3 = packRgb10(invBilin20One(t6, t7, t8, t9));
     return uvec4(p0, p1, p2, p3);
 }
@@ -164,14 +182,14 @@ uvec3 pack4Packed(uint p0, uint p1, uint p2, uint p3) {
 }
 
 uint encodeOne(f16vec3 c, bool doHdrPq, int lumaMode, inout float16_t qAcc) {
-    if (kHdrPq != 0 && doHdrPq) c = pqLutLookup(c, 0.25);
+    if (kHdrPq == 1 && doHdrPq) c = pqLutLookup(c, 0.25);
     if (lumaMode != 0) qAcc += dot(c, kLuma);
     return packUnorm4x8(vec4(vec3(c), 1.0));
 }
 
 uvec3 encodeRow(f16vec3 c0, f16vec3 c1, f16vec3 c2, f16vec3 c3, bool doHdrPq, int lumaMode,
                 inout float16_t qLeft, inout float16_t qRight) {
-    if (kHdrPq != 0 && doHdrPq) {
+    if (kHdrPq == 1 && doHdrPq) {
         c0 = pqLutLookup(c0, 0.25);
         c1 = pqLutLookup(c1, 0.25);
         c2 = pqLutLookup(c2, 0.25);
@@ -283,10 +301,10 @@ void main() {
         uvec3 r0, r1, r2, r3;
         for (int dy = 0; dy < 4; dy++) {
             int cy = min(y0 + dy, maxSrcY);
-            f16vec3 c0 = f16vec3(texelFetch(uSrc, ivec2(min(x0 + 0, maxSrcX), cy), 0).rgb);
-            f16vec3 c1 = f16vec3(texelFetch(uSrc, ivec2(min(x0 + 1, maxSrcX), cy), 0).rgb);
-            f16vec3 c2 = f16vec3(texelFetch(uSrc, ivec2(min(x0 + 2, maxSrcX), cy), 0).rgb);
-            f16vec3 c3 = f16vec3(texelFetch(uSrc, ivec2(min(x0 + 3, maxSrcX), cy), 0).rgb);
+            f16vec3 c0 = fetchSrc(ivec2(min(x0 + 0, maxSrcX), cy));
+            f16vec3 c1 = fetchSrc(ivec2(min(x0 + 1, maxSrcX), cy));
+            f16vec3 c2 = fetchSrc(ivec2(min(x0 + 2, maxSrcX), cy));
+            f16vec3 c3 = fetchSrc(ivec2(min(x0 + 3, maxSrcX), cy));
             if (dy == 0) {
                 r0 = encodeRow(c0, c1, c2, c3, doHdrPq, lumaMode, qSum00, qSum10);
             } else if (dy == 1) {
@@ -318,11 +336,11 @@ void main() {
                 vec2 uvc = vec2((float(x0 + dx) + 0.5) * invSize.x, uvY);
                 f16vec3 col;
                 if (doDownFootprint) {
-                    f16vec3 cC = f16vec3(textureLod(uSrc, uvc, 0.0).rgb);
-                    f16vec3 cA = f16vec3(textureLod(uSrc, clamp(uvc + vec2(-fpOff.x, -fpOff.y), 0.5 * invSrcSize, 1.0 - 0.5 * invSrcSize), 0.0).rgb);
-                    f16vec3 cB = f16vec3(textureLod(uSrc, clamp(uvc + vec2( fpOff.x, -fpOff.y), 0.5 * invSrcSize, 1.0 - 0.5 * invSrcSize), 0.0).rgb);
-                    f16vec3 cD = f16vec3(textureLod(uSrc, clamp(uvc + vec2(-fpOff.x,  fpOff.y), 0.5 * invSrcSize, 1.0 - 0.5 * invSrcSize), 0.0).rgb);
-                    f16vec3 cE = f16vec3(textureLod(uSrc, clamp(uvc + vec2( fpOff.x,  fpOff.y), 0.5 * invSrcSize, 1.0 - 0.5 * invSrcSize), 0.0).rgb);
+                    f16vec3 cC = sampleSrc(uvc);
+                    f16vec3 cA = sampleSrc(clamp(uvc + vec2(-fpOff.x, -fpOff.y), 0.5 * invSrcSize, 1.0 - 0.5 * invSrcSize));
+                    f16vec3 cB = sampleSrc(clamp(uvc + vec2( fpOff.x, -fpOff.y), 0.5 * invSrcSize, 1.0 - 0.5 * invSrcSize));
+                    f16vec3 cD = sampleSrc(clamp(uvc + vec2(-fpOff.x,  fpOff.y), 0.5 * invSrcSize, 1.0 - 0.5 * invSrcSize));
+                    f16vec3 cE = sampleSrc(clamp(uvc + vec2( fpOff.x,  fpOff.y), 0.5 * invSrcSize, 1.0 - 0.5 * invSrcSize));
                     f16vec3 cAvg = (cA + cB + cD + cE) * float16_t(0.25);
                     float16_t lRange = abs(dot(cC - cAvg, kLuma));
                     float16_t crispW = clamp((lRange - float16_t(0.18)) * float16_t(3.5), float16_t(0.0), float16_t(0.65));
