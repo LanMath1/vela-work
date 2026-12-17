@@ -2,20 +2,18 @@
 
 ## 0.30.0 (2026-12-17)
 
-- **Big Frame Generation quality upgrade for 30 to 60 FPS gameplay:**
-  - Removed the wavy "rippled glass" distortion on moving backgrounds during fast camera turns and pans (noticeable in fast 3D action games like *Bright Memory: Infinite* and *Ghostrunner*).
-  - Stopped thin court, ice, and ground lines from breaking up or shimmering while moving across the scene (such as in *Tape to Tape*).
-  - Cut down halos, double-vision, and jelly-like smearing around moving characters, vehicles, and first-person hands or weapons.
-- **Crisp HUD, text, and crosshairs in any game:**
-  - Improved automatic HUD and text protection so quest text, crosshairs, minimaps, compasses, clocks, and icons stay sharp and readable while the camera moves, even in games without built-in upscalers.
+- **Major Frame Generation quality upgrade (30 to 60 FPS):**
+  - Cleaner, more natural moving backgrounds during fast camera turns and pans, eliminating wavy distortion and background shimmer.
+  - Much less ghosting, double-vision, and smearing around fast-moving characters, weapons, and fine scene details.
+- **Sharper HUD, text, and crosshairs in any game:**
+  - Improved automatic HUD protection so on-screen text, crosshairs, minimaps, and icons stay sharp and readable while the camera moves, even in games without built-in upscalers.
 - **Cleaner Universal Upscaling and StreamBoost:**
-  - Improved fine detail preservation and compression cleanup in Universal Upscaling and StreamBoost, giving clearer textures and smoother dark gradients in streamed games.
-- **Fixed frozen menu background after loading into a level:**
-  - Fixed a bug in built-in FSR 4 games (such as *Bright Memory: Infinite*) where loading from the main menu into gameplay could leave the menu background frozen behind the live HUD.
-- **Cleaner 3-tab menu with independent profiles:**
-  - Split **Upscale** and **FrameGen** into separate tabs with their own one-tap profiles (**Off**, **Light**, **Balanced**, **Quality**, **StreamBoost**, **Battery**, **Sharpest**, and **Custom**), so you can freely combine any upscaler with any Frame Generation preset.
-  - Moved all manual settings inside **Custom** and removed extra summary boxes so both main tabs fit cleanly on handheld screens with no scrolling.
-  - Moved per-game **Auto: AC / Battery** switching into **FrameGen -> Custom -> Advanced** and renamed the manual Frame Generation switch to **Vela FG** across all 11 languages.
+  - Improved detail preservation and compression cleanup for sharper textures and cleaner gradients in games and streams.
+- **Fixed frozen menu screen on level loads:**
+  - Fixed an issue where some games with built-in FSR 4 could keep a frozen menu background behind the live HUD after loading into gameplay.
+- **Redesigned 3-tab menu with independent profiles:**
+  - Split **Upscale** and **FrameGen** into separate tabs with independent one-tap profiles (**Off**, **Light**, **Balanced**, **Quality**, **StreamBoost**, **Battery**, **Sharpest**, and **Custom**).
+  - Tucked manual fine-tuning inside **Custom**, removed extra clutter so both main tabs fit cleanly without scrolling, moved per-game **Auto: AC / Battery** into **FrameGen -> Custom -> Advanced**, and renamed the manual toggle to **Vela FG** across all 11 languages.
 - *Uses NPU Package 42 (no NPU reinstall needed if you already have Package 42; Package 41 also continues to work). Available via the in-panel NPU updater or `install-vela-npu.sh`.*
 
 ## 0.29.0 (2026-12-16)
