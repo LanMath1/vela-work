@@ -70,6 +70,34 @@ float16_t computeUiProtect(float16_t lc, float16_t lt, float16_t lb, float16_t l
            smoothsteph(float16_t(0.28), float16_t(0.60), lRange);
 }
 
+f16vec3 rgbToYCoCg(f16vec3 c) {
+    float16_t co = c.r - c.b;
+    float16_t t  = c.b + float16_t(0.5) * co;
+    float16_t cg = c.g - t;
+    float16_t y  = t + float16_t(0.5) * cg;
+    return f16vec3(y, co, cg);
+}
+
+f16vec3 yCoCgToRgb(f16vec3 ycc) {
+    float16_t t = ycc.x - float16_t(0.5) * ycc.z;
+    float16_t g = ycc.z + t;
+    float16_t b = t - float16_t(0.5) * ycc.y;
+    float16_t r = b + ycc.y;
+    return clamp(f16vec3(r, g, b), f16vec3(0.0), f16vec3(1.0));
+}
+
+float16_t chromaAffinity(float16_t lNb, float16_t lCtr, f16vec2 yzNb, f16vec2 yzCtr) {
+    float16_t dl = lNb - lCtr;
+    float16_t w = float16_t(1.0) / (float16_t(1.0) + float16_t(480.0) * dl * dl);
+    // Isoluminant opposing-hue guard: do not bleed saturated red<->blue/green boundaries across flat-luma pixels
+    float16_t satNb  = abs(yzNb.x)  + abs(yzNb.y);
+    float16_t satCtr = abs(yzCtr.x) + abs(yzCtr.y);
+    if (abs(dl) < float16_t(0.02) && satNb > float16_t(0.28) && satCtr > float16_t(0.28) && dot(yzNb, yzCtr) < float16_t(-0.02)) {
+        w = float16_t(0.0);
+    }
+    return w;
+}
+
 void main() {
     ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
     if (gid.x >= pc.inW || gid.y >= pc.inH) return;
@@ -145,6 +173,31 @@ void main() {
     f16vec3 bilat = (col * wCenter + cN * wN + cS * wS + cW * wW + cE * wE) / wSum;
     float16_t mosqBlend = ((strIdx == 1) ? float16_t(0.28) : ((strIdx == 2) ? float16_t(0.40) : float16_t(0.52))) * flatAllow;
     col = mix(col, bilat, mosqBlend);
+
+    // 2.5 Directional luma-guided 4:2:0 -> 4:4:4 chroma restoration (snaps blurred chroma perpendicular to crisp luma edge)
+    if (!isSc) {
+        float16_t lEdgeX = max(abs(lW - lC), abs(lE - lC));
+        float16_t lEdgeY = max(abs(lN - lC), abs(lS - lC));
+        float16_t lEdge = max(lEdgeX, lEdgeY);
+        if (lEdge > float16_t(0.04)) {
+            f16vec3 yccC = rgbToYCoCg(col);
+            f16vec3 nbA = (lEdgeX >= lEdgeY) ? cW : cN;
+            f16vec3 nbB = (lEdgeX >= lEdgeY) ? cE : cS;
+            float16_t lA = (lEdgeX >= lEdgeY) ? lW : lN;
+            float16_t lB = (lEdgeX >= lEdgeY) ? lE : lS;
+            f16vec2 yzA = rgbToYCoCg(nbA).yz;
+            f16vec2 yzB = rgbToYCoCg(nbB).yz;
+            float16_t awA = chromaAffinity(lA, lC, yzA, yccC.yz);
+            float16_t awB = chromaAffinity(lB, lC, yzB, yccC.yz);
+            float16_t awCtr = float16_t(0.25);
+            f16vec2 cocgAvg = (yccC.yz * awCtr + yzA * awA + yzB * awB) / max(awCtr + awA + awB, float16_t(1e-4));
+            float16_t chromaSnapW = smoothsteph(float16_t(0.04), float16_t(0.14), lEdge)
+                                  * (float16_t(0.65) + float16_t(0.15) * float16_t(strIdx - 1))
+                                  * (float16_t(1.0) - uiProtect * float16_t(0.85));
+            yccC.yz = mix(yccC.yz, cocgAvg, chromaSnapW);
+            col = yCoCgToRgb(yccC);
+        }
+    }
 
     // 3. Dark-scene & smooth-gradient 4-tap radial debanding + temporal IGN dither
     float parityBias = parity ? 5.588238 : 0.0;

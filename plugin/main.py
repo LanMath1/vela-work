@@ -1214,26 +1214,26 @@ class Plugin:
     async def launch_fix(self, appid, launch_options):
         return await self._run(self._launch_fix_seen, str(appid), launch_options)
 
-    def _apply_model(self, appid, model, launch_options, resolution):
+    def _apply_model(self, appid, model, launch_options, resolution, _from_preset=False):
         """0.8.20: in an overlay setup the modules edit the kit's own options instead of Steam's (_kit_out)."""
         if launch_options is None:
             raise RuntimeError(sgsr3.NOT_READ)
         mode = self._kit_mode(appid, model, launch_options)
         if mode is None:
-            res = self._apply_model_opts(appid, model, launch_options, resolution)
+            res = self._apply_model_opts(appid, model, launch_options, resolution, _from_preset=_from_preset)
             if isinstance(res.get("launch_options"), str):
                 self._launch_seen = {**getattr(self, "_launch_seen", {}), appid: res["launch_options"]}
             return res
         # the kit's options are what is edited, but the API check and Universal NPU SR cleanup operate on the PLAYER's
         # real Steam launch options (VELA-2WACV2: never run nx.apply on kit_options!).
-        res = self._apply_model_opts(appid, model, self.s3.kit_options(appid), resolution, mode, steam_options=launch_options)
+        res = self._apply_model_opts(appid, model, self.s3.kit_options(appid), resolution, mode, steam_options=launch_options, _from_preset=_from_preset)
         steam_out = res.pop("steam_options", launch_options)
         res["launch_options"] = self._kit_out(appid, steam_out, res["launch_options"], mode)
         if isinstance(res.get("launch_options"), str):
             self._launch_seen = {**getattr(self, "_launch_seen", {}), appid: res["launch_options"]}
         return res
 
-    def _apply_model_opts(self, appid, model, launch_options, resolution, mode=None, steam_options=None):
+    def _apply_model_opts(self, appid, model, launch_options, resolution, mode=None, steam_options=None, _from_preset=False):
         """The model picked by hand: fsr4, fsr3, dittosr, sgsr2 or "off". The first pick puts the files in (resolution =
         Steam's override as it is, for the undo); a change in a game that is on is live (model=) plus the NPU layer in
         the launch options. FSR 4 gets the NPU when it is ready (picking it again keeps the choice);
@@ -1262,6 +1262,13 @@ class Plugin:
                     steam_out = nx.clean_orphaned_sr(steam_out)
                 else:
                     res["launch_options"] = nx.clean_orphaned_sr(res["launch_options"])
+            if not _from_preset and nx is not None:
+                nx_cur = nx.read(appid) or {}
+                if (nx_cur.get("sr", "off") != "off" or nx_cur.get("fg")) and nx_cur.get("sr_preset") != "custom":
+                    if has_steam:
+                        steam_out = nx.apply(appid, steam_out, sr_preset="custom")
+                    else:
+                        res["launch_options"] = nx.apply(appid, res["launch_options"], sr_preset="custom")
             out = {"launch_options": res["launch_options"], "resolution": res.get("resolution"), "model": "off"}
             if has_steam:
                 out["steam_options"] = steam_out
@@ -1323,6 +1330,13 @@ class Plugin:
             override = "Default"
             if appid in gameutil.running_appids():
                 self._win_restart.add(appid)
+        if not _from_preset and nx is not None:
+            nx_cur = nx.read(appid) or {}
+            if (nx_cur.get("sr", "off") != "off" or nx_cur.get("fg")) and nx_cur.get("sr_preset") != "custom":
+                if has_steam:
+                    steam_out = nx.apply(appid, steam_out, sr_preset="custom")
+                else:
+                    launch = nx.apply(appid, launch, sr_preset="custom")
         adv = getattr(self, "advisor", None)
         if adv is not None:
             adv.clear_streak(appid)
@@ -1575,7 +1589,7 @@ class Plugin:
             None if latency is None else str(latency),
         )
 
-    def _apply_intent_preset(self, appid, preset, launch_options):
+    def _apply_intent_preset(self, appid, preset, launch_options, resolution=None):
         if launch_options is None:
             raise RuntimeError(sgsr3.NOT_READ)
         nx = getattr(self, "npu_extra", None)
@@ -1584,7 +1598,36 @@ class Plugin:
         scan = self.s3.scan(appid)
         if scan.get("anticheat"):
             raise RuntimeError(f"anti-cheat in the game ({', '.join(scan['anticheat'])}), Vela is not enabled")
-        new_launch = nx.apply_intent_preset(appid, launch_options, preset)
+        key = str(preset or "").strip().lower()
+        s3 = self.s3.status(appid)
+        if getattr(self, "npu", None):
+            s3["npu"] = self.npu.status(appid)
+        ag = self.ag.status(appid, scan, appid in gameutil.running_appids())
+        v = self._check(appid, scan, s3, ag, launch_options)
+        is_builtin = v["kind"] in presets.KINDS
+        m_res = None
+        if key == "off":
+            if s3.get("installed"):
+                off_m = self._apply_model(appid, "off", launch_options, None, _from_preset=True)
+                launch_options = off_m["launch_options"]
+                m_res = off_m.get("resolution")
+            new_launch = nx.apply_intent_preset(appid, launch_options, "off")
+        elif key == "custom":
+            new_launch = nx.apply_intent_preset(appid, launch_options, "custom")
+        elif is_builtin and key != "streamboost":
+            offered = dict(self._models(v["kind"], s3, bool(v.get("vulkan")), appid))
+            want_m = "fsr4" if key == "sharpest" else "fsr4fast"
+            chosen = want_m if offered.get(want_m) else "auto"
+            on_m = self._apply_model(appid, chosen, launch_options, resolution, _from_preset=True)
+            launch_options = on_m["launch_options"]
+            m_res = on_m.get("resolution")
+            new_launch = nx.apply_intent_preset(appid, launch_options, key, builtin_upscaler=True)
+        else:
+            if s3.get("installed"):
+                off_m = self._apply_model(appid, "off", launch_options, None, _from_preset=True)
+                launch_options = off_m["launch_options"]
+                m_res = off_m.get("resolution")
+            new_launch = nx.apply_intent_preset(appid, launch_options, key, builtin_upscaler=False)
         if isinstance(new_launch, str):
             self._launch_seen = {**getattr(self, "_launch_seen", {}), appid: new_launch}
         running = appid in gameutil.running_appids()
@@ -1593,14 +1636,108 @@ class Plugin:
         s3_on = bool(self.s3.status(appid).get("installed"))
         ag_on = bool(self.ag.status(appid, scan).get("installed"))
         self._sync_gamescope(appid, s3_on, ag_on or st["sr"] != "off")
-        resolution = None if s3_on else npu_extra.steam_resolution_for(st["sr"], st.get("sr_res", "auto"))
+        resolution_out = None if s3_on else npu_extra.steam_resolution_for(st["sr"], st.get("sr_res", "auto"))
+        if resolution_out is None and m_res is not None:
+            resolution_out = m_res
         adv = getattr(self, "advisor", None)
         if adv is not None:
             adv.clear_streak(appid)
-        return {"launch_options": new_launch, "npu_extra": st, "resolution": resolution}
+        return {"launch_options": new_launch, "npu_extra": st, "resolution": resolution_out}
 
-    async def apply_intent_preset(self, appid, preset, launch_options):
-        return await self._run(self._apply_intent_preset, str(appid), str(preset), launch_options)
+    async def apply_intent_preset(self, appid, preset, launch_options, resolution=None):
+        return await self._run(self._apply_intent_preset, str(appid), str(preset), launch_options, resolution)
+
+    def _apply_sr_preset(self, appid, preset, launch_options, resolution=None):
+        if launch_options is None:
+            raise RuntimeError(sgsr3.NOT_READ)
+        nx = getattr(self, "npu_extra", None)
+        if nx is None:
+            raise RuntimeError("npu_extra is not initialized")
+        key = str(preset or "").strip().lower()
+        scan = self.s3.scan(appid)
+        if key not in ("off", "custom") and scan.get("anticheat"):
+            raise RuntimeError(f"anti-cheat in the game ({', '.join(scan['anticheat'])}), Vela is not enabled")
+        s3 = self.s3.status(appid)
+        if getattr(self, "npu", None):
+            s3["npu"] = self.npu.status(appid)
+        ag = self.ag.status(appid, scan, appid in gameutil.running_appids())
+        v = self._check(appid, scan, s3, ag, launch_options)
+        is_builtin = v["kind"] in presets.KINDS
+        m_res = None
+        if key == "off":
+            if s3.get("installed"):
+                off_m = self._apply_model(appid, "off", launch_options, None, _from_preset=True)
+                launch_options = off_m["launch_options"]
+                m_res = off_m.get("resolution")
+            new_launch = nx.apply_sr_preset(appid, launch_options, "off")
+        elif key == "custom":
+            new_launch = nx.apply_sr_preset(appid, launch_options, "custom")
+        elif is_builtin and key != "streamboost":
+            offered = dict(self._models(v["kind"], s3, bool(v.get("vulkan")), appid))
+            want_m = "fsr4" if key == "sharpest" else "fsr4fast"
+            chosen = want_m if offered.get(want_m) else "auto"
+            if hasattr(self, "live") and hasattr(self.live, "set"):
+                self.live.set(appid, {"fastgrid": None, "npuexact": None})
+            on_m = self._apply_model(appid, chosen, launch_options, resolution, _from_preset=True)
+            launch_options = on_m["launch_options"]
+            m_res = on_m.get("resolution")
+            new_launch = nx.apply_sr_preset(appid, launch_options, key, builtin_upscaler=True)
+        else:
+            if s3.get("installed"):
+                off_m = self._apply_model(appid, "off", launch_options, None, _from_preset=True)
+                launch_options = off_m["launch_options"]
+                m_res = off_m.get("resolution")
+            new_launch = nx.apply_sr_preset(appid, launch_options, key, builtin_upscaler=False)
+        if isinstance(new_launch, str):
+            self._launch_seen = {**getattr(self, "_launch_seen", {}), appid: new_launch}
+        running = appid in gameutil.running_appids()
+        st = nx.status(appid, running=running, launch_options=new_launch,
+                       app_name=scan.get("name"), install_dir=scan.get("install_dir"))
+        s3_on = bool(self.s3.status(appid).get("installed"))
+        ag_on = bool(self.ag.status(appid, scan).get("installed"))
+        self._sync_gamescope(appid, s3_on, ag_on or st["sr"] != "off")
+        resolution_out = None if s3_on else npu_extra.steam_resolution_for(st["sr"], st.get("sr_res", "auto"))
+        if resolution_out is None and m_res is not None:
+            resolution_out = m_res
+        adv = getattr(self, "advisor", None)
+        if adv is not None:
+            adv.clear_streak(appid)
+        return {"launch_options": new_launch, "npu_extra": st, "resolution": resolution_out}
+
+    async def apply_sr_preset(self, appid, preset, launch_options, resolution=None):
+        return await self._run(self._apply_sr_preset, str(appid), str(preset), launch_options, resolution)
+
+    def _apply_fg_preset(self, appid, preset, launch_options):
+        if launch_options is None:
+            raise RuntimeError(sgsr3.NOT_READ)
+        nx = getattr(self, "npu_extra", None)
+        if nx is None:
+            raise RuntimeError("npu_extra is not initialized")
+        key = str(preset or "").strip().lower()
+        scan = self.s3.scan(appid)
+        if key not in ("off", "custom") and scan.get("anticheat"):
+            raise RuntimeError(f"anti-cheat in the game ({', '.join(scan['anticheat'])}), Vela is not enabled")
+        new_launch = nx.apply_fg_preset(appid, launch_options, key)
+        if isinstance(new_launch, str):
+            self._launch_seen = {**getattr(self, "_launch_seen", {}), appid: new_launch}
+        running = appid in gameutil.running_appids()
+        st = nx.status(appid, running=running, launch_options=new_launch,
+                       app_name=scan.get("name"), install_dir=scan.get("install_dir"))
+        if key != "custom" and scan.get("engine") == "Unreal":
+            try:
+                self.lat.set(appid, bool(st["fg"]), "off", scan, running=running)
+            except Exception as e:
+                decky.logger.info(f"npu_extra: auto low-latency Engine.ini skipped for {appid}: {e}")
+        s3_on = bool(self.s3.status(appid).get("installed"))
+        ag_on = bool(self.ag.status(appid, scan).get("installed"))
+        self._sync_gamescope(appid, s3_on, ag_on or st["sr"] != "off")
+        adv = getattr(self, "advisor", None)
+        if adv is not None:
+            adv.clear_streak(appid)
+        return {"launch_options": new_launch, "npu_extra": st}
+
+    async def apply_fg_preset(self, appid, preset, launch_options):
+        return await self._run(self._apply_fg_preset, str(appid), str(preset), launch_options)
 
     async def apply_npu_waves(self, appid, launch_options, fg_reflex=None, fg_crt_beam=None,
                               fg_hud_auto=None, fg_hud_offset=None, fg_hud_debug=None,

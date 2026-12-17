@@ -62,6 +62,16 @@ float16_t unpackLuma(uint p) {
     return float16_t((p >> 24u) & 255u) * float16_t(1.0 / 255.0);
 }
 
+float16_t toSigLuma(float16_t x) {
+    float16_t s = float16_t(2.0) * clamp(x, float16_t(0.0), float16_t(1.0)) - float16_t(1.0);
+    return s / max(float16_t(1.25) - abs(s), float16_t(0.25));
+}
+
+float16_t fromSigLuma(float16_t y) {
+    float16_t s = (float16_t(1.25) * y) / (float16_t(1.0) + abs(y));
+    return clamp(float16_t(0.5) + float16_t(0.5) * s, float16_t(0.0), float16_t(1.0));
+}
+
 f16vec3 applyRcas(f16vec3 e, f16vec3 b, f16vec3 d, f16vec3 f, f16vec3 h,
                   float16_t le, float16_t lb, float16_t ld, float16_t lf, float16_t lh,
                   float16_t lb2, float16_t ld2, float16_t lf2, float16_t lh2,
@@ -107,8 +117,12 @@ f16vec3 applyRcas(f16vec3 e, f16vec3 b, f16vec3 d, f16vec3 f, f16vec3 h,
     float16_t contrastGate = smoothsteph(float16_t(0.022), float16_t(0.065), lRange);
     lobe *= ((isThin1 || isThin2 || isThinDiag) ? thinMul : normMul) * contrastGate * (float16_t(1.0) - uiProtect * float16_t(0.75));
 
-    float16_t lSharp = (lobe * (lb + ld + lf + lh) + le) / max(float16_t(4.0) * lobe + float16_t(1.0), float16_t(1e-3));
-    lSharp = clamp(lSharp, mn, mx);
+    float16_t se  = toSigLuma(le);
+    float16_t sNb = toSigLuma(lb) + toSigLuma(ld) + toSigLuma(lf) + toSigLuma(lh);
+    float16_t sSharp = (lobe * sNb + se) / max(float16_t(4.0) * lobe + float16_t(1.0), float16_t(1e-3));
+    float16_t lSharp = clamp(fromSigLuma(sSharp), mn, mx);
+    float16_t arStrength = smoothsteph(float16_t(0.22), float16_t(0.55), lRange) * float16_t(0.72);
+    lSharp = mix(lSharp, clamp(lSharp, mn4, mx4), arStrength);
 
     f16vec3 mnRGB = min(min(min(b, d), min(f, h)), e);
     f16vec3 mxRGB = max(max(max(b, d), max(f, h)), e);

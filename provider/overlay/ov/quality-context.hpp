@@ -1279,6 +1279,19 @@ public:
         }
         for (auto view : frame.views) vkDestroyImageView(device,view,nullptr);
         frame.views.clear();
+        if (main_constants.reset != 0 || !initialized) {
+            for (auto& kv : view_cache) frame.views.push_back(kv.second.view);
+            view_cache.clear();
+        } else {
+            for (auto vit = view_cache.begin(); vit != view_cache.end(); ) {
+                if (profile_serial > vit->second.last_serial + frames.size()) {
+                    frame.views.push_back(vit->second.view);
+                    vit = view_cache.erase(vit);
+                } else {
+                    ++vit;
+                }
+            }
+        }
         const uint32_t profile_base=uint32_t(next_frame)*profile_query_count;
         const uint32_t vprof_base = uint32_t(next_frame) * 16u;
         const bool vp_det = (vela_prof_pool != VK_NULL_HANDLE && vela_prof_mode == 1);

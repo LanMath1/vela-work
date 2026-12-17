@@ -1,0 +1,1318 @@
+#version 450
+// V10 GlobalPan Pass 1: 480x270 Edge Voter Gather (mode=0) + Global & 2x2 Quadrant Pan Estimator (mode=1)
+// THREAD128-ready (local_size_x = 128), <= 7 KB shared memory, zero atomics in mode=0, zero spills.
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform mediump sampler2D uImg0;
+layout(set = 0, binding = 1) uniform mediump sampler2D uImg1;
+layout(set = 0, binding = 2, std430) readonly buffer S1OutBuf {
+    uvec2 data[];
+} uS1;
+layout(set = 0, binding = 3, std430) buffer PanBuf {
+    vec2 vGlobal;
+    vec2 vQuad00;
+    vec2 vQuad01;
+    vec2 vQuad10;
+    vec2 vQuad11;
+    float panConf;
+    float gLoss;
+    float zLoss;
+    uint voterCnt;
+    uint voters[8040];
+    vec2 vTile[24]; // 6x4 fine fast-pan grid (offset 32216..32408 <= 32768 B)
+    vec4 h0;        // 32408..32423: (h00, h01, h02, h10) NDC [-1,1]^2 homography
+    vec4 h1;        // 32424..32439: (h11, h12, h20, h21), h22 = 1.0
+    float homConf;  // 32440..32443: [0..1] homography confidence
+    float homLoss;  // 32444..32447: voter photometric loss of H
+} uPan;
+
+layout(push_constant) uniform PC {
+    int mode; // 0: gather 120x67 4x4 max-salience voters; 1: single-WG reduction + refinement
+    int s1W;
+    int s1H;
+    int flags;
+} pc;
+
+shared float sSal[8][16];        // 512 B (mode 0)
+shared uint sVoters[512];        // 2048 B (mode 1)
+shared uint sL0W[512];           // 2048 B (mode 1)
+shared uint sCand[384];          // 1536 B (mode 1: packed FP16x2 candidates)
+shared float sRedVal[128];       // 512 B
+shared uint sRedIdx[128];        // 512 B
+shared float sQSum[4];           // 16 B
+shared uint sQCnt[4];            // 16 B
+shared float sSampledQSum[4];    // 16 B
+shared float sZLossQ[4];         // 16 B
+shared vec2 sInitVec[5];         // 40 B
+shared uint sScanCnt;            // 4 B
+shared vec2 sCurV;               // 8 B
+shared float sCurLoss;           // 4 B
+
+float mid4f(float a, float b, float c, float d) {
+    float t;
+    t = min(a, b); b = max(a, b); a = t;
+    t = min(c, d); d = max(c, d); c = t;
+    return 0.5 * (max(a, c) + min(b, d));
+}
+
+float reduceSum128(uint lid, float v) {
+    sRedVal[lid] = v;
+    barrier();
+    for (uint s = 64u; s > 0u; s >>= 1u) {
+        if (lid < s) sRedVal[lid] += sRedVal[lid + s];
+        barrier();
+    }
+    return sRedVal[0];
+}
+
+void reduceMin128(uint lid, float val, uint idx, out float outVal, out uint outIdx) {
+    sRedVal[lid] = val;
+    sRedIdx[lid] = idx;
+    barrier();
+    for (uint s = 64u; s > 0u; s >>= 1u) {
+        if (lid < s) {
+            if (sRedVal[lid + s] < sRedVal[lid]) {
+                sRedVal[lid] = sRedVal[lid + s];
+                sRedIdx[lid] = sRedIdx[lid + s];
+            }
+        }
+        barrier();
+    }
+    outVal = sRedVal[0];
+    outIdx = sRedIdx[0];
+}
+
+uint triIdx6(int r, int c) {
+    uint rr = uint(min(r, c));
+    uint cc = uint(max(r, c));
+    return ((rr * (11u - rr)) >> 1u) + cc;
+}
+
+vec2 evalCamDeltaUv(vec2 uv, vec4 hA, vec4 hB) {
+    if (hB.z > 0.5) {
+        float xn = 2.0 * uv.x - 1.0;
+        float yn = (2.0 * uv.y - 1.0) * 0.5625;
+        float dxIso = hA.x + hA.z * (xn * xn) + hA.w * (xn * yn) - hB.x * yn + hB.y * xn;
+        float dyIso = hA.y + hA.z * (xn * yn) + hA.w * (yn * yn) + hB.x * xn + hB.y * yn;
+        return vec2(0.5 * dxIso, (8.0 / 9.0) * dyIso);
+    }
+    float xn = 2.0 * uv.x - 1.0;
+    float yn = 2.0 * uv.y - 1.0;
+    return vec2((hA.x * xn + hA.y * yn + hA.z) * (1.0 / 480.0),
+                (hA.w * xn + hB.x * yn + hB.y) * (1.0 / 270.0));
+}
+
+void addU(uint idx, float val) {
+    sCand[idx] = floatBitsToUint(uintBitsToFloat(sCand[idx]) + val);
+}
+
+float evalVoterSad(uint nTV, vec2 cand, vec2 inv4) {
+    float errSum = 0.0;
+    float wSum = 0.0;
+    for (uint k = 0u; k < nTV; k++) {
+        uint v = sCand[96u + k];
+        vec2 uv = (vec2(float(v & 511u), float((v >> 9u) & 511u)) + 0.5) * inv4;
+        float w = float(v >> 20u) * (1.0 / 4095.0);
+        vec2 u1 = uv + cand * inv4;
+        bool oob = (u1.x < 0.0 || u1.x > 1.0 || u1.y < 0.0 || u1.y > 1.0);
+        vec3 c0k = vec3(uintBitsToFloat(sCand[112u + k * 3u]),
+                        uintBitsToFloat(sCand[112u + k * 3u + 1u]),
+                        uintBitsToFloat(sCand[112u + k * 3u + 2u]));
+        vec3 c1k = textureLod(uImg1, clamp(u1, vec2(0.0), vec2(1.0)), 0.0).rgb;
+        float e = (abs(c0k.r - c1k.r) + 0.85 * (abs(c0k.g - c1k.g) + abs(c0k.b - c1k.b))) + (oob ? 0.12 : 0.0);
+        errSum += min(e, 0.15) * w;
+        wSum += w;
+    }
+    return (errSum / max(wSum, 1e-4)) + 0.00005 * length(cand);
+}
+
+float evalTileSad16(vec2 uv_t, vec2 cand, vec2 inv4) {
+    vec2 u1c = uv_t + cand * inv4;
+    if (u1c.x < (10.0 / 480.0) || u1c.x > (469.0 / 480.0) ||
+        u1c.y < (10.0 / 270.0) || u1c.y > (259.0 / 270.0)) {
+        return 0.5;
+    }
+    float sad = 0.00005 * length(cand);
+    for (uint k = 0u; k < 16u; k++) {
+        vec2 off = vec2(float(k & 3u) * 6.0 - 9.0, float(k >> 2u) * 6.0 - 9.0) * inv4;
+        vec3 c0k = vec3(uintBitsToFloat(sCand[96u + k * 3u]),
+                        uintBitsToFloat(sCand[96u + k * 3u + 1u]),
+                        uintBitsToFloat(sCand[96u + k * 3u + 2u]));
+        vec3 c1k = textureLod(uImg1, clamp(u1c + off, vec2(0.0), vec2(1.0)), 0.0).rgb;
+        sad += (abs(c0k.r - c1k.r) + 0.85 * (abs(c0k.g - c1k.g) + abs(c0k.b - c1k.b))) * (1.0 / 16.0);
+    }
+    return sad;
+}
+
+void main() {
+    uint lid = gl_LocalInvocationIndex;
+
+    // ------------------------------------------------------------------
+    // Mode 0: 480x270 -> 120x67 4x4 block max-salience moving-edge voters
+    // ------------------------------------------------------------------
+    if (pc.mode == 0) {
+        uint blkInWg = lid >> 4u;
+        uint sub = lid & 15u;
+        uint blkIdx = gl_WorkGroupID.x * 8u + blkInWg;
+        float sal = 0.0;
+        uint by = 0u;
+        uint bx = 0u;
+        if (blkIdx < 8040u) {
+            by = blkIdx / 120u;
+            bx = blkIdx - by * 120u;
+            if (bx >= 5u && bx < 115u && by >= 4u && by < 63u) {
+                ivec2 p = ivec2(int(bx * 4u + (sub & 3u)), int(by * 4u + (sub >> 2u)));
+                vec3 c0c = texelFetch(uImg0, p, 0).rgb;
+                vec3 c1c = texelFetch(uImg1, p, 0).rgb;
+                vec3 c0L = texelFetch(uImg0, ivec2(max(p.x - 1, 0), p.y), 0).rgb;
+                vec3 c0R = texelFetch(uImg0, ivec2(min(p.x + 1, 479), p.y), 0).rgb;
+                vec3 c0U = texelFetch(uImg0, ivec2(p.x, max(p.y - 1, 0)), 0).rgb;
+                vec3 c0D = texelFetch(uImg0, ivec2(p.x, min(p.y + 1, 269)), 0).rgb;
+                float gradY = max(abs(c0R.r - c0L.r), abs(c0D.r - c0U.r));
+                float gradC = max(abs(c0R.g - c0L.g) + abs(c0R.b - c0L.b),
+                                  abs(c0D.g - c0U.g) + abs(c0D.b - c0U.b));
+                float grad480 = max(gradY, 0.85 * gradC);
+                float diff480 = max(abs(c0c.r - c1c.r), 0.85 * (abs(c0c.g - c1c.g) + abs(c0c.b - c1c.b)));
+                sal = clamp((grad480 - 0.008) / 0.025, 0.0, 1.0) * clamp((diff480 - 0.008) / 0.020, 0.0, 1.0);
+            }
+        }
+        sSal[blkInWg][sub] = sal;
+        barrier();
+
+        if (sub == 0u && blkIdx < 8040u) {
+            float bestS = 0.05;
+            uint bestK = 16u;
+            for (uint k = 0u; k < 16u; k++) {
+                float s = sSal[blkInWg][k];
+                if (s > bestS) {
+                    bestS = s;
+                    bestK = k;
+                }
+            }
+            uint packed = 0u;
+            if (bestK < 16u) {
+                uint ix = bx * 4u + (bestK & 3u);
+                uint iy = by * 4u + (bestK >> 2u);
+                uint q = (by >= 33u ? 2u : 0u) + (bx >= 60u ? 1u : 0u);
+                uint w12 = uint(clamp(bestS * 4095.0 + 0.5, 1.0, 4095.0));
+                packed = ix | (iy << 9u) | (q << 18u) | (w12 << 20u);
+            }
+            uPan.voters[blkIdx] = packed;
+        }
+        return;
+    }
+
+    // ------------------------------------------------------------------
+    // Mode 1: Single-WG Global + 2x2 Quadrant Pan Estimator
+    // ------------------------------------------------------------------
+    float locQSum[4] = float[4](0.0, 0.0, 0.0, 0.0);
+    uint locQCnt[4] = uint[4](0u, 0u, 0u, 0u);
+    for (uint idx = lid; idx < 8040u; idx += 128u) {
+        uint v = uPan.voters[idx];
+        if (v != 0u) {
+            uint q = (v >> 18u) & 3u;
+            float w = float(v >> 20u) * (1.0 / 4095.0);
+            locQSum[q] += w;
+            locQCnt[q] += 1u;
+        }
+    }
+    for (uint q = 0u; q < 4u; q++) {
+        float s = reduceSum128(lid, locQSum[q]);
+        sRedIdx[lid] = locQCnt[q];
+        barrier();
+        for (uint st = 64u; st > 0u; st >>= 1u) {
+            if (lid < st) sRedIdx[lid] += sRedIdx[lid + st];
+            barrier();
+        }
+        if (lid == 0u) {
+            sQSum[q] = s;
+            sQCnt[q] = sRedIdx[0];
+        }
+        barrier();
+    }
+
+    float wSumG = sQSum[0] + sQSum[1] + sQSum[2] + sQSum[3];
+    uint totalActive = sQCnt[0] + sQCnt[1] + sQCnt[2] + sQCnt[3];
+    if (wSumG < 25.0 || totalActive == 0u) {
+        if (lid == 0u) {
+            uPan.vGlobal = vec2(0.0);
+            uPan.vQuad00 = vec2(0.0);
+            uPan.vQuad01 = vec2(0.0);
+            uPan.vQuad10 = vec2(0.0);
+            uPan.vQuad11 = vec2(0.0);
+            uPan.panConf = 0.0;
+            uPan.gLoss = 0.0;
+            uPan.zLoss = 0.0;
+            uPan.voterCnt = totalActive;
+            for (uint t = 0u; t < 24u; t++) {
+                uPan.vTile[t] = vec2(0.0);
+            }
+            uPan.h0 = vec4(0.0);
+            uPan.h1 = vec4(0.0);
+            uPan.homConf = 0.0;
+            uPan.homLoss = 0.0;
+        }
+        return;
+    }
+
+    // 1) Compact up to 512 uniformly strided voters into shared memory
+    if (lid == 0u) sScanCnt = 0u;
+    barrier();
+    uint stride = max(1u, (totalActive + 511u) / 512u);
+    for (uint idx = lid; idx < 8040u; idx += 128u) {
+        uint v = uPan.voters[idx];
+        if (v != 0u) {
+            uint rank = atomicAdd(sScanCnt, 1u);
+            if ((rank % stride) == 0u) {
+                uint slot = rank / stride;
+                if (slot < 512u) sVoters[slot] = v;
+            }
+        }
+    }
+    barrier();
+    uint nVoters = min(512u, (sScanCnt + stride - 1u) / stride);
+
+    // 2) Pre-fetch l0 and compute zero-motion baseline zLoss (global + per-quadrant)
+    float locSampSum[4] = float[4](0.0, 0.0, 0.0, 0.0);
+    float locZLoss[4] = float[4](0.0, 0.0, 0.0, 0.0);
+    const vec2 inv4 = vec2(1.0 / 480.0, 1.0 / 270.0);
+    for (uint i = lid; i < nVoters; i += 128u) {
+        uint v = sVoters[i];
+        float ix = float(v & 511u);
+        float iy = float((v >> 9u) & 511u);
+        uint q = (v >> 18u) & 3u;
+        float w = float(v >> 20u) * (1.0 / 4095.0);
+        vec2 uv = (vec2(ix, iy) + 0.5) * inv4;
+        float l0 = float(textureLod(uImg0, uv, 0.0).r);
+        float l1 = float(textureLod(uImg1, uv, 0.0).r);
+        sL0W[i] = packHalf2x16(vec2(l0, w));
+        locSampSum[q] += w;
+        locZLoss[q] += min(abs(l0 - l1), 0.04) * w;
+    }
+    for (uint q = 0u; q < 4u; q++) {
+        float ss = reduceSum128(lid, locSampSum[q]);
+        float zl = reduceSum128(lid, locZLoss[q]);
+        if (lid == 0u) {
+            sSampledQSum[q] = ss;
+            sZLossQ[q] = zl;
+        }
+        barrier();
+    }
+    float wSumSampled = sSampledQSum[0] + sSampledQSum[1] + sSampledQSum[2] + sSampledQSum[3];
+    float zLossG = (sZLossQ[0] + sZLossQ[1] + sZLossQ[2] + sZLossQ[3]) / max(wSumSampled, 1e-4);
+
+    // 3) Build candidate list: 99 inner ([-5..5]x[-4..4] step 1) + 162 outer ([-16..16]x[-10..10] step 2)
+    //    + 70 wide fast-pan ([-44..44] step 4 x [-8..8] step 4, |dx|>16) + 15 RIFE s1 medians (f1-f0, -2*f0, +2*f1) = 346
+    if (lid < 99u) {
+        int iy = int(lid) / 11;
+        int ix = int(lid) - iy * 11;
+        sCand[lid] = packHalf2x16(vec2(float(ix - 5), float(iy - 4)));
+    }
+    if (lid == 0u) {
+        uint ci = 99u;
+        for (int dy = -10; dy <= 10; dy += 2) {
+            for (int dx = -16; dx <= 16; dx += 2) {
+                if (abs(dx) > 5 || abs(dy) > 4) {
+                    sCand[ci++] = packHalf2x16(vec2(float(dx), float(dy)));
+                }
+            }
+        }
+        const int fastDx[14] = int[14](-54, -48, -42, -36, -30, -24, -20, 20, 24, 30, 36, 42, 48, 54);
+        for (int dy = -12; dy <= 12; dy += 6) {
+            for (int k = 0; k < 14; k++) {
+                sCand[ci++] = packHalf2x16(vec2(float(fastDx[k]), float(dy)));
+            }
+        }
+    }
+    // 15 RIFE s1 medians (3 modes x 5 regions: 4 quadrants + 1 global), 16 samples per prior (threads 0..79)
+    // Reuse sRedVal[0..79] & sRedIdx[0..79] sequentially for each mode!
+    int s1W = max(pc.s1W, 1);
+    int s1H = max(pc.s1H, 1);
+    for (uint pMode = 0u; pMode < 3u; pMode++) {
+        if (lid < 80u) {
+            uint pId = lid >> 4u;
+            uint k = lid & 15u;
+            int x0 = 0, x1 = s1W, y0 = 0, y1 = s1H;
+            if (pId < 4u) {
+                int qx = int(pId & 1u);
+                int qy = int(pId >> 1u);
+                x0 = (qx == 0) ? 0 : (s1W / 2);
+                x1 = (qx == 0) ? (s1W / 2) : s1W;
+                y0 = (qy == 0) ? 0 : (s1H / 2);
+                y1 = (qy == 0) ? (s1H / 2) : s1H;
+            }
+            int cx = clamp(x0 + ((x1 - x0) * (2 * int(k & 3u) + 1)) / 8, 0, s1W - 1);
+            int cy = clamp(y0 + ((y1 - y0) * (2 * int(k >> 2u) + 1)) / 8, 0, s1H - 1);
+            uvec2 raw = uS1.data[cy * s1W + cx];
+            vec2 f0 = unpackHalf2x16(raw.x);
+            vec2 f1 = unpackHalf2x16(raw.y);
+            if (any(isnan(f0)) || any(isinf(f0))) f0 = vec2(0.0);
+            if (any(isnan(f1)) || any(isinf(f1))) f1 = vec2(0.0);
+            vec2 rawV = (pMode == 0u) ? (f1 - f0) : ((pMode == 1u) ? (-2.0 * f0) : (2.0 * f1));
+            vec2 v480 = rawV * vec2(480.0 / float(s1W), 270.0 / float(s1H));
+            sRedVal[lid] = v480.x;
+            sRedIdx[lid] = floatBitsToUint(v480.y);
+        }
+        barrier();
+        if (lid < 5u) {
+            uint base = lid * 16u;
+            float rx[4], ry[4];
+            for (uint r = 0u; r < 4u; r++) {
+                uint o = base + r * 4u;
+                rx[r] = mid4f(sRedVal[o], sRedVal[o + 1u], sRedVal[o + 2u], sRedVal[o + 3u]);
+                ry[r] = mid4f(uintBitsToFloat(sRedIdx[o]), uintBitsToFloat(sRedIdx[o + 1u]),
+                              uintBitsToFloat(sRedIdx[o + 2u]), uintBitsToFloat(sRedIdx[o + 3u]));
+            }
+            vec2 med = vec2(mid4f(rx[0], rx[1], rx[2], rx[3]), mid4f(ry[0], ry[1], ry[2], ry[3]));
+            sCand[331u + pMode * 5u + lid] = packHalf2x16(clamp(med, vec2(-48.0), vec2(48.0)));
+        }
+        barrier();
+    }
+
+    // 4) Candidate evaluation (346 candidates across 128 threads, 3 passes max)
+    float myBest[5] = float[5](1e9, 1e9, 1e9, 1e9, 1e9);
+    uint myBestIdx[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+    for (uint pass = 0u; pass < 3u; pass++) {
+        uint cIdx = pass * 128u + lid;
+        if (cIdx < 346u) {
+            vec2 cand = unpackHalf2x16(sCand[cIdx]);
+            vec2 offUv = cand * inv4;
+            float lq[4] = float[4](0.0, 0.0, 0.0, 0.0);
+            for (uint i = 0u; i < nVoters; i++) {
+                uint v = sVoters[i];
+                vec2 uv = (vec2(float(v & 511u), float((v >> 9u) & 511u)) + 0.5) * inv4;
+                uint q = (v >> 18u) & 3u;
+                vec2 l0w = unpackHalf2x16(sL0W[i]);
+                vec2 u1 = uv + offUv;
+                bool oob = (u1.x < 0.0 || u1.x > 1.0 || u1.y < 0.0 || u1.y > 1.0);
+                float l1 = float(textureLod(uImg1, clamp(u1, vec2(0.0), vec2(1.0)), 0.0).r);
+                float e = min(abs(l0w.x - l1), 0.04) + (oob ? 0.04 : 0.0);
+                lq[q] += e * l0w.y;
+            }
+            float vPen = min(0.00015 * length(cand), 0.0018);
+            float gs = (lq[0] + lq[1] + lq[2] + lq[3]) / max(wSumSampled, 1e-4) + vPen;
+            if (gs < myBest[0]) { myBest[0] = gs; myBestIdx[0] = cIdx; }
+            for (uint q = 0u; q < 4u; q++) {
+                if (sSampledQSum[q] > 0.0) {
+                    float qs = lq[q] / sSampledQSum[q] + vPen;
+                    if (qs < myBest[1u + q]) { myBest[1u + q] = qs; myBestIdx[1u + q] = cIdx; }
+                }
+            }
+        }
+    }
+
+    for (uint k = 0u; k < 5u; k++) {
+        float bv;
+        uint bi;
+        reduceMin128(lid, myBest[k], myBestIdx[k], bv, bi);
+        if (lid == 0u) sInitVec[k] = unpackHalf2x16(sCand[bi]);
+        barrier();
+    }
+
+    // 5) 2-stage 3x3 refinement (step = 0.5, then 0.25 px) for Global and each valid Quadrant
+    const vec2 offs9[9] = vec2[9](
+        vec2(-1.0, -1.0), vec2(0.0, -1.0), vec2(1.0, -1.0),
+        vec2(-1.0,  0.0), vec2(0.0,  0.0), vec2(1.0,  0.0),
+        vec2(-1.0,  1.0), vec2(0.0,  1.0), vec2(1.0,  1.0)
+    );
+
+    // Global refine (4 stages on wide fast pan > 15 texels, else 2 stages)
+    if (lid == 0u) sCurV = sInitVec[0];
+    barrier();
+    const float kSteps[4] = float[4](2.0, 1.0, 0.5, 0.25);
+    int gStStart = (length(sCurV) > 15.0) ? 0 : 2;
+    for (int st = gStStart; st < 4; st++) {
+        float stepPx = kSteps[st];
+        vec2 vBase = sCurV;
+        float loc9[9] = float[9](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        for (uint i = lid; i < nVoters; i += 128u) {
+            uint v = sVoters[i];
+            vec2 uv = (vec2(float(v & 511u), float((v >> 9u) & 511u)) + 0.5) * inv4;
+            vec2 l0w = unpackHalf2x16(sL0W[i]);
+            for (int k = 0; k < 9; k++) {
+                vec2 u1 = clamp(uv + (vBase + offs9[k] * stepPx) * inv4, vec2(0.0), vec2(1.0));
+                float l1 = float(textureLod(uImg1, u1, 0.0).r);
+                loc9[k] += min(abs(l0w.x - l1), 0.04) * l0w.y;
+            }
+        }
+        float bestS = 1e9;
+        int bestK = 4;
+        for (int k = 0; k < 9; k++) {
+            float tot = reduceSum128(lid, loc9[k]) / max(wSumSampled, 1e-4);
+            if (tot < bestS) { bestS = tot; bestK = k; }
+        }
+        if (lid == 0u) {
+            sCurV = vBase + offs9[bestK] * stepPx;
+            sCurLoss = bestS;
+        }
+        barrier();
+    }
+
+    vec2 gV = sCurV;
+    float gLoss = sCurLoss;
+    float relDrop = (zLossG - gLoss) / max(zLossG, 1e-4);
+    float panConf = (gLoss < zLossG * 0.82)
+        ? clamp(max((zLossG - gLoss) / 0.008, (relDrop - 0.18) / 0.14), 0.0, 1.0)
+        : 0.0;
+    vec2 gUv = gV * inv4;
+
+    if (lid == 0u) {
+        uPan.vGlobal = gUv;
+        uPan.panConf = panConf;
+        uPan.gLoss = gLoss;
+        uPan.zLoss = zLossG;
+        uPan.voterCnt = totalActive;
+    }
+
+    // 4 Quadrant refinements (each skips voters outside its quadrant; fallback to gUv if qw <= 40 or qLoss >= 0.85 * zQ)
+    vec2 qOut[4] = vec2[4](gUv, gUv, gUv, gUv);
+    for (uint q = 0u; q < 4u; q++) {
+        if (sQSum[q] > 40.0 && sSampledQSum[q] > 0.0) {
+            if (lid == 0u) sCurV = sInitVec[1u + q];
+            barrier();
+            int qStStart = (length(sCurV) > 15.0) ? 0 : 2;
+            for (int st = qStStart; st < 4; st++) {
+                float stepPx = kSteps[st];
+                vec2 vBase = sCurV;
+                float loc9[9] = float[9](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+                for (uint i = lid; i < nVoters; i += 128u) {
+                    uint v = sVoters[i];
+                    if (((v >> 18u) & 3u) != q) continue;
+                    vec2 uv = (vec2(float(v & 511u), float((v >> 9u) & 511u)) + 0.5) * inv4;
+                    vec2 l0w = unpackHalf2x16(sL0W[i]);
+                    for (int k = 0; k < 9; k++) {
+                        vec2 u1 = clamp(uv + (vBase + offs9[k] * stepPx) * inv4, vec2(0.0), vec2(1.0));
+                        float l1 = float(textureLod(uImg1, u1, 0.0).r);
+                        loc9[k] += min(abs(l0w.x - l1), 0.04) * l0w.y;
+                    }
+                }
+                float bestS = 1e9;
+                int bestK = 4;
+                for (int k = 0; k < 9; k++) {
+                    float tot = reduceSum128(lid, loc9[k]) / max(sSampledQSum[q], 1e-4);
+                    if (tot < bestS) { bestS = tot; bestK = k; }
+                }
+                if (lid == 0u) {
+                    sCurV = vBase + offs9[bestK] * stepPx;
+                    sCurLoss = bestS;
+                }
+                barrier();
+            }
+            float zq = sZLossQ[q] / max(sSampledQSum[q], 1e-4);
+            bool qCoherent = (length(gV) <= 12.0) || ((dot(sCurV, gV) > 0.65 * dot(gV, gV)) && (length(sCurV - gV) < max(20.0, 0.55 * length(gV))));
+            if (sCurLoss < zq * 0.85 && qCoherent) {
+                qOut[q] = sCurV * inv4;
+            }
+        }
+    }
+
+    if (lid == 0u) {
+        uPan.vQuad00 = qOut[0];
+        uPan.vQuad01 = qOut[1];
+        uPan.vQuad10 = qOut[2];
+        uPan.vQuad11 = qOut[3];
+    }
+    barrier();
+
+    if (lid < 24u) {
+        uint ty = lid / 6u;
+        uint tx = lid - ty * 6u;
+        vec2 qf = vec2((float(tx) + 0.5) / 6.0, (float(ty) + 0.5) / 4.0);
+        uPan.vTile[lid] = mix(mix(qOut[0], qOut[1], qf.x), mix(qOut[2], qOut[3], qf.x), qf.y);
+    }
+
+    // ------------------------------------------------------------------
+    // 6) 24-Tile Salience-Centered 16-Tap Block-Match + 6-DOF Pinhole / Affine IRLS
+    // Reuses dead sCand[0..383] (zero extra LDS bytes, zero private arrays!).
+    // ------------------------------------------------------------------
+    for (uint t = 0u; t < 24u; t++) {
+        uint ty = t / 6u;
+        uint tx = t - ty * 6u;
+        uint bx0 = 6u + tx * 18u;
+        uint by0 = 5u + ty * 14u;
+        float tCx = float(bx0 * 4u + 36u);
+        float tCy = float(by0 * 4u + 28u);
+
+        float myNeg = 1e9;
+        uint myCoord = 0u;
+        for (uint s = lid; s < 252u; s += 128u) {
+            uint bly = s / 18u;
+            uint blx = s - bly * 18u;
+            uint v = uPan.voters[(by0 + bly) * 120u + (bx0 + blx)];
+            if (v != 0u) {
+                uint ixU = v & 511u;
+                uint iyU = (v >> 9u) & 511u;
+                float w12 = float(v >> 20u);
+                float ns = -(w12 - 0.05 * length(vec2(float(ixU) - tCx, float(iyU) - tCy)));
+                if (ns < myNeg) {
+                    myNeg = ns;
+                    myCoord = ixU | (iyU << 16u);
+                }
+            }
+        }
+        float bestNeg;
+        uint bestCoordIdx;
+        reduceMin128(lid, myNeg, lid, bestNeg, bestCoordIdx);
+        if (lid == bestCoordIdx) {
+            sCand[t] = (bestNeg < 0.0) ? myCoord : 0u;
+        }
+        barrier();
+
+        if (bestNeg >= 0.0) {
+            if (lid == 0u) {
+                sCand[72u + t] = floatBitsToUint(0.0);
+            }
+            barrier();
+            continue;
+        }
+
+        uint cPk = sCand[t];
+        vec2 uv_t = (vec2(float(cPk & 65535u), float(cPk >> 16u)) + 0.5) * inv4;
+        if (lid < 16u) {
+            vec2 off = vec2(float(lid & 3u) * 6.0 - 9.0, float(lid >> 2u) * 6.0 - 9.0) * inv4;
+            vec3 c0t = textureLod(uImg0, clamp(uv_t + off, vec2(0.0), vec2(1.0)), 0.0).rgb;
+            sCand[96u + lid * 3u]      = floatBitsToUint(c0t.r);
+            sCand[96u + lid * 3u + 1u] = floatBitsToUint(c0t.g);
+            sCand[96u + lid * 3u + 2u] = floatBitsToUint(c0t.b);
+        }
+        barrier();
+
+        if (lid == 0u) {
+            float zSad0 = evalTileSad16(uv_t, vec2(0.0), inv4);
+            sCand[144u] = floatBitsToUint(zSad0);
+            sCurV = vec2(0.0);
+            sCurLoss = zSad0;
+        }
+        barrier();
+
+        float zSadT = uintBitsToFloat(sCand[144u]);
+        if (zSadT < 0.014) {
+            if (lid == 0u) {
+                sCand[72u + t] = floatBitsToUint(0.0);
+            }
+            barrier();
+            continue;
+        }
+
+        float bestLocalS = 1e9;
+        vec2 bestLocalV = vec2(0.0);
+        for (uint pass = 0u; pass < 2u; pass++) {
+            uint cIdx = pass * 128u + lid;
+            vec2 cand = vec2(0.0);
+            if (cIdx < 147u) {
+                uint iy = cIdx / 21u;
+                uint ix = cIdx - iy * 21u;
+                cand = vec2((float(ix) - 10.0) * 7.0, (float(iy) - 3.0) * 7.0);
+            } else if (cIdx < 238u) {
+                uint g = cIdx - 147u;
+                uint iy = g / 13u;
+                uint ix = g - iy * 13u;
+                cand = vec2((float(ix) - 6.0) * 2.0, (float(iy) - 3.0) * 3.0);
+            } else if (cIdx < 255u) {
+                uint g = cIdx - 238u;
+                uint iy = g / 6u;
+                uint ix = g - iy * 6u;
+                float dxE = (ix < 3u) ? (-91.0 + float(ix) * 7.0) : (77.0 + float(ix - 3u) * 7.0);
+                cand = vec2(dxE, (float(iy) - 1.0) * 14.0);
+            } else {
+                cand = gV;
+            }
+            float s16 = evalTileSad16(uv_t, cand, inv4);
+            if (s16 < bestLocalS) {
+                bestLocalS = s16;
+                bestLocalV = cand;
+            }
+        }
+        float bestVal;
+        uint bestIdx;
+        reduceMin128(lid, bestLocalS, lid, bestVal, bestIdx);
+        if (lid == bestIdx && bestVal < sCurLoss) {
+            sCurV = bestLocalV;
+            sCurLoss = bestVal;
+        }
+        barrier();
+
+        const float kTileSteps[3] = float[3](3.0, 1.0, 0.35);
+        for (int st = 0; st < 3; st++) {
+            if (lid < 9u) {
+                vec2 cTry = sCurV + offs9[lid] * kTileSteps[st];
+                sRedVal[lid] = evalTileSad16(uv_t, cTry, inv4);
+            }
+            barrier();
+            if (lid == 0u) {
+                float bS = sCurLoss;
+                int bK = 4;
+                for (int k = 0; k < 9; k++) {
+                    if (sRedVal[k] < bS) {
+                        bS = sRedVal[k];
+                        bK = k;
+                    }
+                }
+                sCurV = sCurV + offs9[bK] * kTileSteps[st];
+                sCurLoss = bS;
+            }
+            barrier();
+        }
+
+        if (lid == 0u) {
+            float imp = zSadT - sCurLoss;
+            bool validT = (sCurLoss < zSadT * 0.78) && (sCurLoss < 0.16) && (imp > 0.008) && (length(sCurV) > 0.35);
+            sCand[24u + 2u * t] = floatBitsToUint(sCurV.x);
+            sCand[24u + 2u * t + 1u] = floatBitsToUint(sCurV.y);
+            sCand[72u + t] = floatBitsToUint(validT ? imp : 0.0);
+        }
+        barrier();
+    }
+
+    if (lid == 0u) {
+        uint validCnt = 0u;
+        for (uint t = 0u; t < 24u; t++) {
+            if (uintBitsToFloat(sCand[72u + t]) > 0.0) validCnt++;
+        }
+        for (uint k = 0u; k < 8u; k++) sCand[240u + k] = floatBitsToUint(0.0);
+        sCand[248u] = 0u;
+        sCand[249u] = floatBitsToUint(99.0);
+        sCand[250u] = validCnt;
+        sCand[251u] = floatBitsToUint(0.0);
+        sCand[252u] = 0u;
+
+        if (validCnt >= 6u) {
+            float bestCScore = -1.0;
+            float mcDx = 0.0;
+            float mcDy = 0.0;
+            for (uint i = 0u; i < 24u; i++) {
+                if (uintBitsToFloat(sCand[72u + i]) <= 0.0) continue;
+                vec2 vi = vec2(uintBitsToFloat(sCand[24u + 2u * i]), uintBitsToFloat(sCand[24u + 2u * i + 1u]));
+                float rad = max(2.2, 0.38 * length(vi));
+                uint cnt = 0u;
+                float impSum = 0.0;
+                vec2 vSum = vec2(0.0);
+                for (uint j = 0u; j < 24u; j++) {
+                    float impJ = uintBitsToFloat(sCand[72u + j]);
+                    if (impJ <= 0.0) continue;
+                    vec2 vj = vec2(uintBitsToFloat(sCand[24u + 2u * j]), uintBitsToFloat(sCand[24u + 2u * j + 1u]));
+                    if (length(vj - vi) < rad) {
+                        cnt++;
+                        impSum += impJ;
+                        vSum += vj;
+                    }
+                }
+                float sc = float(cnt) + 0.1 * impSum;
+                if (sc > bestCScore) {
+                    bestCScore = sc;
+                    mcDx = vSum.x / max(float(cnt), 1.0);
+                    mcDy = vSum.y / max(float(cnt), 1.0);
+                }
+            }
+            float mc = length(vec2(mcDx, mcDy));
+            bool isPin = (mc > 12.0);
+            sCand[251u] = floatBitsToUint(mc);
+            sCand[252u] = isPin ? 1u : 0u;
+
+            if (isPin) {
+                float bestSeedSc = -1.0;
+                for (uint k = 0u; k < 6u; k++) sCand[220u + k] = floatBitsToUint(0.0);
+                for (uint i = 0u; i < 24u; i++) {
+                    if (uintBitsToFloat(sCand[72u + i]) <= 0.0) continue;
+                    vec2 vi = vec2(uintBitsToFloat(sCand[24u + 2u * i]), uintBitsToFloat(sCand[24u + 2u * i + 1u]));
+                    if (length(vi) < 10.0) continue;
+                    uint cPk = sCand[i];
+                    float xi = 2.0 * ((float(cPk & 65535u) + 0.5) / 480.0) - 1.0;
+                    float yi = (2.0 * ((float(cPk >> 16u) + 0.5) / 270.0) - 1.0) * 0.5625;
+                    float txI = 2.0 * vi.x / 480.0;
+                    float tyI = 2.0 * vi.y / 480.0;
+                    for (int kf = 0; kf < 2; kf++) {
+                        float kFov = (kf == 0) ? 0.75 : 1.15;
+                        float a11 = 1.0 + kFov * xi * xi;
+                        float a12 = kFov * xi * yi;
+                        float a22 = 1.0 + kFov * yi * yi;
+                        float det = max(a11 * a22 - a12 * a12, 1e-6);
+                        float tx0 = (a22 * txI - a12 * tyI) / det;
+                        float ty0 = (-a12 * txI + a11 * tyI) / det;
+                        float px0 = kFov * tx0;
+                        float py0 = kFov * ty0;
+                        float thr = max(3.5, 0.16 * mc);
+                        float sc = 0.0;
+                        for (uint j = 0u; j < 24u; j++) {
+                            if (uintBitsToFloat(sCand[72u + j]) <= 0.0) continue;
+                            uint cPj = sCand[j];
+                            float xj = 2.0 * ((float(cPj & 65535u) + 0.5) / 480.0) - 1.0;
+                            float yj = (2.0 * ((float(cPj >> 16u) + 0.5) / 270.0) - 1.0) * 0.5625;
+                            vec2 vj = vec2(uintBitsToFloat(sCand[24u + 2u * j]), uintBitsToFloat(sCand[24u + 2u * j + 1u]));
+                            float prx = tx0 + px0 * xj * xj + py0 * xj * yj;
+                            float pry = ty0 + px0 * xj * yj + py0 * yj * yj;
+                            float err = length(vec2(prx * 240.0 - vj.x, pry * 240.0 - vj.y));
+                            if (err < thr) sc += (1.0 - err / thr);
+                        }
+                        if (sc > bestSeedSc) {
+                            bestSeedSc = sc;
+                            sCand[220u] = floatBitsToUint(tx0);
+                            sCand[221u] = floatBitsToUint(ty0);
+                            sCand[222u] = floatBitsToUint(px0);
+                            sCand[223u] = floatBitsToUint(py0);
+                            sCand[224u] = floatBitsToUint(0.0);
+                            sCand[225u] = floatBitsToUint(0.0);
+                        }
+                    }
+                }
+
+                for (int it = 0; it < 4; it++) {
+                    for (uint k = 145u; k < 172u; k++) sCand[k] = floatBitsToUint(0.0);
+                    float p0 = uintBitsToFloat(sCand[220u]);
+                    float p1 = uintBitsToFloat(sCand[221u]);
+                    float p2 = uintBitsToFloat(sCand[222u]);
+                    float p3 = uintBitsToFloat(sCand[223u]);
+                    float p4 = uintBitsToFloat(sCand[224u]);
+                    float p5 = uintBitsToFloat(sCand[225u]);
+                    float sig = (it == 0) ? max(2.5, 0.12 * mc) : max(1.5, 0.08 * mc);
+
+                    for (uint j = 0u; j < 24u; j++) {
+                        if (uintBitsToFloat(sCand[72u + j]) <= 0.0) continue;
+                        uint cPj = sCand[j];
+                        float x = 2.0 * ((float(cPj & 65535u) + 0.5) / 480.0) - 1.0;
+                        float y = (2.0 * ((float(cPj >> 16u) + 0.5) / 270.0) - 1.0) * 0.5625;
+                        vec2 vj = vec2(uintBitsToFloat(sCand[24u + 2u * j]), uintBitsToFloat(sCand[24u + 2u * j + 1u]));
+                        float txi = 2.0 * vj.x / 480.0;
+                        float tyi = 2.0 * vj.y / 480.0;
+                        float prx = p0 + p2 * x * x + p3 * x * y - p4 * y + p5 * x;
+                        float pry = p1 + p2 * x * y + p3 * y * y + p4 * x + p5 * y;
+                        float err = length(vec2(prx * 240.0 - vj.x, pry * 240.0 - vj.y));
+                        float r2 = (err / sig);
+                        float wt = 1.0 / ((1.0 + r2 * r2) * (1.0 + r2 * r2));
+                        float xx = x * x;
+                        float xy = x * y;
+                        float yy = y * y;
+                        // Row 0..5 symmetric updates for Jx = (1, 0, xx, xy, -y, x), Jy = (0, 1, xx->xy, yy, x, y)
+                        addU(145u + 0u,  wt);
+                        addU(145u + 2u,  wt * xx);
+                        addU(145u + 3u,  wt * xy);
+                        addU(145u + 4u, -wt * y);
+                        addU(145u + 5u,  wt * x);
+                        addU(145u + 6u,  wt);
+                        addU(145u + 7u,  wt * xy);
+                        addU(145u + 8u,  wt * yy);
+                        addU(145u + 9u,  wt * x);
+                        addU(145u + 10u, wt * y);
+                        addU(145u + 11u, wt * (xx * xx + xy * xy));
+                        addU(145u + 12u, wt * (xx * xy + xy * yy));
+                        addU(145u + 13u, wt * (-xx * y + xy * x));
+                        addU(145u + 14u, wt * (xx * x + xy * y));
+                        addU(145u + 15u, wt * (xy * xy + yy * yy));
+                        addU(145u + 16u, wt * (-xy * y + yy * x));
+                        addU(145u + 17u, wt * (xy * x + yy * y));
+                        addU(145u + 18u, wt * (yy + xx));
+                        addU(145u + 20u, wt * (xx + yy));
+                        addU(166u + 0u, wt * txi);
+                        addU(166u + 1u, wt * tyi);
+                        addU(166u + 2u, wt * (xx * txi + xy * tyi));
+                        addU(166u + 3u, wt * (xy * txi + yy * tyi));
+                        addU(166u + 4u, wt * (-y * txi + x * tyi));
+                        addU(166u + 5u, wt * (x * txi + y * tyi));
+                    }
+
+                    bool ok = true;
+                    for (int i = 0; i < 6; i++) {
+                        for (int j = 0; j < i; j++) {
+                            float s = uintBitsToFloat(sCand[145u + triIdx6(i, j)]);
+                            for (int k = 0; k < j; k++) {
+                                s -= uintBitsToFloat(sCand[172u + uint(i * 6 + k)]) * uintBitsToFloat(sCand[172u + uint(j * 6 + k)]);
+                            }
+                            sCand[172u + uint(i * 6 + j)] = floatBitsToUint(s / uintBitsToFloat(sCand[172u + uint(j * 6 + j)]));
+                        }
+                        float mii = uintBitsToFloat(sCand[145u + triIdx6(i, i)]);
+                        float d = mii + ((i < 2) ? 1e-5 : 5e-4);
+                        for (int k = 0; k < i; k++) {
+                            float lik = uintBitsToFloat(sCand[172u + uint(i * 6 + k)]);
+                            d -= lik * lik;
+                        }
+                        if (d <= 1e-9) { ok = false; break; }
+                        sCand[172u + uint(i * 6 + i)] = floatBitsToUint(sqrt(d));
+                    }
+                    if (ok) {
+                        for (int i = 0; i < 6; i++) {
+                            float s = uintBitsToFloat(sCand[166u + uint(i)]);
+                            for (int k = 0; k < i; k++) {
+                                s -= uintBitsToFloat(sCand[172u + uint(i * 6 + k)]) * uintBitsToFloat(sCand[208u + uint(k)]);
+                            }
+                            sCand[208u + uint(i)] = floatBitsToUint(s / uintBitsToFloat(sCand[172u + uint(i * 6 + i)]));
+                        }
+                        for (int i = 5; i >= 0; i--) {
+                            float s = uintBitsToFloat(sCand[208u + uint(i)]);
+                            for (int k = i + 1; k < 6; k++) {
+                                s -= uintBitsToFloat(sCand[172u + uint(k * 6 + i)]) * uintBitsToFloat(sCand[214u + uint(k)]);
+                            }
+                            sCand[214u + uint(i)] = floatBitsToUint(s / uintBitsToFloat(sCand[172u + uint(i * 6 + i)]));
+                        }
+                        for (uint k = 0u; k < 6u; k++) {
+                            sCand[220u + k] = floatBitsToUint(clamp(uintBitsToFloat(sCand[214u + k]), -0.75, 0.75));
+                        }
+                    }
+                }
+
+                sCand[240u] = sCand[220u];
+                sCand[241u] = sCand[221u];
+                sCand[242u] = sCand[222u];
+                sCand[243u] = sCand[223u];
+                sCand[244u] = sCand[224u];
+                sCand[245u] = sCand[225u];
+                sCand[246u] = floatBitsToUint(1.0);
+                sCand[247u] = floatBitsToUint(0.0);
+
+                uint inlCnt = 0u;
+                float errSum = 0.0;
+                float p0 = uintBitsToFloat(sCand[240u]);
+                float p1 = uintBitsToFloat(sCand[241u]);
+                float p2 = uintBitsToFloat(sCand[242u]);
+                float p3 = uintBitsToFloat(sCand[243u]);
+                float p4 = uintBitsToFloat(sCand[244u]);
+                float p5 = uintBitsToFloat(sCand[245u]);
+                float thr = max(2.8, 0.12 * mc);
+                for (uint j = 0u; j < 24u; j++) {
+                    if (uintBitsToFloat(sCand[72u + j]) <= 0.0) continue;
+                    uint cPj = sCand[j];
+                    float x = 2.0 * ((float(cPj & 65535u) + 0.5) / 480.0) - 1.0;
+                    float y = (2.0 * ((float(cPj >> 16u) + 0.5) / 270.0) - 1.0) * 0.5625;
+                    vec2 vj = vec2(uintBitsToFloat(sCand[24u + 2u * j]), uintBitsToFloat(sCand[24u + 2u * j + 1u]));
+                    float prx = p0 + p2 * x * x + p3 * x * y - p4 * y + p5 * x;
+                    float pry = p1 + p2 * x * y + p3 * y * y + p4 * x + p5 * y;
+                    float err = length(vec2(prx * 240.0 - vj.x, pry * 240.0 - vj.y));
+                    if (err < thr) {
+                        inlCnt++;
+                        errSum += err;
+                    }
+                }
+                sCand[248u] = inlCnt;
+                sCand[249u] = floatBitsToUint(errSum / max(float(inlCnt), 1.0));
+            } else {
+                sCand[220u] = floatBitsToUint(0.0);
+                sCand[221u] = floatBitsToUint(0.0);
+                sCand[222u] = floatBitsToUint(mcDx);
+                sCand[223u] = floatBitsToUint(0.0);
+                sCand[224u] = floatBitsToUint(0.0);
+                sCand[225u] = floatBitsToUint(mcDy);
+
+                for (int it = 0; it < 3; it++) {
+                    for (uint k = 145u; k < 157u; k++) sCand[k] = floatBitsToUint(0.0);
+                    float a0 = uintBitsToFloat(sCand[220u]);
+                    float a1 = uintBitsToFloat(sCand[221u]);
+                    float a2 = uintBitsToFloat(sCand[222u]);
+                    float b0 = uintBitsToFloat(sCand[223u]);
+                    float b1 = uintBitsToFloat(sCand[224u]);
+                    float b2 = uintBitsToFloat(sCand[225u]);
+                    float sig = (it == 0) ? max(1.8, 0.35 * mc) : max(0.8, 0.15 * mc);
+
+                    for (uint j = 0u; j < 24u; j++) {
+                        if (uintBitsToFloat(sCand[72u + j]) <= 0.0) continue;
+                        uint cPj = sCand[j];
+                        float x = 2.0 * ((float(cPj & 65535u) + 0.5) / 480.0) - 1.0;
+                        float y = 2.0 * ((float(cPj >> 16u) + 0.5) / 270.0) - 1.0;
+                        vec2 vj = vec2(uintBitsToFloat(sCand[24u + 2u * j]), uintBitsToFloat(sCand[24u + 2u * j + 1u]));
+                        float err = length(vec2((a0 * x + a1 * y + a2) - vj.x, (b0 * x + b1 * y + b2) - vj.y));
+                        float r2 = err / sig;
+                        float wt = 1.0 / ((1.0 + r2 * r2) * (1.0 + r2 * r2));
+                        addU(145u + 0u, wt * x * x);
+                        addU(145u + 1u, wt * x * y);
+                        addU(145u + 2u, wt * x);
+                        addU(145u + 3u, wt * y * y);
+                        addU(145u + 4u, wt * y);
+                        addU(145u + 5u, wt);
+                        addU(151u + 0u, wt * x * vj.x);
+                        addU(151u + 1u, wt * y * vj.x);
+                        addU(151u + 2u, wt * vj.x);
+                        addU(151u + 3u, wt * x * vj.y);
+                        addU(151u + 4u, wt * y * vj.y);
+                        addU(151u + 5u, wt * vj.y);
+                    }
+
+                    // 3x3 Cholesky in sCand[172..180]
+                    float m00 = uintBitsToFloat(sCand[145u + 0u]) + 1e-3;
+                    float m01 = uintBitsToFloat(sCand[145u + 1u]);
+                    float m02 = uintBitsToFloat(sCand[145u + 2u]);
+                    float m11 = uintBitsToFloat(sCand[145u + 3u]) + 1e-3;
+                    float m12 = uintBitsToFloat(sCand[145u + 4u]);
+                    float m22 = uintBitsToFloat(sCand[145u + 5u]) + 1e-6;
+                    float l00 = sqrt(max(m00, 1e-9));
+                    float l10 = m01 / l00;
+                    float l20 = m02 / l00;
+                    float d11 = m11 - l10 * l10;
+                    float d22t = m22 - l20 * l20;
+                    if (d11 > 1e-9) {
+                        float l11 = sqrt(d11);
+                        float l21 = (m12 - l20 * l10) / l11;
+                        float d22 = d22t - l21 * l21;
+                        if (d22 > 1e-9) {
+                            float l22 = sqrt(d22);
+                            for (uint ax = 0u; ax < 2u; ax++) {
+                                float r0 = uintBitsToFloat(sCand[151u + ax * 3u]);
+                                float r1 = uintBitsToFloat(sCand[151u + ax * 3u + 1u]);
+                                float r2v = uintBitsToFloat(sCand[151u + ax * 3u + 2u]);
+                                float y0 = r0 / l00;
+                                float y1 = (r1 - l10 * y0) / l11;
+                                float y2 = (r2v - l20 * y0 - l21 * y1) / l22;
+                                float x2 = y2 / l22;
+                                float x1 = (y1 - l21 * x2) / l11;
+                                float x0 = (y0 - l10 * x1 - l20 * x2) / l00;
+                                sCand[220u + ax * 3u]      = floatBitsToUint(clamp(x0, -8.0, 8.0));
+                                sCand[220u + ax * 3u + 1u] = floatBitsToUint(clamp(x1, -8.0, 8.0));
+                                sCand[220u + ax * 3u + 2u] = floatBitsToUint(clamp(x2, -16.0, 16.0));
+                            }
+                        }
+                    }
+                }
+
+                sCand[240u] = sCand[220u];
+                sCand[241u] = sCand[221u];
+                sCand[242u] = sCand[222u];
+                sCand[243u] = sCand[223u];
+                sCand[244u] = sCand[224u];
+                sCand[245u] = sCand[225u];
+                sCand[246u] = floatBitsToUint(0.0);
+                sCand[247u] = floatBitsToUint(0.0);
+
+                uint inlCnt = 0u;
+                float errSum = 0.0;
+                float a0 = uintBitsToFloat(sCand[240u]);
+                float a1 = uintBitsToFloat(sCand[241u]);
+                float a2 = uintBitsToFloat(sCand[242u]);
+                float b0 = uintBitsToFloat(sCand[243u]);
+                float b1 = uintBitsToFloat(sCand[244u]);
+                float b2 = uintBitsToFloat(sCand[245u]);
+                float thr = max(1.1, 0.22 * mc);
+                for (uint j = 0u; j < 24u; j++) {
+                    if (uintBitsToFloat(sCand[72u + j]) <= 0.0) continue;
+                    uint cPj = sCand[j];
+                    float x = 2.0 * ((float(cPj & 65535u) + 0.5) / 480.0) - 1.0;
+                    float y = 2.0 * ((float(cPj >> 16u) + 0.5) / 270.0) - 1.0;
+                    vec2 vj = vec2(uintBitsToFloat(sCand[24u + 2u * j]), uintBitsToFloat(sCand[24u + 2u * j + 1u]));
+                    float err = length(vec2((a0 * x + a1 * y + a2) - vj.x, (b0 * x + b1 * y + b2) - vj.y));
+                    if (err < thr) {
+                        inlCnt++;
+                        errSum += err;
+                    }
+                }
+                sCand[248u] = inlCnt;
+                sCand[249u] = floatBitsToUint(errSum / max(float(inlCnt), 1.0));
+            }
+        }
+    }
+    barrier();
+
+    float locZChroma = 0.0;
+    float locHomLoss = 0.0;
+    vec4 hVA = vec4(uintBitsToFloat(sCand[240]), uintBitsToFloat(sCand[241]), uintBitsToFloat(sCand[242]), uintBitsToFloat(sCand[243]));
+    vec4 hVB = vec4(uintBitsToFloat(sCand[244]), uintBitsToFloat(sCand[245]), uintBitsToFloat(sCand[246]), uintBitsToFloat(sCand[247]));
+    for (uint i = lid; i < nVoters; i += 128u) {
+        uint v = sVoters[i];
+        vec2 uv = (vec2(float(v & 511u), float((v >> 9u) & 511u)) + 0.5) * inv4;
+        float w = float(v >> 20u) * (1.0 / 4095.0);
+        vec3 c0 = textureLod(uImg0, uv, 0.0).rgb;
+        vec3 c1z = textureLod(uImg1, uv, 0.0).rgb;
+        float errZ = abs(c0.r - c1z.r) + 0.85 * (abs(c0.g - c1z.g) + abs(c0.b - c1z.b));
+        locZChroma += min(errZ, 0.15) * w;
+
+        vec2 u1v = uv + evalCamDeltaUv(uv, hVA, hVB);
+        bool oob = (u1v.x < 0.0 || u1v.x > 1.0 || u1v.y < 0.0 || u1v.y > 1.0);
+        vec3 c1h = textureLod(uImg1, clamp(u1v, vec2(0.0), vec2(1.0)), 0.0).rgb;
+        float errH = (abs(c0.r - c1h.r) + 0.85 * (abs(c0.g - c1h.g) + abs(c0.b - c1h.b))) + (oob ? 0.12 : 0.0);
+        locHomLoss += min(errH, 0.15) * w;
+    }
+    float zLossC = reduceSum128(lid, locZChroma) / max(wSumSampled, 1e-4);
+    float homLoss = reduceSum128(lid, locHomLoss) / max(wSumSampled, 1e-4);
+
+    // Moderate-pan (<= 10 texels) 24-tile voter refiner: eliminates 1D rink-line aperture bias
+    bool runVoterRef = (sCand[252u] == 0u) && (sCand[250u] >= 6u) && (uintBitsToFloat(sCand[251u]) <= 10.0);
+    if (runVoterRef) {
+        for (uint t = 0u; t < 24u; t++) {
+            uint ty = t / 6u;
+            uint tx = t - ty * 6u;
+            uint bx0 = 6u + tx * 18u;
+            uint by0 = 5u + ty * 14u;
+            if (lid == 0u) sScanCnt = 0u;
+            barrier();
+            for (uint s = lid; s < 252u; s += 128u) {
+                uint bly = s / 18u;
+                uint blx = s - bly * 18u;
+                uint v = uPan.voters[(by0 + bly) * 120u + (bx0 + blx)];
+                if (v != 0u && ((v >> 20u) >= 200u)) {
+                    uint slot = atomicAdd(sScanCnt, 1u);
+                    if (slot < 16u) sCand[96u + slot] = v;
+                }
+            }
+            barrier();
+            uint nTV = min(sScanCnt, 16u);
+            if (nTV < 3u) {
+                if (lid == 0u) {
+                    sCand[t] = 0u;
+                    sCand[72u + t] = floatBitsToUint(0.0);
+                }
+                barrier();
+                continue;
+            }
+            if (lid < nTV) {
+                uint vk = sCand[96u + lid];
+                vec2 uvk = (vec2(float(vk & 511u), float((vk >> 9u) & 511u)) + 0.5) * inv4;
+                vec3 c0v = textureLod(uImg0, uvk, 0.0).rgb;
+                sCand[112u + lid * 3u]      = floatBitsToUint(c0v.r);
+                sCand[112u + lid * 3u + 1u] = floatBitsToUint(c0v.g);
+                sCand[112u + lid * 3u + 2u] = floatBitsToUint(c0v.b);
+            }
+            if (lid == 0u) {
+                float sx = 0.0, sy = 0.0, sw = 0.0;
+                for (uint k = 0u; k < nTV; k++) {
+                    uint vk = sCand[96u + k];
+                    float wk = float(vk >> 20u);
+                    sx += float(vk & 511u) * wk;
+                    sy += float((vk >> 9u) & 511u) * wk;
+                    sw += wk;
+                }
+                uint cxI = uint(clamp(sx / max(sw, 1.0) + 0.5, 0.0, 479.0));
+                uint cyI = uint(clamp(sy / max(sw, 1.0) + 0.5, 0.0, 269.0));
+                sCand[t] = cxI | (cyI << 16u);
+            }
+            barrier();
+
+            float sCandV = 1e9;
+            vec2 cCand = vec2(0.0);
+            if (lid < 121u) {
+                uint iy = lid / 11u;
+                uint ix = lid - iy * 11u;
+                cCand = gV + vec2(float(ix) - 5.0, float(iy) - 5.0);
+                sCandV = evalVoterSad(nTV, cCand, inv4);
+            } else if (lid == 121u) {
+                cCand = vec2(0.0);
+                sCandV = evalVoterSad(nTV, cCand, inv4);
+                sCand[160u] = floatBitsToUint(sCandV);
+            }
+            float bVal;
+            uint bIdx;
+            reduceMin128(lid, sCandV, lid, bVal, bIdx);
+            if (lid == bIdx) {
+                sCurV = cCand;
+                sCurLoss = bVal;
+            }
+            barrier();
+
+            const float kVoterSteps[3] = float[3](0.5, 0.25, 0.125);
+            for (int st = 0; st < 3; st++) {
+                if (lid < 9u) {
+                    vec2 cTry = sCurV + offs9[lid] * kVoterSteps[st];
+                    sRedVal[lid] = evalVoterSad(nTV, cTry, inv4);
+                }
+                barrier();
+                if (lid == 0u) {
+                    float bS = sCurLoss;
+                    int bK = 4;
+                    for (int k = 0; k < 9; k++) {
+                        if (sRedVal[k] < bS) {
+                            bS = sRedVal[k];
+                            bK = k;
+                        }
+                    }
+                    sCurV = sCurV + offs9[bK] * kVoterSteps[st];
+                    sCurLoss = bS;
+                }
+                barrier();
+            }
+
+            if (lid == 0u) {
+                float zSadT = uintBitsToFloat(sCand[160u]);
+                float imp = zSadT - sCurLoss;
+                bool validT = (sCurLoss < zSadT * 0.82) && (imp > 0.004) && (length(sCurV) > 0.30);
+                sCand[24u + 2u * t] = floatBitsToUint(sCurV.x);
+                sCand[24u + 2u * t + 1u] = floatBitsToUint(sCurV.y);
+                sCand[72u + t] = floatBitsToUint(validT ? imp : 0.0);
+            }
+            barrier();
+        }
+
+        if (lid == 0u) {
+            uint vCnt2 = 0u;
+            for (uint t = 0u; t < 24u; t++) {
+                if (uintBitsToFloat(sCand[72u + t]) > 0.0) vCnt2++;
+            }
+            sCand[161u] = 0u;
+            sCand[162u] = floatBitsToUint(99.0);
+            sCand[163u] = vCnt2;
+            sCand[164u] = floatBitsToUint(0.0);
+            if (vCnt2 >= 6u) {
+                float bestCS = -1.0;
+                float mcDx2 = 0.0, mcDy2 = 0.0;
+                for (uint i = 0u; i < 24u; i++) {
+                    if (uintBitsToFloat(sCand[72u + i]) <= 0.0) continue;
+                    vec2 vi = vec2(uintBitsToFloat(sCand[24u + 2u * i]), uintBitsToFloat(sCand[24u + 2u * i + 1u]));
+                    float rad = max(2.2, 0.38 * length(vi));
+                    uint cnt = 0u;
+                    float impS = 0.0;
+                    vec2 vSum = vec2(0.0);
+                    for (uint j = 0u; j < 24u; j++) {
+                        float impJ = uintBitsToFloat(sCand[72u + j]);
+                        if (impJ <= 0.0) continue;
+                        vec2 vj = vec2(uintBitsToFloat(sCand[24u + 2u * j]), uintBitsToFloat(sCand[24u + 2u * j + 1u]));
+                        if (length(vj - vi) < rad) {
+                            cnt++;
+                            impS += impJ;
+                            vSum += vj;
+                        }
+                    }
+                    float sc = float(cnt) + 0.1 * impS;
+                    if (sc > bestCS) {
+                        bestCS = sc;
+                        mcDx2 = vSum.x / max(float(cnt), 1.0);
+                        mcDy2 = vSum.y / max(float(cnt), 1.0);
+                    }
+                }
+                float mc2 = length(vec2(mcDx2, mcDy2));
+                sCand[164u] = floatBitsToUint(mc2);
+                sCand[220u] = floatBitsToUint(0.0);
+                sCand[221u] = floatBitsToUint(0.0);
+                sCand[222u] = floatBitsToUint(mcDx2);
+                sCand[223u] = floatBitsToUint(0.0);
+                sCand[224u] = floatBitsToUint(0.0);
+                sCand[225u] = floatBitsToUint(mcDy2);
+
+                for (int it = 0; it < 3; it++) {
+                    for (uint k = 145u; k < 157u; k++) sCand[k] = floatBitsToUint(0.0);
+                    float a0 = uintBitsToFloat(sCand[220u]);
+                    float a1 = uintBitsToFloat(sCand[221u]);
+                    float a2 = uintBitsToFloat(sCand[222u]);
+                    float b0 = uintBitsToFloat(sCand[223u]);
+                    float b1 = uintBitsToFloat(sCand[224u]);
+                    float b2 = uintBitsToFloat(sCand[225u]);
+                    float sig = (it == 0) ? max(1.8, 0.35 * mc2) : max(0.8, 0.15 * mc2);
+                    for (uint j = 0u; j < 24u; j++) {
+                        if (uintBitsToFloat(sCand[72u + j]) <= 0.0) continue;
+                        uint cPj = sCand[j];
+                        float x = 2.0 * ((float(cPj & 65535u) + 0.5) / 480.0) - 1.0;
+                        float y = 2.0 * ((float(cPj >> 16u) + 0.5) / 270.0) - 1.0;
+                        vec2 vj = vec2(uintBitsToFloat(sCand[24u + 2u * j]), uintBitsToFloat(sCand[24u + 2u * j + 1u]));
+                        float err = length(vec2((a0 * x + a1 * y + a2) - vj.x, (b0 * x + b1 * y + b2) - vj.y));
+                        float r2 = err / sig;
+                        float wt = 1.0 / ((1.0 + r2 * r2) * (1.0 + r2 * r2));
+                        addU(145u + 0u, wt * x * x);
+                        addU(145u + 1u, wt * x * y);
+                        addU(145u + 2u, wt * x);
+                        addU(145u + 3u, wt * y * y);
+                        addU(145u + 4u, wt * y);
+                        addU(145u + 5u, wt);
+                        addU(151u + 0u, wt * x * vj.x);
+                        addU(151u + 1u, wt * y * vj.x);
+                        addU(151u + 2u, wt * vj.x);
+                        addU(151u + 3u, wt * x * vj.y);
+                        addU(151u + 4u, wt * y * vj.y);
+                        addU(151u + 5u, wt * vj.y);
+                    }
+                    float m00 = uintBitsToFloat(sCand[145u + 0u]) + 1e-3;
+                    float m01 = uintBitsToFloat(sCand[145u + 1u]);
+                    float m02 = uintBitsToFloat(sCand[145u + 2u]);
+                    float m11 = uintBitsToFloat(sCand[145u + 3u]) + 1e-3;
+                    float m12 = uintBitsToFloat(sCand[145u + 4u]);
+                    float m22 = uintBitsToFloat(sCand[145u + 5u]) + 1e-6;
+                    float l00 = sqrt(max(m00, 1e-9));
+                    float l10 = m01 / l00;
+                    float l20 = m02 / l00;
+                    float d11 = m11 - l10 * l10;
+                    float d22t = m22 - l20 * l20;
+                    if (d11 > 1e-9) {
+                        float l11 = sqrt(d11);
+                        float l21 = (m12 - l20 * l10) / l11;
+                        float d22 = d22t - l21 * l21;
+                        if (d22 > 1e-9) {
+                            float l22 = sqrt(d22);
+                            for (uint ax = 0u; ax < 2u; ax++) {
+                                float r0 = uintBitsToFloat(sCand[151u + ax * 3u]);
+                                float r1 = uintBitsToFloat(sCand[151u + ax * 3u + 1u]);
+                                float r2v = uintBitsToFloat(sCand[151u + ax * 3u + 2u]);
+                                float y0 = r0 / l00;
+                                float y1 = (r1 - l10 * y0) / l11;
+                                float y2 = (r2v - l20 * y0 - l21 * y1) / l22;
+                                float x2 = y2 / l22;
+                                float x1 = (y1 - l21 * x2) / l11;
+                                float x0 = (y0 - l10 * x1 - l20 * x2) / l00;
+                                sCand[220u + ax * 3u]      = floatBitsToUint(clamp(x0, -8.0, 8.0));
+                                sCand[220u + ax * 3u + 1u] = floatBitsToUint(clamp(x1, -8.0, 8.0));
+                                sCand[220u + ax * 3u + 2u] = floatBitsToUint(clamp(x2, -16.0, 16.0));
+                            }
+                        }
+                    }
+                }
+
+                uint inl2 = 0u;
+                float errS2 = 0.0;
+                float a0 = uintBitsToFloat(sCand[220u]);
+                float a1 = uintBitsToFloat(sCand[221u]);
+                float a2 = uintBitsToFloat(sCand[222u]);
+                float b0 = uintBitsToFloat(sCand[223u]);
+                float b1 = uintBitsToFloat(sCand[224u]);
+                float b2 = uintBitsToFloat(sCand[225u]);
+                float thr2 = max(1.1, 0.22 * mc2);
+                for (uint j = 0u; j < 24u; j++) {
+                    if (uintBitsToFloat(sCand[72u + j]) <= 0.0) continue;
+                    uint cPj = sCand[j];
+                    float x = 2.0 * ((float(cPj & 65535u) + 0.5) / 480.0) - 1.0;
+                    float y = 2.0 * ((float(cPj >> 16u) + 0.5) / 270.0) - 1.0;
+                    vec2 vj = vec2(uintBitsToFloat(sCand[24u + 2u * j]), uintBitsToFloat(sCand[24u + 2u * j + 1u]));
+                    float err = length(vec2((a0 * x + a1 * y + a2) - vj.x, (b0 * x + b1 * y + b2) - vj.y));
+                    if (err < thr2) {
+                        inl2++;
+                        errS2 += err;
+                    }
+                }
+                sCand[161u] = inl2;
+                sCand[162u] = floatBitsToUint(errS2 / max(float(inl2), 1.0));
+            }
+        }
+        barrier();
+
+        vec4 newHVA = vec4(uintBitsToFloat(sCand[220u]), uintBitsToFloat(sCand[221u]),
+                           uintBitsToFloat(sCand[222u]), uintBitsToFloat(sCand[223u]));
+        vec4 newHVB = vec4(uintBitsToFloat(sCand[224u]), uintBitsToFloat(sCand[225u]), 0.0, 0.0);
+        float locNewLoss = 0.0;
+        for (uint i = lid; i < nVoters; i += 128u) {
+            uint v = sVoters[i];
+            vec2 uv = (vec2(float(v & 511u), float((v >> 9u) & 511u)) + 0.5) * inv4;
+            float w = float(v >> 20u) * (1.0 / 4095.0);
+            vec3 c0 = textureLod(uImg0, uv, 0.0).rgb;
+            vec2 u1v = uv + evalCamDeltaUv(uv, newHVA, newHVB);
+            bool oob = (u1v.x < 0.0 || u1v.x > 1.0 || u1v.y < 0.0 || u1v.y > 1.0);
+            vec3 c1h = textureLod(uImg1, clamp(u1v, vec2(0.0), vec2(1.0)), 0.0).rgb;
+            float errH = (abs(c0.r - c1h.r) + 0.85 * (abs(c0.g - c1h.g) + abs(c0.b - c1h.b))) + (oob ? 0.12 : 0.0);
+            locNewLoss += min(errH, 0.15) * w;
+        }
+        float newHomLoss = reduceSum128(lid, locNewLoss) / max(wSumSampled, 1e-4);
+        if (lid == 0u) {
+            uint inl2 = sCand[161u];
+            float meanInl2 = uintBitsToFloat(sCand[162u]);
+            float mc2 = uintBitsToFloat(sCand[164u]);
+            if (inl2 >= 6u && meanInl2 < max(1.1, 0.22 * mc2) && newHomLoss < homLoss * 0.96) {
+                hVA = newHVA;
+                hVB = newHVB;
+                homLoss = newHomLoss;
+                sCand[248u] = inl2;
+                sCand[249u] = floatBitsToUint(meanInl2);
+                sCand[251u] = floatBitsToUint(mc2);
+            }
+        }
+    }
+
+    if (lid == 0u) {
+        uint inlCnt = sCand[248];
+        float meanInl = uintBitsToFloat(sCand[249]);
+        float mc = uintBitsToFloat(sCand[251]);
+        bool isPin = (sCand[252] != 0u);
+        vec2 ctr480 = evalCamDeltaUv(vec2(0.5), hVA, hVB) * vec2(480.0, 270.0);
+        float errLimit = isPin ? max(2.8, 0.12 * mc) : max(1.1, 0.22 * mc);
+        bool speedOk = isPin ? (length(ctr480) > 10.0) : (length(ctr480) > 0.35);
+        bool geomOk = (inlCnt >= 6u) && (meanInl < errLimit) && speedOk;
+        float homRel = (zLossC - homLoss) / max(zLossC, 1e-4);
+        float homConf = (geomOk && homRel > 0.25)
+            ? clamp((homRel - 0.24) / 0.10, 0.0, 1.0)
+            : 0.0;
+        uPan.h0 = hVA;
+        uPan.h1 = hVB;
+        uPan.homConf = homConf;
+        uPan.homLoss = homLoss;
+    }
+}

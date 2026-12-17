@@ -153,6 +153,46 @@ INTENT_PRESET_CFG = {
     },
 }
 
+SR_PRESETS = ("custom", "light", "balanced", "sharpest", "streamboost")
+SR_PRESET_CFG = {
+    "light": {
+        "sr": "enhance", "sr_res": "game", "sr_in_res": "auto",
+        "sr_temporal": False, "sr_sharp": 1, "sr_edge_aa": 2, "sr_deblock": 0,
+    },
+    "balanced": {
+        "sr": "cunny", "sr_res": "game", "sr_in_res": "auto",
+        "sr_temporal": True, "sr_sharp": 1, "sr_edge_aa": 2, "sr_deblock": 0,
+    },
+    "sharpest": {
+        "sr": "cunny_hq", "sr_res": "game", "sr_in_res": "auto",
+        "sr_temporal": True, "sr_sharp": 2, "sr_edge_aa": 2, "sr_deblock": 0,
+    },
+    "streamboost": {
+        "sr": "cunny", "sr_res": "game", "sr_in_res": "auto",
+        "sr_temporal": True, "sr_sharp": 1, "sr_edge_aa": 2, "sr_deblock": 2,
+    },
+}
+
+FG_PRESETS = ("custom", "endurance", "balanced", "sharpest", "streamboost")
+FG_PRESET_CFG = {
+    "endurance": {
+        "fg": True, "fg_mult": 2, "fg_quality": "fast", "fg_cap": 30,
+        "fg_target_fps": 0, "fg_latency": "microlag", "fg_crt_beam": False, "esports_bypass": False,
+    },
+    "balanced": {
+        "fg": True, "fg_mult": "auto", "fg_quality": "quality", "fg_cap": 0,
+        "fg_target_fps": 0, "fg_latency": "microlag", "fg_crt_beam": False, "esports_bypass": False,
+    },
+    "sharpest": {
+        "fg": True, "fg_mult": "auto", "fg_quality": "ultra", "fg_cap": 0,
+        "fg_target_fps": 0, "fg_latency": "microlag", "fg_crt_beam": False, "esports_bypass": False,
+    },
+    "streamboost": {
+        "fg": True, "fg_mult": 2, "fg_quality": "quality", "fg_cap": 0,
+        "fg_target_fps": 0, "fg_latency": "zerolag", "fg_crt_beam": False, "esports_bypass": False,
+    },
+}
+
 
 def normalize_sr_sharp(val):
     """Normalize Universal NPU SR live sharpness (0=Off [default with Pre+Post AA], 1=Low, 2=Medium, 3=High)."""
@@ -333,6 +373,16 @@ def normalize_compare(val):
 def normalize_intent_preset(val):
     s = str(val or "custom").strip().lower()
     return s if s in INTENT_PRESETS else "custom"
+
+
+def normalize_sr_preset(val):
+    s = str(val or "custom").strip().lower()
+    return s if s in SR_PRESETS else "custom"
+
+
+def normalize_fg_preset(val):
+    s = str(val or "custom").strip().lower()
+    return s if s in FG_PRESETS else "custom"
 
 
 def normalize_sr_state(sr, sr_res=None):
@@ -1302,7 +1352,7 @@ class NpuExtra:
               fg_reflex=None, fg_crt_beam=None, fg_hud_auto=None, fg_hud_offset=None,
               fg_hud_debug=None, fg_crop_4x3=None, fg_hw_pacing=None, compare=None,
               ac_auto_switch=None, intent_preset=None, last_ac_state=None,
-              sr_deblock=None, esports_bypass=None):
+              sr_deblock=None, esports_bypass=None, sr_preset=None, fg_preset=None):
         """Update per-game Universal NPU Upscaler and NPU FrameGen settings + Wave 1-4 live options."""
         appid = str(appid)
         st = self.read(appid) or {}
@@ -1429,6 +1479,29 @@ class NpuExtra:
             new_intent = "custom"
         else:
             new_intent = normalize_intent_preset(st.get("intent_preset"))
+        sr_manual = any(x is not None for x in (sr, sr_res, sr_in_res, sr_temporal, sr_sharp, sr_edge_aa, sr_deblock))
+        fg_manual = any(x is not None for x in (
+            fg, fg_mult, fg_cap, fg_quality, fg_target_fps, fg_latency, fg_crt_beam, esports_bypass,
+            fg_anti_lag, fg_reflex, fg_hud_auto, fg_hud_offset, fg_hud_debug, fg_crop_4x3, fg_hw_pacing,
+        ))
+        cur_sr_p = st.get("sr_preset") if "sr_preset" in st else (
+            st.get("intent_preset") if st.get("intent_preset") in SR_PRESETS and st.get("intent_preset") != "custom" else None
+        )
+        cur_fg_p = st.get("fg_preset") if "fg_preset" in st else (
+            st.get("intent_preset") if st.get("intent_preset") in FG_PRESETS and st.get("intent_preset") != "custom" else None
+        )
+        if sr_preset is not None:
+            new_sr_preset = normalize_sr_preset(sr_preset)
+        elif sr_manual:
+            new_sr_preset = "custom"
+        else:
+            new_sr_preset = cur_sr_p
+        if fg_preset is not None:
+            new_fg_preset = normalize_fg_preset(fg_preset)
+        elif fg_manual:
+            new_fg_preset = "custom"
+        else:
+            new_fg_preset = cur_fg_p
         new_last_ac = st.get("last_ac_state") if last_ac_state is None else last_ac_state
         if new_sr != "off" and not self.sr_layer_found():
             raise RuntimeError(f"plugin files assets/npu ({SR_LIB}, {SR_MANIFEST}) are missing")
@@ -1523,6 +1596,8 @@ class NpuExtra:
             "compare": new_compare,
             "ac_auto_switch": new_ac_auto,
             "intent_preset": new_intent,
+            "sr_preset": new_sr_preset,
+            "fg_preset": new_fg_preset,
             "last_ac_state": new_last_ac,
             "tokens": tokens,
             "added": rec,
@@ -1538,13 +1613,32 @@ class NpuExtra:
         )
         return new
 
-    def apply_intent_preset(self, appid, launch_options, preset):
-        """Apply one-tap handheld intent preset: endurance | balanced | sharpest | streamboost."""
+    def apply_intent_preset(self, appid, launch_options, preset, builtin_upscaler=False):
+        """Apply one-tap handheld intent preset: off | custom | endurance | balanced | sharpest | streamboost."""
         key = str(preset or "").strip().lower()
+        if key == "off":
+            return self.apply(
+                appid, launch_options,
+                sr="off", sr_res="game", fg=False,
+                ac_auto_switch=False, intent_preset="custom",
+                sr_preset="custom", fg_preset="custom",
+            )
+        if key == "custom":
+            st = self.read(str(appid))
+            if isinstance(st, dict) and (st.get("sr", "off") != "off" or st.get("fg")):
+                return self.apply(
+                    appid, launch_options,
+                    ac_auto_switch=False, intent_preset="custom",
+                    sr_preset="custom", fg_preset="custom",
+                )
+            return launch_options
         if key not in INTENT_PRESET_CFG:
             raise ValueError(f"unknown intent preset {preset}")
         cfg = dict(INTENT_PRESET_CFG[key])
-        if key == "sharpest" and not self.sr_cunny_hq_ready():
+        if builtin_upscaler and key != "streamboost":
+            cfg["sr"] = "off"
+            cfg["sr_res"] = "game"
+        elif key == "sharpest" and not self.sr_cunny_hq_ready():
             cfg["sr"] = "cunny"
         if cfg.get("sr") != "off" and not self.sr_ready():
             cfg["sr"] = "enhance" if self.sr_layer_found() else "off"
@@ -1559,33 +1653,96 @@ class NpuExtra:
             fg=cfg["fg"], fg_mult=cfg["fg_mult"], fg_quality=cfg["fg_quality"],
             fg_cap=cfg["fg_cap"], fg_latency=cfg["fg_latency"],
             fg_crt_beam=cfg["fg_crt_beam"], intent_preset=key,
+            sr_preset=(key if key in SR_PRESETS else "custom"),
+            fg_preset=(key if key in FG_PRESETS else "custom"),
+        )
+
+    def apply_sr_preset(self, appid, launch_options, preset, builtin_upscaler=False):
+        """Apply independent Upscale preset: off | custom | light | balanced | sharpest | streamboost."""
+        key = str(preset or "").strip().lower()
+        if key == "off":
+            return self.apply(
+                appid, launch_options,
+                sr="off", sr_res="game", sr_deblock=0,
+                sr_preset="custom",
+            )
+        if key == "custom":
+            st = self.read(str(appid))
+            if isinstance(st, dict) and (st.get("sr", "off") != "off" or st.get("fg")):
+                return self.apply(appid, launch_options, sr_preset="custom")
+            return launch_options
+        if key not in SR_PRESET_CFG:
+            raise ValueError(f"unknown sr preset {preset}")
+        cfg = dict(SR_PRESET_CFG[key])
+        if builtin_upscaler and key != "streamboost":
+            return self.apply(
+                appid, launch_options,
+                sr="off", sr_res="game", sr_deblock=0,
+                sr_preset=key,
+            )
+        if cfg["sr"] == "cunny_hq" and not self.sr_cunny_hq_ready():
+            cfg["sr"] = "cunny"
+        if cfg["sr"] not in ("off", "enhance") and not self.sr_ready():
+            cfg["sr"] = "enhance" if self.sr_layer_found() else "off"
+        return self.apply(
+            appid, launch_options,
+            sr=cfg["sr"], sr_res=cfg["sr_res"], sr_in_res=cfg["sr_in_res"],
+            sr_temporal=cfg["sr_temporal"], sr_sharp=cfg["sr_sharp"],
+            sr_edge_aa=cfg["sr_edge_aa"], sr_deblock=cfg["sr_deblock"],
+            sr_preset=key,
+        )
+
+    def apply_fg_preset(self, appid, launch_options, preset):
+        """Apply independent FrameGen preset: off | custom | endurance | balanced | sharpest | streamboost."""
+        key = str(preset or "").strip().lower()
+        if key == "off":
+            return self.apply(
+                appid, launch_options,
+                fg=False, esports_bypass=False,
+                ac_auto_switch=False, fg_preset="custom",
+            )
+        if key == "custom":
+            st = self.read(str(appid))
+            if isinstance(st, dict) and (st.get("sr", "off") != "off" or st.get("fg")):
+                return self.apply(appid, launch_options, ac_auto_switch=False, fg_preset="custom")
+            return launch_options
+        if key not in FG_PRESET_CFG:
+            raise ValueError(f"unknown fg preset {preset}")
+        cfg = dict(FG_PRESET_CFG[key])
+        if cfg["fg_quality"] == "ultra" and not self.fg_ultra_ready():
+            cfg["fg_quality"] = "quality"
+        if cfg["fg"] and not self.fg_ready():
+            cfg["fg"] = False
+        return self.apply(
+            appid, launch_options,
+            fg=cfg["fg"], fg_mult=cfg["fg_mult"], fg_quality=cfg["fg_quality"],
+            fg_cap=cfg["fg_cap"], fg_target_fps=cfg["fg_target_fps"],
+            fg_latency=cfg["fg_latency"], fg_crt_beam=cfg["fg_crt_beam"],
+            esports_bypass=cfg["esports_bypass"], fg_preset=key,
         )
 
     def apply_ac_auto_switch(self, appid, launch_options, on_ac):
-        """Automatically switch between AC ('balanced') and Battery ('endurance') when enabled."""
+        """Automatically switch FrameGen between AC ('balanced') and Battery ('endurance') when enabled."""
         appid = str(appid)
         st = self.read(appid)
         if not isinstance(st, dict) or not st.get("ac_auto_switch"):
             return None
-        if st.get("sr", "off") == "off" and not st.get("fg"):
+        if not st.get("fg"):
             return None
         tag = "ac" if on_ac else "battery"
         if st.get("last_ac_state") == tag:
             return None
         preset = "balanced" if on_ac else "endurance"
-        cfg = INTENT_PRESET_CFG[preset]
-        sr_m = cfg["sr"] if self.sr_ready() else ("enhance" if self.sr_layer_found() else "off")
+        cfg = FG_PRESET_CFG[preset]
         fg_on = bool(cfg["fg"]) and self.fg_ready()
         return self.apply(
             appid, launch_options,
-            sr=sr_m if st.get("sr", "off") != "off" else None,
-            sr_res=cfg["sr_res"] if st.get("sr", "off") != "off" else None,
-            sr_temporal=cfg["sr_temporal"] if st.get("sr", "off") != "off" else None,
-            fg=fg_on if st.get("fg") else None,
-            fg_mult=cfg["fg_mult"] if st.get("fg") else None,
-            fg_quality=cfg["fg_quality"] if st.get("fg") else None,
-            fg_cap=cfg["fg_cap"] if st.get("fg") else None,
-            ac_auto_switch=True, intent_preset=preset, last_ac_state=tag,
+            fg=fg_on,
+            fg_mult=cfg["fg_mult"],
+            fg_quality=cfg["fg_quality"],
+            fg_cap=cfg["fg_cap"],
+            fg_target_fps=0,
+            ac_auto_switch=True, fg_preset=preset, intent_preset=preset, last_ac_state=tag,
         )
 
     def remove_conflict(self, appid, launch_options, tokens):
@@ -1716,6 +1873,16 @@ class NpuExtra:
             "compare": normalize_compare(st.get("compare")),
             "ac_auto_switch": bool(st.get("ac_auto_switch", False)),
             "intent_preset": normalize_intent_preset(st.get("intent_preset")),
+            "sr_preset": (
+                normalize_sr_preset(st["sr_preset"])
+                if "sr_preset" in st and st["sr_preset"] is not None
+                else (st.get("intent_preset") if st.get("intent_preset") in SR_PRESETS and st.get("intent_preset") != "custom" else None)
+            ),
+            "fg_preset": (
+                normalize_fg_preset(st["fg_preset"])
+                if "fg_preset" in st and st["fg_preset"] is not None
+                else (st.get("intent_preset") if st.get("intent_preset") in FG_PRESETS and st.get("intent_preset") != "custom" else None)
+            ),
             "fg_rife_ready": self.fg_rife_ready(),
             "fg_ultra_ready": self.fg_ultra_ready(),
             "gs_fps_limit": gs_fps,

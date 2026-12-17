@@ -27,10 +27,19 @@ SPECS = [
     ("fg10_mv64",       "fg10_mv64_spv"),
     ("fg10_mv64_jfa",   "fg10_mv64_jfa_spv"),
     ("edge_snap480",    "edge_snap480_spv"),
+    ("pan_est",         "pan_est_spv"),
     ("overlay_mini",    "overlay_mini_spv"),
     ("crt_beam120",     "crt_beam120_spv"),
     ("extract_hud",     "extract_hud_spv"),
     ("compare_wipe",    "compare_wipe_spv"),
+    ("depth_guide_fg",  "depth_guide_fg_spv"),
+    ("blind_hud",       "blind_hud_spv"),
+    ("blind_hud_m0",    "blind_hud_m0_spv"),
+    ("blind_hud_m1",    "blind_hud_m1_spv"),
+    ("blind_hud_m20",   "blind_hud_m20_spv"),
+    ("blind_hud_m21",   "blind_hud_m21_spv"),
+    ("blind_hud_m3",    "blind_hud_m3_spv"),
+    ("blind_hud_m4",    "blind_hud_m4_spv"),
 ]
 
 for name, sym in SPECS:

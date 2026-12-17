@@ -8,7 +8,7 @@
   "fidelityfx": "amd_fidelityfx_dx12.dll FidelityFX SDK 1.1.4 (file version 1.0.1.41314), signed by AMD, md5 49230ad94ed6169933cd0457501d9cb4",
   "dittosr": "dittosr/amd_fidelityfx_upscaler_dx12.dll = DittoSR 0.5.4 (github.com/Vancete/DittoSR release v0.5.4, MIT), its build/amd_fidelityfx_dx12.dll renamed, md5 a98003a496aa3105c5f9bebf6588e0cc; dittosr/dittosr.ini from the same release (enabled=1, debug 0, indicator 0), md5 a875b0a6bd22a6de135a2c422a9c2139 (LF line endings); the fork's FFX backend loads it for the live model dittosr from OptiScaler's own folder, FSR 3 when it cannot (\"dittosr_live\": the fork has that patch)",
   "ini": "OptiScaler.ini of the fork (with patch 0002); keys set by py_modules/sgsr3.py ini_values()",
-  "fsr4vk": "amd_fidelityfx_upscaler_vk.dll md5 cccde6927824e061a19f45dd260360ad (the Vela FSR 4 Vulkan provider v0.26.0: FP16 history default on Standard/Fast HDR, neutral 0.5 kAsyncWarp rec4 on npuexact=0, subgroupShuffleUp/Down, VkSpecializationInfo, SPD 1/4 cadence, fused external-exposure, symmetric u15c Log-RCAS, u15_up900, VelaVkPipeCache; GPL-3.0)",
+  "fsr4vk": "amd_fidelityfx_upscaler_vk.dll md5 c37c9520d9dd8c02944dd206441a8f82 (the Vela FSR 4 Vulkan provider v0.30.0: level-transition output surface refresh fix + v0.26.0 features)",
   "fsr4vk_lite": false,
   "patches": [
     "0001",
@@ -94,14 +94,14 @@
   ],
   "fsr4vk_npu": true,
   "npu_layer": "assets/npu/libVkLayer_VELA_npu.so md5 7ec286ded9df88b52632fc8dea71fee9 (VK_LAYER_VELA_npu v0.24.0: unified launcher skip, fsr4dev handshake decoupled from spoof_on, safe BDA/NV_low_latency strip, adaptive thermal + 3-tier HMX sleep, VelaVkPipeCache)",
-  "npu_fg_layer": "assets/npu/libVkLayer_VELA_npufg.so md5 2a18c1798f62b6136352c675938c4f9e (VK_LAYER_VELA_npufg v0.29.0: FrameGen 2.5 with CRT Rolling Scan 120Hz, Low-Latency Reflex pacing, Auto-HUDless protection, 4:3 active crop, hardware display pacing, Split Compare Wipe, Esports Bypass live standby, and Adreno ir3 zero-spill warp)",
-  "npu_sr_layer": "assets/npu/libVkLayer_VELA_npusr.so md5 44980e9a3f6175f785fae09a2a48a9a4 (VK_LAYER_VELA_npusr v0.29.0: Vela StreamBoost color-aware deblock/deband, full scRGB FP16 HDR upscaling, Split Compare Wipe, live-config priority on swapchain recreate, and Enhance 0ms/CuNNy T-NPUSR v4)",
+  "npu_fg_layer": "assets/npu/libVkLayer_VELA_npufg.so md5 b7119c5ca3f98f6a45acf97138b947ec (VK_LAYER_VELA_npufg v0.30.0: sharper HUD/text protection, cleaner fast-motion and thin-line stability, lower ghosting + v0.29.0 features)",
+  "npu_sr_layer": "assets/npu/libVkLayer_VELA_npusr.so md5 0422e47334544522ecf4f4029bfcc60d (VK_LAYER_VELA_npusr v0.30.0: refined detail preservation and deblock cleanup + v0.29.0 features)",
   "fsr3_live": true,
   "dittosr_live": true,
   "vk_live": true,
   "anf_live": true,
   "npu_system": "Vela NPU package 42 (dev fsr4npud + 2.47.0.260601)",
-  "version": "0.29.0",
-  "panel": "Vela 0.29.0: CRT Rolling Scan 120Hz, Low-Latency Reflex, Auto-HUDless Protection, 4:3 Crop, scRGB HDR Upscaling, Vela StreamBoost, Live Compare Wipe, Presets & AC/Battery Switch",
+  "version": "0.30.0",
+  "panel": "Vela 0.30.0: 3-tab independent Upscale & FrameGen presets, cleaner single-screen layout, Custom manual drawer, Vela FG naming across 11 languages",
   "staticfsr": "dxgi.dll md5 24aea9601ff64a9c99dcc80f9c8b5261 (the Resident Evil 4 FSR 2 interceptor, built from interceptor/ of the Vela repository: Level-A hardening + g_cal bounds fix)"
 }

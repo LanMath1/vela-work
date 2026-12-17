@@ -1,0 +1,517 @@
+#version 450
+// DepthV10: Universal Real-Depth Guided Flow Recovery & Disocclusion Detector (16x8 THREAD128, 20x12 Halo)
+// - Depth floor 0.004 (prevents far-plane precision explosion on continuous rock/sky)
+// - Strict cliff gate: (ratW > 1.55 || |z0w - z1w| > 0.08) && curErr2.y > 0.045 && dMax5 / max(bgZ, 0.004) > 1.75
+// - Static HUD protection in kNb12 + strict recovery (sc < 0.52*best && dScore > 0.018 && dv > 3.5px)
+// - Full 20x12 shared-memory halo (4800 B <= 8192 B, zero 32px WG boundary stripes)
+// - Photometric-guarded med5v (lE <= best + 0.015) + bilateral (1 - 0.5*nDis)/(0.015 + nlErr) gated (lE <= best + 0.012)
+// - Bilinear-safe rg8 uDepthOcc encoding: vec2(occ * pick0, occ * (1.0 - pick0))
+#if defined(GL_AMD_gpu_shader_half_float)
+#extension GL_AMD_gpu_shader_half_float : require
+#elif defined(GL_EXT_shader_explicit_arithmetic_types_float16)
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#endif
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_vote : require
+
+layout(local_size_x = 16, local_size_y = 8) in;
+
+layout(set = 0, binding = 0, rgba16f) uniform image2D uFlow;
+layout(set = 0, binding = 1) uniform sampler2D uDepth0;
+layout(set = 0, binding = 2) uniform sampler2D uDepth1;
+layout(set = 0, binding = 3) uniform mediump sampler2D uLuma0;
+layout(set = 0, binding = 4) uniform mediump sampler2D uLuma1;
+layout(set = 0, binding = 5, rg8) writeonly uniform image2D uDepthOcc;
+
+layout(push_constant) uniform PC {
+    int flowW;
+    int flowH;
+    int rev0;  // 1 = Reverse-Z (1.0=near, 0.0=far), 0 = Standard-Z (0.0=near, 1.0=far)
+    int rev1;
+    int flags;
+} pc;
+
+const float kZFloor = 0.004;
+
+// Full 20x12 halo for 16x8 WG: 12*20*(8+4+4+4) = 4800 B <= 8192 B
+shared uvec2 sFl[12][20];
+shared float sZ[12][20];
+shared float sDisocc[12][20];
+shared float sErr[12][20];
+shared uint sAnyCliff;
+
+uvec2 packFl(vec4 f) {
+    return uvec2(packHalf2x16(f.xy), packHalf2x16(f.zw));
+}
+
+vec4 unpackFl(uvec2 p) {
+    return vec4(unpackHalf2x16(p.x), unpackHalf2x16(p.y));
+}
+
+float med5f(float a, float b, float c, float d, float e) {
+    float t;
+    t = min(a, b); b = max(a, b); a = t;
+    t = min(c, d); d = max(c, d); c = t;
+    float lo = max(a, c);
+    float hi = min(b, d);
+    return max(min(lo, hi), min(max(lo, hi), e));
+}
+
+vec4 med5v(vec4 v0, vec4 v1, vec4 v2, vec4 v3, vec4 v4) {
+    return vec4(
+        med5f(v0.x, v1.x, v2.x, v3.x, v4.x),
+        med5f(v0.y, v1.y, v2.y, v3.y, v4.y),
+        med5f(v0.z, v1.z, v2.z, v3.z, v4.z),
+        med5f(v0.w, v1.w, v2.w, v3.w, v4.w)
+    );
+}
+
+float depthToInvZ(float d, int rev) {
+    return clamp((rev != 0) ? d : (1.0 - d), 1e-4, 1.0);
+}
+
+vec2 evalPairErr2(vec2 uv, vec2 fl0, vec2 fl1, vec2 invFlow, float tapRad) {
+    vec2 cu0 = clamp(uv + fl0, vec2(0.0), vec2(1.0));
+    vec2 cu1 = clamp(uv + fl1, vec2(0.0), vec2(1.0));
+    float c0 = max(depthToInvZ(textureLod(uDepth0, cu0, 0.0).r, pc.rev0), kZFloor);
+    float c1 = max(depthToInvZ(textureLod(uDepth1, cu1, 0.0).r, pc.rev1), kZFloor);
+    vec2 ox = vec2(tapRad * invFlow.x, 0.0);
+    vec2 oy = vec2(0.0, tapRad * invFlow.y);
+    float dErr = abs(log2(c0) - log2(c1)) * 0.6931472;
+    float lErr = abs(textureLod(uLuma0, cu0, 0.0).r - textureLod(uLuma1, cu1, 0.0).r);
+    for (int k = 0; k < 4; k++) {
+        vec2 off = (k == 0) ? -ox : ((k == 1) ? ox : ((k == 2) ? -oy : oy));
+        vec2 u0 = clamp(uv + fl0 + off, vec2(0.0), vec2(1.0));
+        vec2 u1 = clamp(uv + fl1 + off, vec2(0.0), vec2(1.0));
+        float z0 = max(depthToInvZ(textureLod(uDepth0, u0, 0.0).r, pc.rev0), kZFloor);
+        float z1 = max(depthToInvZ(textureLod(uDepth1, u1, 0.0).r, pc.rev1), kZFloor);
+        float l0 = textureLod(uLuma0, u0, 0.0).r;
+        float l1 = textureLod(uLuma1, u1, 0.0).r;
+        dErr += abs(log2(z0) - log2(z1)) * 0.6931472;
+        lErr += abs(l0 - l1);
+    }
+    return vec2(dErr, lErr) * 0.2;
+}
+
+float estimateBgZ(vec2 uv, vec2 invFlow, float d0c, float d1c) {
+    float bgZ = min(d0c, d1c);
+    const vec2 kDirs[8] = vec2[8](
+        vec2( 1.0,  0.0), vec2(-1.0,  0.0), vec2(0.0,  1.0), vec2(0.0, -1.0),
+        vec2( 0.707,  0.707), vec2(-0.707,  0.707), vec2(0.707, -0.707), vec2(-0.707, -0.707)
+    );
+    for (int k = 0; k < 8; k++) {
+        vec2 nuv = clamp(uv + kDirs[k] * 8.0 * invFlow, vec2(0.0), vec2(1.0));
+        bgZ = min(bgZ, min(depthToInvZ(textureLod(uDepth0, nuv, 0.0).r, pc.rev0),
+                           depthToInvZ(textureLod(uDepth1, nuv, 0.0).r, pc.rev1)));
+    }
+    return max(bgZ, kZFloor);
+}
+
+void evalCellRecovery(ivec2 cellCoord, ivec2 haloCoord, vec2 flowSz, vec2 invFlow,
+                      out vec4 bestFl, out float zWarped, out float bestLErr,
+                      out bool isCliff, out bool disoccCand, out float occBg, out float pick0,
+                      out vec4 bgFl, out float bgZWarped, out float bgLErr) {
+    ivec2 maxG = ivec2(pc.flowW - 1, pc.flowH - 1);
+    ivec2 pg = clamp(cellCoord, ivec2(0), maxG);
+    vec2 uv = (vec2(pg) + 0.5) * invFlow;
+
+    vec4 fl = unpackFl(sFl[haloCoord.y][haloCoord.x]);
+    bestFl = fl;
+    isCliff = false;
+    disoccCand = false;
+    occBg = 0.0;
+    pick0 = 0.5;
+    bgFl = fl;
+
+    vec2 uW0 = clamp(uv + fl.xy, vec2(0.0), vec2(1.0));
+    vec2 uW1 = clamp(uv + fl.zw, vec2(0.0), vec2(1.0));
+    float d0c = depthToInvZ(textureLod(uDepth0, uv, 0.0).r, pc.rev0);
+    float d1c = depthToInvZ(textureLod(uDepth1, uv, 0.0).r, pc.rev1);
+    float z0w = depthToInvZ(textureLod(uDepth0, uW0, 0.0).r, pc.rev0);
+    float z1w = depthToInvZ(textureLod(uDepth1, uW1, 0.0).r, pc.rev1);
+    zWarped = clamp(0.5 * (z0w + z1w), kZFloor, 1.0);
+    bgZWarped = zWarped;
+
+    float l0c = textureLod(uLuma0, uv, 0.0).r;
+    float l1c = textureLod(uLuma1, uv, 0.0).r;
+    float cLErr = abs(textureLod(uLuma0, uW0, 0.0).r - textureLod(uLuma1, uW1, 0.0).r);
+    bestLErr = cLErr;
+    bgLErr = cLErr;
+
+    vec2 vc480 = (fl.zw - fl.xy) * flowSz;
+    if (dot(vc480, vc480) < 2.25 && ((cLErr < 0.020) || (abs(l0c - l1c) < 0.028 && cLErr < 0.085))) {
+        return;
+    }
+
+    float ratW = max(z0w, z1w) / max(min(z0w, z1w), kZFloor);
+    float d01Rat = max(d0c, d1c) / max(min(d0c, d1c), kZFloor);
+    bool fgCrushed = (min(d0c, d1c) > 0.010) && (d01Rat < 1.35) &&
+                     (max(z0w, z1w) < min(d0c, d1c) * 0.45) &&
+                     (dot(vc480, vc480) > 9.0);
+    bool depCliff = (ratW > 1.55 || abs(z0w - z1w) > 0.08);
+    if (!fgCrushed && !depCliff) return;
+
+    vec2 curErr2 = evalPairErr2(uv, fl.xy, fl.zw, invFlow, 0.75);
+    bestLErr = curErr2.y;
+    bgLErr = bestLErr;
+
+    bool isStatHud = (dot(vc480, vc480) < 2.25) &&
+                     ((curErr2.y < 0.018) || (abs(l0c - l1c) < 0.028 && curErr2.y < 0.085));
+    if (isStatHud) return;
+
+    float bgZ = max(min(d0c, d1c), kZFloor);
+    if (depCliff && curErr2.y > 0.045) {
+        float dMax5 = max(d0c, d1c);
+        const vec2 kCross5[4] = vec2[4](
+            vec2(2.0, 0.0), vec2(-2.0, 0.0), vec2(0.0, 2.0), vec2(0.0, -2.0)
+        );
+        for (int k = 0; k < 4; k++) {
+            vec2 nuv = clamp(uv + kCross5[k] * invFlow, vec2(0.0), vec2(1.0));
+            dMax5 = max(dMax5, max(depthToInvZ(textureLod(uDepth0, nuv, 0.0).r, pc.rev0),
+                                   depthToInvZ(textureLod(uDepth1, nuv, 0.0).r, pc.rev1)));
+        }
+        bgZ = estimateBgZ(uv, invFlow, d0c, d1c);
+        if (dMax5 / max(bgZ, kZFloor) > 1.75) {
+            isCliff = true;
+        }
+    }
+    if (fgCrushed) {
+        isCliff = true;
+    }
+
+    if (!isCliff) return;
+
+    float curLumaErr = curErr2.y;
+    float curScore = curErr2.y + 0.14 * curErr2.x;
+    float bestScore = curScore;
+    bool recovered = false;
+
+    // 1. Static / slow sway near-FG rescue (zero_fl + 4x +/-1-texel weapon sway when fgCrushed)
+    if (fgCrushed || (d0c > bgZ * 1.45 && d01Rat < 1.30 && abs(l0c - l1c) < 0.022)) {
+        if (fgCrushed) {
+            float fgBestSc = 999.0;
+            bool thinNearFg = (min(d0c, d1c) > 0.015);
+            const vec2 kSway[5] = vec2[5](
+                vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(-1.0, 0.0), vec2(0.0, 1.0), vec2(0.0, -1.0)
+            );
+            for (int k = 0; k < 5; k++) {
+                vec2 dv = kSway[k] * invFlow;
+                vec4 flC = vec4(-0.5 * dv, 0.5 * dv);
+                vec2 su0 = clamp(uv + flC.xy, vec2(0.0), vec2(1.0));
+                vec2 su1 = clamp(uv + flC.zw, vec2(0.0), vec2(1.0));
+                float sz0 = depthToInvZ(textureLod(uDepth0, su0, 0.0).r, pc.rev0);
+                float sz1 = depthToInvZ(textureLod(uDepth1, su1, 0.0).r, pc.rev1);
+                if (min(sz0, sz1) > min(d0c, d1c) * 0.60) {
+                    vec2 zErr = evalPairErr2(uv, flC.xy, flC.zw, invFlow, thinNearFg ? 0.25 : 0.75);
+                    float centerLE = abs(textureLod(uLuma0, su0, 0.0).r - textureLod(uLuma1, su1, 0.0).r);
+                    float sc = (thinNearFg ? centerLE : zErr.y) + 0.14 * zErr.x;
+                    if (zErr.x < 0.28 && (thinNearFg ? (centerLE < 0.16) : (zErr.y < 0.085)) && sc < fgBestSc) {
+                        fgBestSc = sc;
+                        bestScore = sc;
+                        bestFl = flC;
+                        bestLErr = thinNearFg ? centerLE : zErr.y;
+                        recovered = true;
+                    }
+                }
+            }
+        } else {
+            vec2 zErr = evalPairErr2(uv, vec2(0.0), vec2(0.0), invFlow, 0.75);
+            float sc = zErr.y + 0.14 * zErr.x;
+            if (zErr.x < 0.25 && zErr.y < 0.032 && sc < curScore * 0.65 && (curScore - sc) > 0.022) {
+                bestScore = sc;
+                bestFl = vec4(0.0);
+                bestLErr = zErr.y;
+                recovered = true;
+            }
+        }
+    }
+
+    // 2. Depth-consistent +/-2, +/-4 neighbors + background fallback scan (protect static HUD!)
+    float bestBgZ = 999.0;
+    float bgLuma = 0.0;
+    bool hasBgFl = false;
+
+    if (!(dot(fl, fl) < 1e-10 && curErr2.y < 0.014)) {
+        const ivec2 kNb12[12] = ivec2[12](
+            ivec2( 2,  0), ivec2(-2,  0), ivec2( 0,  2), ivec2( 0, -2),
+            ivec2( 2,  2), ivec2(-2,  2), ivec2( 2, -2), ivec2(-2, -2),
+            ivec2( 4,  0), ivec2(-4,  0), ivec2( 0,  4), ivec2( 0, -4)
+        );
+        for (int k = 0; k < 12; k++) {
+            ivec2 ng = clamp(pg + kNb12[k], ivec2(0), maxG);
+            vec2 nuv = (vec2(ng) + 0.5) * invFlow;
+            ivec2 nh = haloCoord + kNb12[k];
+            vec4 nfl = (nh.x >= 0 && nh.x < 20 && nh.y >= 0 && nh.y < 12 &&
+                        cellCoord.x + kNb12[k].x >= 0 && cellCoord.x + kNb12[k].x <= maxG.x &&
+                        cellCoord.y + kNb12[k].y >= 0 && cellCoord.y + kNb12[k].y <= maxG.y)
+                ? unpackFl(sFl[nh.y][nh.x])
+                : imageLoad(uFlow, ng);
+            vec2 cu0 = clamp(nuv + nfl.xy, vec2(0.0), vec2(1.0));
+            vec2 cu1 = clamp(nuv + nfl.zw, vec2(0.0), vec2(1.0));
+            float nz0 = depthToInvZ(textureLod(uDepth0, cu0, 0.0).r, pc.rev0);
+            float nz1 = depthToInvZ(textureLod(uDepth1, cu1, 0.0).r, pc.rev1);
+            float nRat = max(nz0, nz1) / max(min(nz0, nz1), kZFloor);
+            float nl0 = textureLod(uLuma0, cu0, 0.0).r;
+            float nl1 = textureLod(uLuma1, cu1, 0.0).r;
+            float nlErr = abs(nl0 - nl1);
+            if (nRat < 1.25 && nlErr < 0.055) {
+                float nMin = min(nz0, nz1);
+                if (nMin <= bgZ * 1.25 && nMin < bestBgZ) {
+                    bestBgZ = nMin;
+                    bgFl = nfl;
+                    bgLuma = 0.5 * (nl0 + nl1);
+                    hasBgFl = true;
+                }
+                vec2 vn480 = (nfl.zw - nfl.xy) * flowSz;
+                float dvPx = length(vn480 - vc480);
+                if (dvPx > 3.5) {
+                    float nl0w = textureLod(uLuma0, clamp(uv + nfl.xy, vec2(0.0), vec2(1.0)), 0.0).r;
+                    float nl1w = textureLod(uLuma1, clamp(uv + nfl.zw, vec2(0.0), vec2(1.0)), 0.0).r;
+                    bool jumpOffStatHud = (abs(l0c - l1c) < 0.032) &&
+                                          (abs(l0c - nl0w) > 0.14) &&
+                                          (abs(l1c - nl1w) > 0.14);
+                    if (!jumpOffStatHud && abs(nl0w - nl1w) < 0.085) {
+                        vec2 cErr = evalPairErr2(uv, nfl.xy, nfl.zw, invFlow, 0.75);
+                        float sc = cErr.y + 0.14 * cErr.x + 0.0020 * dvPx;
+                        if (cErr.x < 0.20 && cErr.y < 0.038 && sc < bestScore * 0.52 && (bestScore - sc) > 0.018) {
+                            bestScore = sc;
+                            bestFl = nfl;
+                            bestLErr = cErr.y;
+                            recovered = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (recovered) {
+        float rz0 = depthToInvZ(textureLod(uDepth0, clamp(uv + bestFl.xy, vec2(0.0), vec2(1.0)), 0.0).r, pc.rev0);
+        float rz1 = depthToInvZ(textureLod(uDepth1, clamp(uv + bestFl.zw, vec2(0.0), vec2(1.0)), 0.0).r, pc.rev1);
+        zWarped = clamp(0.5 * (rz0 + rz1), kZFloor, 1.0);
+    }
+
+    // Extra wider background probe (6/10 px) only for disocclusion bgFl when needed
+    if (!recovered && !hasBgFl) {
+        const ivec2 kBgNb[8] = ivec2[8](
+            ivec2( 6,  0), ivec2(-6,  0), ivec2( 0,  6), ivec2( 0, -6),
+            ivec2(10,  0), ivec2(-10, 0), ivec2( 0, 10), ivec2( 0,-10)
+        );
+        for (int k = 0; k < 8; k++) {
+            ivec2 ng = clamp(pg + kBgNb[k], ivec2(0), maxG);
+            vec2 nuv = (vec2(ng) + 0.5) * invFlow;
+            vec4 nfl = imageLoad(uFlow, ng);
+            vec2 cu0 = clamp(nuv + nfl.xy, vec2(0.0), vec2(1.0));
+            vec2 cu1 = clamp(nuv + nfl.zw, vec2(0.0), vec2(1.0));
+            float nz0 = depthToInvZ(textureLod(uDepth0, cu0, 0.0).r, pc.rev0);
+            float nz1 = depthToInvZ(textureLod(uDepth1, cu1, 0.0).r, pc.rev1);
+            float nRat = max(nz0, nz1) / max(min(nz0, nz1), kZFloor);
+            float nl0 = textureLod(uLuma0, cu0, 0.0).r;
+            float nl1 = textureLod(uLuma1, cu1, 0.0).r;
+            if (nRat < 1.25 && abs(nl0 - nl1) < 0.055) {
+                float nMin = min(nz0, nz1);
+                if (nMin <= bgZ * 1.25 && nMin < bestBgZ) {
+                    bestBgZ = nMin;
+                    bgFl = nfl;
+                    bgLuma = 0.5 * (nl0 + nl1);
+                    hasBgFl = true;
+                }
+            }
+        }
+    }
+
+    // 3. Disocclusion candidate (to be spatially gated across 3x3 in shared memory)
+    if (!recovered && hasBgFl && length((bgFl.zw - bgFl.xy - (fl.zw - fl.xy)) * flowSz) <= 14.0) {
+        vec2 bu0 = clamp(uv + bgFl.xy, vec2(0.0), vec2(1.0));
+        vec2 bu1 = clamp(uv + bgFl.zw, vec2(0.0), vec2(1.0));
+        float z0n = depthToInvZ(textureLod(uDepth0, bu0, 0.0).r, pc.rev0);
+        float z1n = depthToInvZ(textureLod(uDepth1, bu1, 0.0).r, pc.rev1);
+        float ratN = max(z0n, z1n) / max(min(z0n, z1n), kZFloor);
+        if (min(z0n, z1n) <= bgZ * 1.25 && max(z0n, z1n) > bgZ * 1.45 && ratN > 1.45 && curLumaErr > 0.045) {
+            float lUncov = (z0n < z1n) ? textureLod(uLuma0, bu0, 0.0).r : textureLod(uLuma1, bu1, 0.0).r;
+            if (abs(lUncov - bgLuma) < 0.16) {
+                float oBg = smoothstep(1.45, 2.15, ratN);
+                if (oBg > 0.45) {
+                    disoccCand = true;
+                    occBg = oBg;
+                    pick0 = (z0n < z1n) ? 1.0 : 0.0;
+                    bgZWarped = clamp(0.5 * (z0n + z1n), kZFloor, 1.0);
+                    bgLErr = evalPairErr2(uv, bgFl.xy, bgFl.zw, invFlow, 0.75).y;
+                }
+            }
+        }
+    }
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 lid2 = ivec2(gl_LocalInvocationID.xy);
+    uint ulid = gl_LocalInvocationIndex;
+    bool inB = (gid.x < pc.flowW && gid.y < pc.flowH);
+
+    vec2 flowSz = vec2(max(pc.flowW, 1), max(pc.flowH, 1));
+    vec2 invFlow = 1.0 / flowSz;
+    ivec2 maxG = ivec2(pc.flowW - 1, pc.flowH - 1);
+    ivec2 wgBase = ivec2(gl_WorkGroupID.xy) * ivec2(16, 8) - ivec2(2, 2);
+
+    // Stage 1: Cooperative load of 20x12 flow tile (240 cells across 128 threads)
+    if (ulid == 0u) sAnyCliff = 0u;
+    for (uint idx = ulid; idx < 240u; idx += 128u) {
+        int ty = int(idx / 20u);
+        int tx = int(idx) - ty * 20;
+        ivec2 pg = clamp(wgBase + ivec2(tx, ty), ivec2(0), maxG);
+        sFl[ty][tx] = packFl(imageLoad(uFlow, pg));
+        sDisocc[ty][tx] = 0.0;
+        sZ[ty][tx] = kZFloor;
+        sErr[ty][tx] = 0.0;
+    }
+    barrier();
+
+    // Stage 2: Evaluate recovery on 16x8 core first; early-out entire WG if zero cliff pixels!
+    ivec2 sl = lid2 + ivec2(2, 2);
+    vec4 bestFl = vec4(0.0);
+    float zWarped = kZFloor;
+    float bestLErr = 0.0;
+    bool isCliff = false;
+    bool disoccCand = false;
+    float occBg = 0.0;
+    float pick0 = 0.5;
+    vec4 bgFl = vec4(0.0);
+    float bgZWarped = kZFloor;
+    float bgLErr = 0.0;
+
+    if (inB) {
+        evalCellRecovery(gid, sl, flowSz, invFlow,
+                         bestFl, zWarped, bestLErr, isCliff, disoccCand, occBg, pick0, bgFl, bgZWarped, bgLErr);
+    }
+    if (subgroupAny(isCliff)) {
+        if (subgroupElect()) atomicOr(sAnyCliff, 1u);
+    }
+    barrier();
+    if (sAnyCliff == 0u) {
+        if (inB) imageStore(uDepthOcc, gid, vec4(0.0));
+        return;
+    }
+
+    // 52 1px-halo border cells around 16x8 core:
+    // 0..17: top row (hx=1..18, hy=1), 18..35: bottom row (hx=1..18, hy=10),
+    // 36..43: left col (hx=1, hy=2..9), 44..51: right col (hx=18, hy=2..9)
+    ivec2 hPos = ivec2(0);
+    vec4 hBestFl = vec4(0.0);
+    float hZ = kZFloor, hErr = 0.0;
+    bool hDis = false;
+    if (ulid < 52u) {
+        if (ulid < 18u) hPos = ivec2(1 + int(ulid), 1);
+        else if (ulid < 36u) hPos = ivec2(1 + int(ulid - 18u), 10);
+        else if (ulid < 44u) hPos = ivec2(1, 2 + int(ulid - 36u));
+        else hPos = ivec2(18, 2 + int(ulid - 44u));
+
+        bool hCliff, hDisDummy;
+        float hOccBg, hPick0, hBgZ, hBgErr;
+        vec4 hBgFl;
+        evalCellRecovery(wgBase + hPos, hPos, flowSz, invFlow,
+                         hBestFl, hZ, hErr, hCliff, hDisDummy, hOccBg, hPick0, hBgFl, hBgZ, hBgErr);
+        hDis = hDisDummy;
+    }
+    barrier();
+
+    if (inB) {
+        sFl[sl.y][sl.x] = packFl(bestFl);
+        sZ[sl.y][sl.x] = zWarped;
+        sErr[sl.y][sl.x] = bestLErr;
+        sDisocc[sl.y][sl.x] = disoccCand ? 1.0 : 0.0;
+    }
+    if (ulid < 52u) {
+        sFl[hPos.y][hPos.x] = packFl(hBestFl);
+        sZ[hPos.y][hPos.x] = hZ;
+        sErr[hPos.y][hPos.x] = hErr;
+        sDisocc[hPos.y][hPos.x] = hDis ? 1.0 : 0.0;
+    }
+    barrier();
+
+    // Stage 3: 3x3 spatial disocclusion gate on full 18x10 halo (zero WG boundary stripes)
+    float occOut = 0.0;
+    if (inB && disoccCand) {
+        float disSum = 0.0;
+        for (int dy = -1; dy <= 1; dy++) {
+            for (int dx = -1; dx <= 1; dx++) {
+                disSum += sDisocc[sl.y + dy][sl.x + dx];
+            }
+        }
+        if ((disSum * (1.0 / 9.0)) >= 0.40) {
+            bestFl = bgFl;
+            occOut = occBg;
+            bestLErr = bgLErr;
+            zWarped = bgZWarped;
+        }
+    }
+    barrier();
+    if (inB) {
+        sFl[sl.y][sl.x] = packFl(bestFl);
+        sZ[sl.y][sl.x] = zWarped;
+        sErr[sl.y][sl.x] = bestLErr;
+        sDisocc[sl.y][sl.x] = (occOut > 0.0) ? 1.0 : 0.0;
+    }
+    barrier();
+
+    // Stage 4: Photometric-guarded 3x3 cross median on cliff pixels
+    vec2 uv = (vec2(min(gid, maxG)) + 0.5) * invFlow;
+    vec4 medFl = bestFl;
+    if (inB && isCliff) {
+        vec4 candMed = med5v(
+            bestFl,
+            unpackFl(sFl[sl.y][sl.x - 1]),
+            unpackFl(sFl[sl.y][sl.x + 1]),
+            unpackFl(sFl[sl.y - 1][sl.x]),
+            unpackFl(sFl[sl.y + 1][sl.x])
+        );
+        if (length((candMed - bestFl) * vec4(flowSz, flowSz)) >= 0.25) {
+            vec2 medErr = evalPairErr2(uv, candMed.xy, candMed.zw, invFlow, 0.75);
+            if (medErr.y <= bestLErr + 0.015) {
+                medFl = candMed;
+                bestLErr = medErr.y;
+            }
+        }
+    }
+    barrier();
+    if (inB) {
+        sFl[sl.y][sl.x] = packFl(medFl);
+        sErr[sl.y][sl.x] = bestLErr;
+    }
+    barrier();
+
+    if (!inB) return;
+
+    // Stage 5: 3x3 depth-bilateral smooth weighted by (1 - 0.5*nDis)/(0.015 + nlErr), photometric-guarded
+    if (isCliff) {
+        float lzC = log2(max(zWarped, kZFloor));
+        vec4 sumFl = vec4(0.0);
+        float sumW = 0.0;
+        for (int dy = -1; dy <= 1; dy++) {
+            int sy = sl.y + dy;
+            for (int dx = -1; dx <= 1; dx++) {
+                int sx = sl.x + dx;
+                float dlz = log2(max(sZ[sy][sx], kZFloor)) - lzC;
+                float nDis = sDisocc[sy][sx];
+                float nlErr = sErr[sy][sx];
+                float w = exp(-(dlz * dlz) * 16.0) * (1.0 - 0.5 * nDis) / (0.015 + nlErr);
+                sumFl += w * unpackFl(sFl[sy][sx]);
+                sumW += w;
+            }
+        }
+        vec4 finalFl = medFl;
+        if (sumW > 1e-6) {
+            vec4 flBilat = sumFl / sumW;
+            if (length((flBilat - medFl) * vec4(flowSz, flowSz)) < 0.25) {
+                finalFl = flBilat;
+            } else {
+                vec2 biErr = evalPairErr2(uv, flBilat.xy, flBilat.zw, invFlow, 0.75);
+                if (biErr.y <= bestLErr + 0.012) {
+                    finalFl = flBilat;
+                }
+            }
+        }
+        imageStore(uFlow, gid, finalFl);
+    }
+    imageStore(uDepthOcc, gid, vec4(occOut * pick0, occOut * (1.0 - pick0), 0.0, 0.0));
+}

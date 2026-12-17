@@ -294,6 +294,8 @@ void main() {
 
     bool isActive = (mvPx2 > float16_t(3.24) || spread > float16_t(1.8));
     float16_t bestE = float16_t(1.0);
+    bool legacyA0 = (pc.usePrevFlow & 2) != 0;
+    bool lockZero = false;
 
     // Early-out on static/near-static flat blocks (zero texture bandwidth!)
     if (inBounds && isActive) {
@@ -312,7 +314,7 @@ void main() {
         }
         bestE = patchSad4(uv, bestFl, tapStep);
 
-        // A) Collinear / symmetrized midpoint candidate (fixes W8A8 asymmetry between fl0 and fl1)
+        // A) Collinear / symmetrized midpoint candidate + asymmetric half-flow rescue (fixes W8A8 & fast-pan overshoot)
         f16vec2 vTot = fbil.zw - fbil.xy;
         f16vec4 fSym = f16vec4(-tFrac * vTot, (float16_t(1.0) - tFrac) * vTot);
         float16_t eSym = patchSad4(uv, fSym, tapStep);
@@ -330,11 +332,12 @@ void main() {
             }
         }
 
-        // A0) Short-circuit zero-motion & endpoint-stationarity static lock (locks both stationary contours
-        //     and solid UI/background interiors when neither endpoint moved, while preserving crossing objects!)
+        // A0) V10 Static HUD Lock:
+        //     Path 1 (slow local motion): 5x5 |uImg0-uImg1| < 0.012 && min5x5(|v|) < 8.0 && eZero < 0.008 && bestE > 0.020 && eZero < 0.40*bestE
+        //     Path 2 (small static UI over fast pan): 5-tap 0.75px diag max5 < 0.018 && eZero < 0.009 && zSpan > 0.045 && bestE > 0.025 && eZero < 0.35*bestE
         float16_t zc0 = float16_t(texture(uImg0, uv).r);
         float16_t zc1 = float16_t(texture(uImg1, uv).r);
-        if (abs(zc0 - zc1) < float16_t(0.014)) {
+        if (abs(zc0 - zc1) < (legacyA0 ? float16_t(0.014) : float16_t(0.018))) {
             vec2 oz0 = vec2(tapStep.x * 0.75,  tapStep.y * 0.75);
             vec2 oz1 = vec2(tapStep.x * 0.75, -tapStep.y * 0.75);
             float16_t za0 = float16_t(texture(uImg0, uv - oz0).r), zb0 = float16_t(texture(uImg1, uv - oz0).r);
@@ -342,23 +345,59 @@ void main() {
             float16_t za2 = float16_t(texture(uImg0, uv - oz1).r), zb2 = float16_t(texture(uImg1, uv - oz1).r);
             float16_t za3 = float16_t(texture(uImg0, uv + oz1).r), zb3 = float16_t(texture(uImg1, uv + oz1).r);
             float16_t eZero = (abs(za0 - zb0) + abs(za1 - zb1) + abs(za2 - zb2) + abs(za3 - zb3)) * float16_t(0.25);
-            if (eZero < float16_t(0.012)) {
+            if (legacyA0) {
+                if (eZero < float16_t(0.012)) {
+                    float16_t zMin = min(zc0, min(min(za0, za1), min(za2, za3)));
+                    float16_t zMax = max(zc0, max(max(za0, za1), max(za2, za3)));
+                    float16_t zSpan = zMax - zMin;
+                    float16_t eMin = (eZero < float16_t(0.004)) ? float16_t(0.014) : float16_t(0.025);
+                    lockZero = (zSpan > float16_t(0.020)) && (bestE > eMin) && (eZero < bestE * float16_t(0.45));
+                }
+            } else {
+                bool lockSlow = false;
+                if (eZero < float16_t(0.008) && bestE > float16_t(0.020) && eZero < bestE * float16_t(0.40)) {
+                    vec2 vBestPx = vec2(bestFl.zw - bestFl.xy) * outSz;
+                    float minV2 = dot(vBestPx, vBestPx);
+                    ivec2 ci0 = clamp(ivec2(round(cPos)) - medOrig, ivec2(2), ivec2(15));
+                    for (int dy = -1; dy <= 1; dy++) {
+                        for (int dx = -1; dx <= 1; dx++) {
+                            f16vec4 nf = unpackV4h(sMed[ci0.y + dy][ci0.x + dx]);
+                            vec2 nv = vec2(nf.zw - nf.xy) * outSz;
+                            minV2 = min(minV2, dot(nv, nv));
+                        }
+                    }
+                    if (minV2 < 64.0) {
+                        float16_t maxDiff5 = abs(zc0 - zc1);
+                        for (int dy = -2; dy <= 2 && maxDiff5 < float16_t(0.012); dy++) {
+                            for (int dx = -2; dx <= 2; dx++) {
+                                if (dx == 0 && dy == 0) continue;
+                                ivec2 np = clamp(pgid + ivec2(dx, dy), ivec2(0), ivec2(479, 269));
+                                float16_t d = abs(float16_t(texelFetch(uImg0, np, 0).r) - float16_t(texelFetch(uImg1, np, 0).r));
+                                maxDiff5 = max(maxDiff5, d);
+                                if (maxDiff5 >= float16_t(0.012)) break;
+                            }
+                        }
+                        lockSlow = (maxDiff5 < float16_t(0.012));
+                    }
+                }
+                float16_t max5 = max(abs(zc0 - zc1), max(max(abs(za0 - zb0), abs(za1 - zb1)), max(abs(za2 - zb2), abs(za3 - zb3))));
                 float16_t zMin = min(zc0, min(min(za0, za1), min(za2, za3)));
                 float16_t zMax = max(zc0, max(max(za0, za1), max(za2, za3)));
                 float16_t zSpan = zMax - zMin;
-                float16_t eMin = (eZero < float16_t(0.004)) ? float16_t(0.014) : float16_t(0.025);
-                bool lockZero = (zSpan > float16_t(0.020)) && (bestE > eMin) && (eZero < bestE * float16_t(0.45));
-                if (lockZero) {
-                    bestFl = f16vec4(0.0);
-                    bestE = float16_t(0.0);
-                }
+                bool lockUi = (max5 < float16_t(0.018)) && (eZero < float16_t(0.009)) && (zSpan > float16_t(0.045)) &&
+                              (bestE > float16_t(0.025)) && (eZero < bestE * float16_t(0.35));
+                lockZero = lockSlow || lockUi;
+            }
+            if (lockZero) {
+                bestFl = f16vec4(0.0);
+                bestE = float16_t(0.0);
             }
         }
 
         // B2) Agent 2 Exp D Temporal Flow Prior (coherence- & residual-gated to prevent multi-frame contour tearing):
         // Only fetch uPrevFlowTex when current NPU flow has a real photometric residual (bestE > 0.015),
         // bound candidate divergence from fbil in FP32 px, and require a clean low-error win (et < 0.018).
-        if (pc.usePrevFlow != 0 && bestE > float16_t(0.015)) {
+        if ((pc.usePrevFlow & 1) != 0 && bestE > float16_t(0.015)) {
             f16vec4 prevRaw = f16vec4(texture(uPrevFlowTex, uv));
             vec2 pVel = vec2(prevRaw.zw - prevRaw.xy);
             vec2 uvAdv = clamp(uv - pVel, vec2(0.0), vec2(1.0));
@@ -452,10 +491,19 @@ void main() {
             unpackV4h(sRaw[ly1][lid2.x])
         );
         f16vec2 dvMed = ((finalFl.zw - finalFl.xy) - (bestFl.zw - bestFl.xy)) * outSzH;
+        float16_t eMed = float16_t(0.0);
+        bool medChecked = false;
         if (bestE < float16_t(0.018) && dot(dvMed, dvMed) > float16_t(6.25)) {
-            float16_t eMed = patchSad4(uv, finalFl, vec2(1.0 / 480.0, 1.0 / 270.0));
+            eMed = patchSad4(uv, finalFl, vec2(1.0 / 480.0, 1.0 / 270.0));
+            medChecked = true;
             if (bestE < eMed * float16_t(0.55) && (eMed - bestE) > float16_t(0.020)) {
                 finalFl = bestFl;
+            }
+        }
+        if (!legacyA0 && lockZero && any(notEqual(finalFl, f16vec4(0.0)))) {
+            float16_t eChk = medChecked ? eMed : patchSad4(uv, finalFl, vec2(1.0 / 480.0, 1.0 / 270.0));
+            if (eChk > float16_t(0.012)) {
+                finalFl = f16vec4(0.0);
             }
         }
         imageStore(uFlowTex, gid, vec4(finalFl));

@@ -191,6 +191,57 @@ def test_npu_extra_waves_and_presets():
         assert st_bal["sr_deblock"] == 0 and st_bal["esports_bypass"] is False
         assert st_bal["streaming_app"] is None
 
+        # Builtin upscaler preset keeps Universal NPU SR off while enabling FG
+        lo_bi = nx.apply_intent_preset("779", "%command%", "balanced", builtin_upscaler=True)
+        st_bi = nx.status("779", running=False, launch_options=lo_bi)
+        assert st_bi["intent_preset"] == "balanced" and st_bi["sr"] == "off" and st_bi["fg"] is True
+
+        # Switching to custom keeps current settings intact while dropping preset lock & AC auto-switch
+        lo_cu = nx.apply_intent_preset("779", lo_bi, "custom")
+        st_cu = nx.status("779", running=False, launch_options=lo_cu)
+        assert st_cu["intent_preset"] == "custom" and st_cu["fg"] is True and st_cu["ac_auto_switch"] is False
+
+        # Switching to off disables both SR and FG cleanly
+        lo_off = nx.apply_intent_preset("779", lo_cu, "off")
+        st_off = nx.status("779", running=False, launch_options=lo_off)
+        assert st_off["sr"] == "off" and st_off["fg"] is False and "VELA_NPUFG" not in lo_off
+
+        # Independent SR and FG presets (three-tab split)
+        lo_s = nx.apply_sr_preset("780", "%command%", "balanced")
+        st_s = nx.status("780", running=False, launch_options=lo_s)
+        assert st_s["sr"] == "cunny" and st_s["sr_res"] == "game"
+        assert st_s["sr_preset"] == "balanced" and st_s["fg"] is False
+
+        lo_sf = nx.apply_fg_preset("780", lo_s, "endurance")
+        st_sf = nx.status("780", running=False, launch_options=lo_sf)
+        assert st_sf["fg"] is True and st_sf["fg_cap"] == 30 and st_sf["fg_quality"] == "fast"
+        assert st_sf["fg_preset"] == "endurance"
+        assert st_sf["sr"] == "cunny" and st_sf["sr_preset"] == "balanced"
+
+        lo_sf2 = nx.apply_sr_preset("780", lo_sf, "sharpest")
+        st_sf2 = nx.status("780", running=False, launch_options=lo_sf2)
+        assert st_sf2["sr"] == "cunny_hq" and st_sf2["sr_preset"] == "sharpest"
+        assert st_sf2["fg"] is True and st_sf2["fg_cap"] == 30 and st_sf2["fg_preset"] == "endurance"
+
+        lo_man = nx.apply("780", lo_sf2, fg_mult=3)
+        st_man = nx.status("780", running=False, launch_options=lo_man)
+        assert st_man["fg_preset"] == "custom" and st_man["sr_preset"] == "sharpest"
+
+        lo_ac = nx.apply("780", lo_man, ac_auto_switch=True)
+        lo_bat = nx.apply_ac_auto_switch("780", lo_ac, on_ac=False)
+        assert lo_bat is not None
+        st_bat = nx.status("780", running=False, launch_options=lo_bat)
+        assert st_bat["fg_preset"] == "endurance" and st_bat["sr"] == "cunny_hq" and st_bat["sr_preset"] == "sharpest"
+
+        lo_sf_off_sr = nx.apply_sr_preset("780", lo_bat, "off")
+        st_sf_off_sr = nx.status("780", running=False, launch_options=lo_sf_off_sr)
+        assert st_sf_off_sr["sr"] == "off"
+        assert st_sf_off_sr["fg"] is True and st_sf_off_sr["fg_preset"] == "endurance"
+
+        lo_sbi = nx.apply_sr_preset("781", "%command%", "balanced", builtin_upscaler=True)
+        st_sbi = nx.status("781", running=False, launch_options=lo_sbi)
+        assert st_sbi["sr"] == "off" and st_sbi["fg"] is False
+
 
 if __name__ == "__main__":
     test_advisor_power_state_and_base_fps_low()

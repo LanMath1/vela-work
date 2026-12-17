@@ -121,6 +121,8 @@ type NpuExtraState = {
   compare?: number;
   ac_auto_switch?: boolean;
   intent_preset?: "custom" | "endurance" | "balanced" | "sharpest" | "streamboost";
+  sr_preset?: "custom" | "light" | "balanced" | "sharpest" | "streamboost" | null;
+  fg_preset?: "custom" | "endurance" | "balanced" | "sharpest" | "streamboost" | null;
   fg_rife_ready?: boolean;
   fg_ultra_ready?: boolean;
   gs_fps_limit?: number;
@@ -227,7 +229,9 @@ const api = {
   setNvidiaSpoof: wrap<[appid: string, mode: "auto" | "on" | "off"], { nvidia_spoof: "auto" | "on" | "off"; reapplied: boolean }>("set_nvidia_spoof"),
   applyNpuSr: wrap<[appid: string, mode: string | null, launch: string | null, res?: string | null, temporal?: boolean | null, sharp?: number | null, inRes?: SrInResId | null, edgeAa?: number | null], { launch_options: string | null; npu_extra: NpuExtraState; resolution?: string | null }>("apply_npu_sr"),
   applyNpuFg: wrap<[appid: string, on: boolean, launch: string | null, mult?: FgMultId | null, cap?: number | null, quality?: FgQualityId | null, lowfpsGuard?: boolean | null, targetFps?: number | null, antiLag?: boolean | null, overlay?: number | null, latency?: FgLatencyId | null], { launch_options: string | null; npu_extra: NpuExtraState }>("apply_npu_fg"),
-  applyIntentPreset: wrap<[appid: string, preset: "endurance" | "balanced" | "sharpest" | "streamboost", launch: string | null], { launch_options: string | null; npu_extra: NpuExtraState; resolution?: string | null }>("apply_intent_preset"),
+  applyIntentPreset: wrap<[appid: string, preset: "off" | "custom" | "endurance" | "balanced" | "sharpest" | "streamboost", launch: string | null, resolution?: string | null], { launch_options: string | null; npu_extra: NpuExtraState; resolution?: string | null }>("apply_intent_preset"),
+  applySrPreset: wrap<[appid: string, preset: "off" | "custom" | "light" | "balanced" | "sharpest" | "streamboost", launch: string | null, resolution?: string | null], { launch_options: string | null; npu_extra: NpuExtraState; resolution?: string | null }>("apply_sr_preset"),
+  applyFgPreset: wrap<[appid: string, preset: "off" | "custom" | "endurance" | "balanced" | "sharpest" | "streamboost", launch: string | null], { launch_options: string | null; npu_extra: NpuExtraState }>("apply_fg_preset"),
   applyNpuWaves: wrap<[appid: string, launch: string | null, fgReflex?: boolean | null, fgCrtBeam?: boolean | null, fgHudAuto?: boolean | null, fgHudOffset?: number | null, fgHudDebug?: boolean | null, fgCrop4x3?: "auto" | "on" | "off" | null, fgHwPacing?: "auto" | "on" | "off" | null, compare?: number | null, acAutoSwitch?: boolean | null, srDeblock?: number | null, esportsBypass?: boolean | null], { launch_options: string | null; npu_extra: NpuExtraState }>("apply_npu_waves"),
   getSettings: wrap<[], UserSettings>("get_settings"),
   setLang: wrap<[code: LangPref], { lang: LangPref }>("set_lang"),
@@ -339,6 +343,14 @@ const TABS: readonly { id: TabId; labelKey: Key }[] = [
   { id: "fg", labelKey: "ui.tab.fg" },
   { id: "system", labelKey: "ui.tab.system" },
 ];
+type SrProfileId = "off" | "light" | "balanced" | "sharpest" | "streamboost" | "custom";
+type FgProfileId = "off" | "endurance" | "balanced" | "sharpest" | "streamboost" | "custom";
+interface ProfileTile<T extends string> {
+  id: T;
+  title: string;
+  tag: string;
+  disabled?: boolean;
+}
 
 type PillTone = "green" | "blue" | "amber" | "muted";
 const PILL_STYLES: Record<PillTone, CSSProperties> = {
@@ -1045,6 +1057,9 @@ function Content() {
   const visible = useQuickAccessVisible();
   const up = useUpdates(visible);
   const [tab, setTab] = useState<TabId>("upscale");
+  const [srCustomOpen, setSrCustomOpen] = useState<boolean>(false);
+  const [fgCustomOpen, setFgCustomOpen] = useState<boolean>(false);
+  const [fgAdvOpen, setFgAdvOpen] = useState<boolean>(false);
   const [game, setGame] = useState(currentApp());
   const [res, setRes] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -1114,6 +1129,9 @@ function Content() {
     setResetConfirm(false);
     setResetDone(false);
     setDismissedAdv(null);
+    setSrCustomOpen(false);
+    setFgCustomOpen(false);
+    setFgAdvOpen(false);
   }, [game?.appid]);
   useEffect(() => {
     if (srResRestart && (!gs?.running || game?.appid !== srResRestart)) {
@@ -1257,13 +1275,81 @@ function Content() {
     const r = await api.applyNpuFg(game.appid, fgOn, launch, mult ?? null, cap ?? null, quality ?? null, lowfpsGuard ?? null, targetFps ?? null, antiLag ?? null, overlay ?? null, latency ?? null);
     if (typeof r.launch_options === "string" && r.launch_options !== launch) await setLaunch(r.launch_options);
   });
-  const pickIntentPreset = (preset: "endurance" | "balanced" | "sharpest" | "streamboost") => run(async () => {
-    if (!game) return;
-    const launch = await launchOptions(game.appid);
-    const r = await api.applyIntentPreset(game.appid, preset, launch);
-    if (typeof r.launch_options === "string" && r.launch_options !== launch) await setLaunch(r.launch_options);
-    if (r.resolution) await setOverride(r.resolution);
-  });
+  const pickSrProfile = (pid: SrProfileId) => {
+    if (pid === "custom") {
+      setSrCustomOpen(true);
+      const curSrOn = (supported && model !== "off") || srModel !== "off";
+      if (!curSrOn || nx?.sr_preset === "custom") return;
+    } else {
+      setSrCustomOpen(false);
+    }
+    return run(async () => {
+      if (!game) return;
+      const launch = await launchOptions(game.appid);
+      const r = await api.applySrPreset(game.appid, pid, launch, res);
+      if (typeof r.launch_options === "string" && r.launch_options !== launch) await setLaunch(r.launch_options);
+      if (r.resolution) await setOverride(r.resolution);
+    });
+  };
+  const pickFgProfile = (pid: FgProfileId) => {
+    if (pid === "custom") {
+      setFgCustomOpen(true);
+      if (!nx?.fg || nx?.fg_preset === "custom") return;
+    } else {
+      setFgCustomOpen(false);
+    }
+    return run(async () => {
+      if (!game) return;
+      const launch = await launchOptions(game.appid);
+      const r = await api.applyFgPreset(game.appid, pid, launch);
+      if (typeof r.launch_options === "string" && r.launch_options !== launch) await setLaunch(r.launch_options);
+    });
+  };
+  const renderProfileGrid = <T extends string>(
+    tiles: readonly ProfileTile<T>[],
+    activeId: T,
+    onPick: (id: T) => void,
+    rightTag?: string | null,
+    rightBlue?: boolean,
+  ): ReactNode => (
+    <Focusable style={{ display: "flex", flexDirection: "column", gap: 5 }} flow-children="column">
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "1px 2px 0" }}>
+        <span style={SECTION_LABEL}>{t("npu_extra.intent.label")}</span>
+        {rightTag ? (
+          <span style={{ fontSize: 10.5, color: rightBlue ? "#7dd3fc" : "#94a3b8", fontWeight: rightBlue ? 600 : 400 }}>
+            {rightTag}
+          </span>
+        ) : null}
+      </div>
+      {chunkPairs(tiles).map((pair, rIdx) => (
+        <Focusable key={rIdx} style={{ display: "flex", gap: 6 }} flow-children="row">
+          {pair.map((tile) => {
+            const lit = activeId === tile.id;
+            return (
+              <VelaBtn
+                key={tile.id}
+                variant="tile"
+                active={lit}
+                disabled={!!tile.disabled}
+                busy={busy}
+                preferredFocus={lit}
+                onClick={() => (!lit || tile.id === "custom") && onPick(tile.id)}
+                style={{ padding: "7px 9px" }}
+              >
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 4 }}>
+                  <span style={{ fontSize: 12, fontWeight: 700, color: "#fff", ...ELLIPSIS }}>{tile.title}</span>
+                  {lit && <span style={{ fontSize: 11, fontWeight: 700, color: "#7dd3fc", flexShrink: 0 }}>✓</span>}
+                </div>
+                <div style={{ fontSize: 10, color: lit ? "#e0f2fe" : "#94a3b8", marginTop: 1, ...ELLIPSIS }}>
+                  {tile.tag}
+                </div>
+              </VelaBtn>
+            );
+          })}
+        </Focusable>
+      ))}
+    </Focusable>
+  );
   const updateNpuWaves = (opts: {
     fgReflex?: boolean; fgCrtBeam?: boolean; fgHudAuto?: boolean; fgHudOffset?: number;
     fgHudDebug?: boolean; fgCrop4x3?: "auto" | "on" | "off"; fgHwPacing?: "auto" | "on" | "off";
@@ -1281,48 +1367,6 @@ function Content() {
     );
     if (typeof r.launch_options === "string" && r.launch_options !== launch) await setLaunch(r.launch_options);
   });
-  const renderIntentBar = () => {
-    if (!nx) return null;
-    const curIntent = nx.intent_preset ?? "custom";
-    const pwr = gs?.power_state;
-    const pwrTag = pwr?.on_ac === true ? t("npu_extra.pwr.ac") : pwr?.on_ac === false ? t("npu_extra.pwr.bat") : null;
-    const presetRows = chunkPairs(["endurance", "balanced", "sharpest", "streamboost"] as const);
-    return (
-      <Focusable style={{ display: "flex", flexDirection: "column", gap: 4 }} flow-children="column">
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "1px 2px 0" }}>
-          <span style={SECTION_LABEL}>{t("npu_extra.intent.label")}</span>
-          {nx.streaming_app ? (
-            <span style={{ fontSize: 10.5, color: "#7dd3fc", fontWeight: 600 }}>
-              {t("npu_extra.intent.streamTag")} · {nx.streaming_app}
-            </span>
-          ) : pwrTag ? (
-            <span style={{ fontSize: 10.5, color: "#94a3b8" }}>{pwrTag}</span>
-          ) : null}
-        </div>
-        {presetRows.map((pair, rIdx) => (
-          <Focusable key={rIdx} style={{ display: "flex", gap: 4 }} flow-children="row">
-            {pair.map((pid) => {
-              const lit = curIntent === pid;
-              return (
-                <VelaBtn key={pid} variant="tile" active={lit} busy={busy}
-                  onClick={() => pickIntentPreset(pid)}
-                  style={{ flex: 1, padding: "6px 4px", textAlign: "center", fontSize: 11, fontWeight: lit ? 700 : 600, ...ELLIPSIS }}>
-                  {t(`npu_extra.intent.${pid}` as Key)}
-                </VelaBtn>
-              );
-            })}
-          </Focusable>
-        ))}
-        <VelaToggleRow
-          label={t("npu_extra.acAuto.label")}
-          description={t("npu_extra.acAuto.desc")}
-          checked={!!nx.ac_auto_switch}
-          busy={busy}
-          onChange={(v: boolean) => updateNpuWaves({ acAutoSwitch: v })}
-        />
-      </Focusable>
-    );
-  };
   const renderCompareBar = () => {
     if (!nx) return null;
     const curCmp = nx.compare ?? 0;
@@ -1717,6 +1761,83 @@ function Content() {
     if (!ready || !gs) {
       return <div style={{ ...CARD, fontSize: 12, color: "#94a3b8" }}>{err ?? t("t.loading")}</div>;
     }
+    const dispW = srTel?.outW || srTel?.inW || (typeof window !== "undefined" ? window.screen?.width : 0) || 1920;
+    const dispH = srTel?.outH || srTel?.inH || (typeof window !== "undefined" ? window.screen?.height : 0) || 1080;
+    const is1440 = dispH >= 1350;
+    const is1800 = dispH >= 1750;
+    const is16x10 = dispW > 0 && dispH > 0 && (dispW / dispH) < 1.70;
+    const quickInResOpts: readonly { id: SrInResId; label: string }[] = is1440
+      ? [
+          { id: "720p", label: "720p (2×)" },
+          ...(is16x10 ? [{ id: "800p" as const, label: "800p (2×)" }] : []),
+          ...(is1800 && is16x10 ? [{ id: "900p" as const, label: "900p (2×)" }] : []),
+          { id: "960p", label: "960p (1.5×)" },
+        ]
+      : is16x10
+        ? [{ id: "600p", label: "600p (2×)" }, { id: "800p", label: "800p (1.5×)" }]
+        : [{ id: "540p", label: "540p (2×)" }, { id: "720p", label: "720p (1.5×)" }];
+    const curSharp = nx && typeof nx.sr_sharp === "number" ? nx.sr_sharp : 0;
+    const curDeblock = nx && typeof nx.sr_deblock === "number" ? nx.sr_deblock : 0;
+    const curEdgeAa = nx && typeof nx.sr_edge_aa === "number" ? nx.sr_edge_aa : 2;
+    const renderUniversalSrStatus = (): ReactNode => {
+      if (!nx) return null;
+      return (
+        <>
+          {busy ? (
+            <div style={HINT_LINE}>{t("t.busy")}</div>
+          ) : srNeedsRestart ? (
+            <div style={AMBER_PILL}>↻ {srModel !== "off" ? t("npu_extra.sr.restartOn") : t("npu_extra.sr.restartOff")}</div>
+          ) : srResRestart === game.appid && gs.running ? (
+            <div style={AMBER_PILL}>↻ {t("npu_extra.sr.resReset")}</div>
+          ) : !nx.sr_ready && srModel === "off" ? (
+            <div style={AMBER_PILL}>
+              {cdspMissing
+                ? t("sys.npuNoCdspNote")
+                : nx.sr_installed
+                  ? t("npu_extra.sr.svcDown")
+                  : t("npu_extra.sr.needPkg")}
+            </div>
+          ) : srSurfCap && srTel ? (
+            <Focusable style={{ display: "flex", flexDirection: "column", gap: 6 }} flow-children="column">
+              <div style={AMBER_PILL}>
+                {t("npu_extra.sr.surfCap", { inW: srTel.inW, inH: srTel.inH, outW: srTel.outW, outH: srTel.outH })}
+              </div>
+              <VelaBtn busy={busy} onClick={() => run(async () => { await setOverride("Default"); })}>
+                {t("npu_extra.sr.resetRes")}
+              </VelaBtn>
+            </Focusable>
+          ) : srNpuErr ? (
+            <div style={AMBER_PILL}>
+              {t("npu_extra.sr.npuErr")}
+            </div>
+          ) : srIdleRes && srTel ? (
+            <Focusable style={{ display: "flex", flexDirection: "column", gap: 6 }} flow-children="column">
+              <div style={AMBER_PILL}>
+                {t("npu_extra.sr.idleRes", { inW: srTel.inW, inH: srTel.inH })}
+              </div>
+              <Focusable style={{ display: "flex", gap: 5 }} flow-children="row">
+                {quickInResOpts.map((q) => (
+                  <VelaBtn key={q.id} variant="tile" busy={busy}
+                    onClick={() => pickNpuSr(srModel, srRes, !!nx.sr_temporal, curSharp, q.id, curEdgeAa)}
+                    style={{ padding: "6px 4px", textAlign: "center", fontSize: 11, fontWeight: 600 }}>
+                    {q.label}
+                  </VelaBtn>
+                ))}
+              </Focusable>
+            </Focusable>
+          ) : gs.running && srModel !== "off" && srTel?.state === "active" ? (
+            <div style={{ ...HINT_LINE, color: "#6ee7b7", fontWeight: 500 }}>
+              ● {t("npu_extra.sr.active")} · {srTel.graph === "enhance_0ms" ? t("npu_extra.sr.enhance") : srTel.graph === "ewa_jinc2_0ms" ? t("npu_extra.sr.enhance") : (srTel.graph?.startsWith("cunny_8x32_") || srTel.graph?.startsWith("cunny8x32_")) ? t("npu_extra.sr.cunnyHq") : (srTel.graph?.startsWith("cunny_") || srTel.graph?.startsWith("cunny4x32_")) ? t("npu_extra.sr.cunny") : srTel.graph?.startsWith("qsr_") ? "QuickSRNet" : srModel === "cunny_hq" ? t("npu_extra.sr.cunnyHq") : srModel === "enhance" ? t("npu_extra.sr.enhance") : srModel === "cunny" ? t("npu_extra.sr.cunny") : "QuickSRNet"} · {srTel.inW}×{srTel.inH} → {srTel.outW}×{srTel.outH} · {srTel.npuMs.toFixed(1)} ms
+            </div>
+          ) : srModel !== "off" ? (
+            <div style={HINT_LINE}>
+              {t("npu_extra.sr.hint")}
+            </div>
+          ) : null}
+          {renderConflicts(srConflicts)}
+        </>
+      );
+    };
     const renderUniversalSr = (compact: boolean): ReactNode => {
       if (!nx) return null;
       const availModels: SrModelInfo[] = nx.sr_models && nx.sr_models.length > 0
@@ -1735,26 +1856,8 @@ function Content() {
           ok: m.ready,
         })),
       ];
-      const curSharp = typeof nx.sr_sharp === "number" ? nx.sr_sharp : 0;
-      const curDeblock = typeof nx.sr_deblock === "number" ? nx.sr_deblock : 0;
-      const curEdgeAa = typeof nx.sr_edge_aa === "number" ? nx.sr_edge_aa : 2;
       const sharpLevels: readonly number[] = [0, 1, 2, 3];
       const curInRes: SrInResId = nx.sr_in_res ?? "auto";
-      const dispW = srTel?.outW || srTel?.inW || (typeof window !== "undefined" ? window.screen?.width : 0) || 1920;
-      const dispH = srTel?.outH || srTel?.inH || (typeof window !== "undefined" ? window.screen?.height : 0) || 1080;
-      const is1440 = dispH >= 1350;
-      const is1800 = dispH >= 1750;
-      const is16x10 = dispW > 0 && dispH > 0 && (dispW / dispH) < 1.70;
-      const quickInResOpts: readonly { id: SrInResId; label: string }[] = is1440
-        ? [
-            { id: "720p", label: "720p (2×)" },
-            ...(is16x10 ? [{ id: "800p" as const, label: "800p (2×)" }] : []),
-            ...(is1800 && is16x10 ? [{ id: "900p" as const, label: "900p (2×)" }] : []),
-            { id: "960p", label: "960p (1.5×)" },
-          ]
-        : is16x10
-          ? [{ id: "600p", label: "600p (2×)" }, { id: "800p", label: "800p (1.5×)" }]
-          : [{ id: "540p", label: "540p (2×)" }, { id: "720p", label: "720p (1.5×)" }];
       const inResOpts: readonly { id: SrInResId; label: string }[] = [
         { id: "auto", label: t("pic.auto") },
         ...quickInResOpts,
@@ -1764,18 +1867,15 @@ function Content() {
       ];
       return (
         <Focusable style={{ display: "flex", flexDirection: "column", gap: compact ? 6 : 7 }} flow-children="column">
-          {compact && (
-            <div style={{ ...SECTION_LABEL, paddingTop: 6, borderTop: "1px solid rgba(255,255,255,0.08)" }}>
-              {t("npu_extra.sr.fallbackHead")}
-            </div>
-          )}
+          <div style={compact ? { ...SECTION_LABEL, paddingTop: 6, borderTop: "1px solid rgba(255,255,255,0.08)" } : SECTION_LABEL}>
+            {t(compact ? "npu_extra.sr.fallbackHead" : "npu_extra.sr.modelLabel")}
+          </div>
           {chunkPairs(modelTiles).map((pair, idx) => (
             <Focusable key={idx} style={{ display: "flex", gap: 6 }} flow-children="row">
               {pair.map((m) => {
                 const lit = srModel === m.id;
                 return (
                   <VelaBtn key={m.id} variant="tile" active={lit} disabled={!m.ok} busy={busy}
-                    preferredFocus={!compact && lit}
                     onClick={() => !lit && pickNpuSr(m.id, "game")}
                     style={{ padding: compact ? "7px 9px" : "9px 10px" }}>
                     <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 4 }}>
@@ -1861,58 +1961,7 @@ function Content() {
             </Focusable>
           )}
           {srModel !== "off" && renderCompareBar()}
-          {busy ? (
-            <div style={HINT_LINE}>{t("t.busy")}</div>
-          ) : srNeedsRestart ? (
-            <div style={AMBER_PILL}>↻ {srModel !== "off" ? t("npu_extra.sr.restartOn") : t("npu_extra.sr.restartOff")}</div>
-          ) : srResRestart === game.appid && gs.running ? (
-            <div style={AMBER_PILL}>↻ {t("npu_extra.sr.resReset")}</div>
-          ) : !nx.sr_ready && srModel === "off" ? (
-            <div style={AMBER_PILL}>
-              {cdspMissing
-                ? t("sys.npuNoCdspNote")
-                : nx.sr_installed
-                  ? t("npu_extra.sr.svcDown")
-                  : t("npu_extra.sr.needPkg")}
-            </div>
-          ) : srSurfCap && srTel ? (
-            <Focusable style={{ display: "flex", flexDirection: "column", gap: 6 }} flow-children="column">
-              <div style={AMBER_PILL}>
-                {t("npu_extra.sr.surfCap", { inW: srTel.inW, inH: srTel.inH, outW: srTel.outW, outH: srTel.outH })}
-              </div>
-              <VelaBtn busy={busy} onClick={() => run(async () => { await setOverride("Default"); })}>
-                {t("npu_extra.sr.resetRes")}
-              </VelaBtn>
-            </Focusable>
-          ) : srNpuErr ? (
-            <div style={AMBER_PILL}>
-              {t("npu_extra.sr.npuErr")}
-            </div>
-          ) : srIdleRes && srTel ? (
-            <Focusable style={{ display: "flex", flexDirection: "column", gap: 6 }} flow-children="column">
-              <div style={AMBER_PILL}>
-                {t("npu_extra.sr.idleRes", { inW: srTel.inW, inH: srTel.inH })}
-              </div>
-              <Focusable style={{ display: "flex", gap: 5 }} flow-children="row">
-                {quickInResOpts.map((q) => (
-                  <VelaBtn key={q.id} variant="tile" busy={busy}
-                    onClick={() => pickNpuSr(srModel, srRes, !!nx.sr_temporal, curSharp, q.id, curEdgeAa)}
-                    style={{ padding: "6px 4px", textAlign: "center", fontSize: 11, fontWeight: 600 }}>
-                    {q.label}
-                  </VelaBtn>
-                ))}
-              </Focusable>
-            </Focusable>
-          ) : gs.running && srModel !== "off" && srTel?.state === "active" ? (
-            <div style={{ ...HINT_LINE, color: "#6ee7b7", fontWeight: 500 }}>
-              ● {t("npu_extra.sr.active")} · {srTel.graph === "enhance_0ms" ? t("npu_extra.sr.enhance") : srTel.graph === "ewa_jinc2_0ms" ? t("npu_extra.sr.enhance") : (srTel.graph?.startsWith("cunny_8x32_") || srTel.graph?.startsWith("cunny8x32_")) ? t("npu_extra.sr.cunnyHq") : (srTel.graph?.startsWith("cunny_") || srTel.graph?.startsWith("cunny4x32_")) ? t("npu_extra.sr.cunny") : srTel.graph?.startsWith("qsr_") ? "QuickSRNet" : srModel === "cunny_hq" ? t("npu_extra.sr.cunnyHq") : srModel === "enhance" ? t("npu_extra.sr.enhance") : srModel === "cunny" ? t("npu_extra.sr.cunny") : "QuickSRNet"} · {srTel.inW}×{srTel.inH} → {srTel.outW}×{srTel.outH} · {srTel.npuMs.toFixed(1)} ms
-            </div>
-          ) : srModel !== "off" ? (
-            <div style={HINT_LINE}>
-              {t("npu_extra.sr.hint")}
-            </div>
-          ) : null}
-          {renderConflicts(srConflicts)}
+          {renderUniversalSrStatus()}
         </Focusable>
       );
     };
@@ -2100,107 +2149,148 @@ function Content() {
       } else if (on) {
         foot = <div style={HINT_LINE}>{menuHint(gs.scan?.inputs, s3?.menu_hint ?? "")}</div>;
       }
+      const srRightTag = nx?.streaming_app ? `${t("npu_extra.intent.streamTag")} · ${nx.streaming_app}` : null;
+      const builtinTiles: ProfileTile<SrProfileId>[] = [
+        { id: "off", title: t("npu_extra.intent.off"), tag: t("npu_extra.intent.offTag") },
+        { id: "balanced", title: t("npu_extra.intent.balanced"), tag: offered.get("fsr4fast") ? "FSR 4 Fast" : t("pic.auto") },
+        { id: "sharpest", title: t("npu_extra.sr.quality"), tag: offered.get("fsr4") ? "FSR 4" : t("pic.auto") },
+        { id: "custom", title: t("npu_extra.intent.custom"), tag: t("npu_extra.intent.customTag") },
+      ];
+      const builtinIsCustom = (s3?.live?.fastgrid ?? 0) !== 0 || s3?.live?.npuexact === 0 || s3?.live?.npu === 0;
+      const activeSrProfile: SrProfileId = srCustomOpen
+        ? "custom"
+        : (model === "off" && srModel === "off")
+          ? "off"
+          : (srModel !== "off" || nx?.sr_preset === "custom" || builtinIsCustom)
+            ? "custom"
+            : nx?.sr_preset === "balanced"
+              ? "balanced"
+              : nx?.sr_preset === "sharpest"
+                ? "sharpest"
+                : model === "fsr4fast"
+                  ? "balanced"
+                  : model === "fsr4"
+                    ? "sharpest"
+                    : "custom";
+      const showManual = activeSrProfile === "custom";
       return (
-        <Focusable style={{ display: "flex", flexDirection: "column", gap: 6 }} flow-children="column">
-          <VelaBtn variant="tile" active={offAct} busy={busy} preferredFocus={offAct}
-            onClick={() => !offAct && pick("off")}
-            style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "8px 11px" }}>
-            <span style={{ fontSize: 13, fontWeight: 700, color: "#fff" }}>{t("off_title")}</span>
-            <span style={{ fontSize: 11, fontWeight: offAct ? 600 : 400, color: offAct ? "#e0f2fe" : "#94a3b8" }}>
-              {offAct ? `✓ ${modelTag("off")}` : modelTag("off")}
-            </span>
-          </VelaBtn>
-          {chunkPairs(offeredModels).map((pair, idx) => (
-            <Focusable key={idx} style={{ display: "flex", gap: 6 }} flow-children="row">
-              {pair.map((m) => {
-                const lit = model === m;
-                const ok = !!offered.get(m);
-                const sub = ok ? modelTag(m) : why.get(m) === "chip_no_fsr4" ? t("ui.needs8g2") : t("not_in_build");
-                return (
-                  <VelaBtn key={m} variant="tile" active={lit} disabled={!ok} busy={busy} preferredFocus={lit}
-                    onClick={() => !lit && pick(m)}>
-                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 4 }}>
-                      <span style={{ fontSize: 12.5, fontWeight: 700, color: "#fff", ...ELLIPSIS }}>
-                        {MODEL_NAME[m]}
-                      </span>
-                      {lit && <span style={{ fontSize: 11, fontWeight: 700, color: "#7dd3fc", flexShrink: 0 }}>✓</span>}
-                    </div>
-                    <div style={{ fontSize: 10.5, color: lit ? "#e0f2fe" : "#94a3b8", marginTop: 2, ...ELLIPSIS }}>{sub}</div>
-                  </VelaBtn>
-                );
-              })}
+        <Focusable style={{ display: "flex", flexDirection: "column", gap: 7 }} flow-children="column">
+          {renderProfileGrid(builtinTiles, activeSrProfile, pickSrProfile, srRightTag, !!srRightTag)}
+          {!showManual && (
+            <Focusable style={{ display: "flex", flexDirection: "column", gap: 6 }} flow-children="column">
+              {foot}
+              {renderConflicts(launchWarnings)}
+              {model !== "off" && nx && nx.sr !== "off" && (
+                <VelaBtn busy={busy} onClick={() => pickNpuSr("off")}>
+                  {t("ui.disableUniversal")}
+                </VelaBtn>
+              )}
             </Focusable>
-          ))}
-          {(model === "fsr4" || model === "fsr4fast") && !!s3?.live?.npu && (
-            <VelaToggleRow
-              label={t("fsr4.lowLat")}
-              description={t("fsr4.lowLatDesc")}
-              checked={s3?.live?.npuexact === 0}
-              busy={busy}
-              onChange={(lowLat: boolean) => setNpuExactLive(!lowLat)}
-            />
           )}
-          {(model === "fsr4" || model === "fsr4fast") && (!!s3?.npu?.ready || s3?.live?.npu === 0) && (
-            <VelaToggleRow
-              label={t("fsr4.gpuFallback")}
-              description={t("fsr4.gpuFallbackDesc")}
-              checked={s3?.live?.npu === 0}
-              busy={busy}
-              onChange={(gpuOnly: boolean) => setFsr4GpuFallback(gpuOnly)}
-            />
-          )}
-          {model === "fsr4fast" && (() => {
-            const outMatch = s3?.log?.output?.match(/x(\d+)$/);
-            const outH = outMatch ? Number(outMatch[1]) : 1080;
-            if (outH > 1080) return null;
-            const curGrid = s3?.live?.fastgrid ?? 0;
-            const gridOpts: { id: number; label: string; note: string }[] = outH <= 800
-              ? [
-                  { id: 0, label: t("fastgrid.auto"), note: t("fastgrid.autoNote") },
-                  { id: 540, label: t("fastgrid.540"), note: t("fastgrid.540Note") },
-                ]
-              : [
-                  { id: 0, label: t("fastgrid.auto"), note: t("fastgrid.autoNote") },
-                  { id: 810, label: t("fastgrid.810"), note: t("fastgrid.810Note") },
-                  { id: 720, label: t("fastgrid.720"), note: t("fastgrid.720Note") },
-                  { id: 648, label: t("fastgrid.648"), note: t("fastgrid.648Note") },
-                ];
-            if (curGrid === 540 && !gridOpts.some((g) => g.id === 540)) {
-              gridOpts.push({ id: 540, label: t("fastgrid.540"), note: t("fastgrid.540Note") });
-            }
-            return (
-              <Focusable style={{ display: "flex", flexDirection: "column", gap: 5, paddingTop: 4 }} flow-children="column">
-                <div style={SECTION_LABEL}>{t("fastgrid.label")}</div>
-                {chunkPairs(gridOpts).map((pair, idx) => (
-                  <Focusable key={idx} style={{ display: "flex", gap: 6 }} flow-children="row">
-                    {pair.map((g) => {
-                      const lit = curGrid === g.id;
-                      return (
-                        <VelaBtn key={g.id} variant="tile" active={lit} busy={busy}
-                          onClick={() => !lit && pickFastGrid(g.id)}
-                          style={{ padding: "6px 9px" }}>
-                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 4 }}>
-                            <span style={{ fontSize: 11.5, fontWeight: 700, color: "#fff", ...ELLIPSIS }}>{g.label}</span>
-                            {lit && <span style={{ fontSize: 10.5, fontWeight: 700, color: "#7dd3fc", flexShrink: 0 }}>✓</span>}
-                          </div>
-                          <div style={{ fontSize: 10, color: lit ? "#e0f2fe" : "#94a3b8", marginTop: 1, ...ELLIPSIS }}>{g.note}</div>
-                        </VelaBtn>
-                      );
-                    })}
+          {showManual && (
+            <Focusable style={{ display: "flex", flexDirection: "column", gap: 6, paddingTop: 6, borderTop: "1px solid rgba(255,255,255,0.10)" }} flow-children="column">
+              <div style={SECTION_LABEL}>{t("npu_extra.sr.modelLabel")}</div>
+              <VelaBtn variant="tile" active={offAct} busy={busy}
+                onClick={() => !offAct && pick("off")}
+                style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "8px 11px" }}>
+                <span style={{ fontSize: 13, fontWeight: 700, color: "#fff" }}>{t("off_title")}</span>
+                <span style={{ fontSize: 11, fontWeight: offAct ? 600 : 400, color: offAct ? "#e0f2fe" : "#94a3b8" }}>
+                  {offAct ? `✓ ${modelTag("off")}` : modelTag("off")}
+                </span>
+              </VelaBtn>
+              {chunkPairs(offeredModels).map((pair, idx) => (
+                <Focusable key={idx} style={{ display: "flex", gap: 6 }} flow-children="row">
+                  {pair.map((m) => {
+                    const lit = model === m;
+                    const ok = !!offered.get(m);
+                    const sub = ok ? modelTag(m) : why.get(m) === "chip_no_fsr4" ? t("ui.needs8g2") : t("not_in_build");
+                    return (
+                      <VelaBtn key={m} variant="tile" active={lit} disabled={!ok} busy={busy}
+                        onClick={() => !lit && pick(m)}>
+                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 4 }}>
+                          <span style={{ fontSize: 12.5, fontWeight: 700, color: "#fff", ...ELLIPSIS }}>
+                            {MODEL_NAME[m]}
+                          </span>
+                          {lit && <span style={{ fontSize: 11, fontWeight: 700, color: "#7dd3fc", flexShrink: 0 }}>✓</span>}
+                        </div>
+                        <div style={{ fontSize: 10.5, color: lit ? "#e0f2fe" : "#94a3b8", marginTop: 2, ...ELLIPSIS }}>{sub}</div>
+                      </VelaBtn>
+                    );
+                  })}
+                </Focusable>
+              ))}
+              {(model === "fsr4" || model === "fsr4fast") && !!s3?.live?.npu && (
+                <VelaToggleRow
+                  label={t("fsr4.lowLat")}
+                  description={t("fsr4.lowLatDesc")}
+                  checked={s3?.live?.npuexact === 0}
+                  busy={busy}
+                  onChange={(lowLat: boolean) => setNpuExactLive(!lowLat)}
+                />
+              )}
+              {(model === "fsr4" || model === "fsr4fast") && (!!s3?.npu?.ready || s3?.live?.npu === 0) && (
+                <VelaToggleRow
+                  label={t("fsr4.gpuFallback")}
+                  description={t("fsr4.gpuFallbackDesc")}
+                  checked={s3?.live?.npu === 0}
+                  busy={busy}
+                  onChange={(gpuOnly: boolean) => setFsr4GpuFallback(gpuOnly)}
+                />
+              )}
+              {model === "fsr4fast" && (() => {
+                const outMatch = s3?.log?.output?.match(/x(\d+)$/);
+                const outH = outMatch ? Number(outMatch[1]) : 1080;
+                if (outH > 1080) return null;
+                const curGrid = s3?.live?.fastgrid ?? 0;
+                const gridOpts: { id: number; label: string; note: string }[] = outH <= 800
+                  ? [
+                      { id: 0, label: t("fastgrid.auto"), note: t("fastgrid.autoNote") },
+                      { id: 540, label: t("fastgrid.540"), note: t("fastgrid.540Note") },
+                    ]
+                  : [
+                      { id: 0, label: t("fastgrid.auto"), note: t("fastgrid.autoNote") },
+                      { id: 810, label: t("fastgrid.810"), note: t("fastgrid.810Note") },
+                      { id: 720, label: t("fastgrid.720"), note: t("fastgrid.720Note") },
+                      { id: 648, label: t("fastgrid.648"), note: t("fastgrid.648Note") },
+                    ];
+                if (curGrid === 540 && !gridOpts.some((g) => g.id === 540)) {
+                  gridOpts.push({ id: 540, label: t("fastgrid.540"), note: t("fastgrid.540Note") });
+                }
+                return (
+                  <Focusable style={{ display: "flex", flexDirection: "column", gap: 5, paddingTop: 4 }} flow-children="column">
+                    <div style={SECTION_LABEL}>{t("fastgrid.label")}</div>
+                    {chunkPairs(gridOpts).map((pair, idx) => (
+                      <Focusable key={idx} style={{ display: "flex", gap: 6 }} flow-children="row">
+                        {pair.map((g) => {
+                          const lit = curGrid === g.id;
+                          return (
+                            <VelaBtn key={g.id} variant="tile" active={lit} busy={busy}
+                              onClick={() => !lit && pickFastGrid(g.id)}
+                              style={{ padding: "6px 9px" }}>
+                              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 4 }}>
+                                <span style={{ fontSize: 11.5, fontWeight: 700, color: "#fff", ...ELLIPSIS }}>{g.label}</span>
+                                {lit && <span style={{ fontSize: 10.5, fontWeight: 700, color: "#7dd3fc", flexShrink: 0 }}>✓</span>}
+                              </div>
+                              <div style={{ fontSize: 10, color: lit ? "#e0f2fe" : "#94a3b8", marginTop: 1, ...ELLIPSIS }}>{g.note}</div>
+                            </VelaBtn>
+                          );
+                        })}
+                      </Focusable>
+                    ))}
                   </Focusable>
-                ))}
-              </Focusable>
-            );
-          })()}
-          {foot}
-          {renderConflicts(launchWarnings)}
-          {model === "off" && nx && !blocked && (nx.sr_layer || nx.sr !== "off") && renderUniversalSr(true)}
-          {model !== "off" && nx && nx.sr !== "off" && (
-            <VelaBtn busy={busy} onClick={() => pickNpuSr("off")}>
-              {t("ui.disableUniversal")}
-            </VelaBtn>
+                );
+              })()}
+              {foot}
+              {renderConflicts(launchWarnings)}
+              {model === "off" && nx && !blocked && (nx.sr_layer || nx.sr !== "off") && renderUniversalSr(true)}
+              {model !== "off" && nx && nx.sr !== "off" && (
+                <VelaBtn busy={busy} onClick={() => pickNpuSr("off")}>
+                  {t("ui.disableUniversal")}
+                </VelaBtn>
+              )}
+              {renderTargetOverride()}
+            </Focusable>
           )}
-          {renderTargetOverride()}
         </Focusable>
       );
     }
@@ -2210,8 +2300,6 @@ function Content() {
     }
 
     const noBuiltinInputs = !blocked && gs.check.reason !== "non_steam" && (gs.check.reason === "no_inputs" || (gs.scan?.inputs?.length ?? 0) === 0);
-    const bestUniversalModel: SrModelId = "cunny";
-    const bestUniversalLabel = "CuNNy";
 
     if (!nx || blocked || (!nx.sr_layer && nx.sr === "off")) {
       return (
@@ -2238,33 +2326,56 @@ function Content() {
       );
     }
 
-    // Any-Game Universal NPU Upscaler: show a friendly 1-click CTA when the game has no built-in upscaler DLLs (VELA-7DYZXK)
+    const srRightTag = nx.streaming_app ? `${t("npu_extra.intent.streamTag")} · ${nx.streaming_app}` : null;
+    const srLocked = !nx.sr_ready && !nx.sr_layer;
+    const uniTiles: ProfileTile<SrProfileId>[] = [
+      { id: "off", title: t("npu_extra.intent.off"), tag: t("npu_extra.intent.offTag") },
+      { id: "light", title: t("npu_extra.sr.enhance"), tag: t("npu_extra.sr.enhanceTag"), disabled: !nx.sr_layer },
+      { id: "balanced", title: t("npu_extra.intent.balanced"), tag: t("npu_extra.sr.cunnyTag"), disabled: srLocked },
+      { id: "sharpest", title: t("npu_extra.sr.quality"), tag: t("npu_extra.sr.cunnyHqTag"), disabled: srLocked },
+      { id: "streamboost", title: t("npu_extra.intent.streamboost"), tag: t("npu_extra.intent.streamSrTag"), disabled: srLocked },
+      { id: "custom", title: t("npu_extra.intent.custom"), tag: t("npu_extra.intent.customTag") },
+    ];
+    const activeUniProfile: SrProfileId = srCustomOpen
+      ? "custom"
+      : srModel === "off"
+        ? "off"
+        : (nx.sr_preset === "light" || nx.sr_preset === "balanced" || nx.sr_preset === "sharpest" || nx.sr_preset === "streamboost")
+          ? nx.sr_preset
+          : nx.sr_preset === "custom"
+            ? "custom"
+            : srModel === "enhance"
+              ? "light"
+              : srModel === "cunny_hq"
+                ? "sharpest"
+                : srModel === "cunny"
+                  ? ((nx.sr_deblock ?? 0) >= 2 ? "streamboost" : "balanced")
+                  : "custom";
+    const showUniManual = activeUniProfile === "custom";
     return (
-      <Focusable style={{ display: "flex", flexDirection: "column", gap: 6 }} flow-children="column">
-        {noBuiltinInputs && srModel === "off" && (
-          <Focusable style={{ ...CARD, display: "flex", flexDirection: "column", gap: 6 }} flow-children="column">
-            <div style={{ fontSize: 12.5, fontWeight: 700, color: "#fff" }}>{t("ui.noBuiltinTitle")}</div>
-            <div style={SMALL}>{t("ui.noBuiltinDesc")}</div>
-            {nx.sr_ready ? (
-              <VelaBtn
-                variant="primary"
-                busy={busy}
-                preferredFocus={true}
-                onClick={() => pickNpuSr(bestUniversalModel, "game")}
-              >
-                {t("ui.enableUniversalCta", { model: bestUniversalLabel })}
-              </VelaBtn>
-            ) : (
-              <VelaBtn variant="primary" onClick={() => setTab("system")}>
-                {t("ui.openNpuSetup")}
-              </VelaBtn>
+      <Focusable style={{ display: "flex", flexDirection: "column", gap: 7 }} flow-children="column">
+        {renderProfileGrid(uniTiles, activeUniProfile, pickSrProfile, srRightTag, !!srRightTag)}
+        {!showUniManual && (
+          <Focusable style={{ display: "flex", flexDirection: "column", gap: 6 }} flow-children="column">
+            {activeUniProfile === "off" && !nx.sr_ready && (
+              <Focusable style={{ ...CARD, display: "flex", flexDirection: "column", gap: 6 }} flow-children="column">
+                {noBuiltinInputs && <div style={SMALL}>{t("ui.noBuiltinDesc")}</div>}
+                <VelaBtn variant="primary" onClick={() => setTab("system")}>
+                  {t("ui.openNpuSetup")}
+                </VelaBtn>
+              </Focusable>
             )}
+            {renderUniversalSrStatus()}
+            {renderConflicts(launchWarnings)}
           </Focusable>
         )}
-        {renderIntentBar()}
-        {renderUniversalSr(false)}
-        {renderConflicts(launchWarnings)}
-        {renderTargetOverride()}
+        {showUniManual && (
+          <Focusable style={{ display: "flex", flexDirection: "column", gap: 6, paddingTop: 6, borderTop: "1px solid rgba(255,255,255,0.10)" }} flow-children="column">
+            {renderUniversalSr(false)}
+            {renderConflicts(launchWarnings)}
+            {renderTargetOverride()}
+          </Focusable>
+        )}
       </Focusable>
     );
   };
@@ -2323,21 +2434,114 @@ function Content() {
       { id: 3, title: "3×", note: t("npu_extra.fg.mult3") },
       { id: 4, title: "4×", note: t("npu_extra.fg.mult4") },
     ];
-    return (
-      <Focusable style={{ display: "flex", flexDirection: "column", gap: 7 }} flow-children="column">
-        {renderIntentBar()}
-        <VelaToggleRow
-          label={t("npu_extra.fg.label")}
-          description={fgDesc}
-          checked={nx.fg}
-          disabled={!nx.fg_ready && !nx.fg}
-          busy={busy}
-          preferredFocus={true}
-          onChange={(v: boolean) => toggleNpuFg(v)}
-        />
+    const pwr = gs.power_state;
+    const pwrTag = pwr?.on_ac === true ? t("npu_extra.pwr.ac") : pwr?.on_ac === false ? t("npu_extra.pwr.bat") : null;
+    const fgRightTag = nx.streaming_app ? `${t("npu_extra.intent.streamTag")} · ${nx.streaming_app}` : pwrTag;
+    const fgLocked = !nx.fg_ready && !nx.fg;
+    const fgProfileTiles: ProfileTile<FgProfileId>[] = [
+      { id: "off", title: t("npu_extra.intent.off"), tag: t("npu_extra.fg.offTag") },
+      { id: "balanced", title: t("npu_extra.intent.balanced"), tag: t("npu_extra.fg.balancedTag"), disabled: fgLocked },
+      { id: "endurance", title: t("npu_extra.intent.endurance"), tag: t("npu_extra.intent.enduranceTag"), disabled: fgLocked },
+      { id: "sharpest", title: t("npu_extra.intent.sharpest"), tag: t("npu_extra.fg.sharpestTag"), disabled: fgLocked },
+      { id: "streamboost", title: t("npu_extra.intent.streamboost"), tag: t("npu_extra.fg.streamTag"), disabled: fgLocked },
+      { id: "custom", title: t("npu_extra.intent.custom"), tag: t("npu_extra.intent.customTag") },
+    ];
+    const activeFgProfile: FgProfileId = fgCustomOpen
+      ? "custom"
+      : !nx.fg
+        ? "off"
+        : (nx.fg_preset === "endurance" || nx.fg_preset === "balanced" || nx.fg_preset === "sharpest" || nx.fg_preset === "streamboost")
+          ? nx.fg_preset
+          : "custom";
+    const showFgManual = activeFgProfile === "custom";
+    const fgAlerts = (
+      <>
         {cdspMissing && !nx.fg_ready && !nx.fg && (
           <div style={AMBER_PILL}>{t("sys.npuNoCdspNote")}</div>
         )}
+        {fgSteamCap && (
+          <div style={AMBER_PILL}>
+            {(nx.gs_refresh ?? 0) > (nx.gs_fps_limit ?? 0)
+              ? t("npu_extra.fg.steamCapHz", {
+                  lim: nx.gs_fps_limit ?? 60,
+                  hz: nx.gs_refresh ?? 60,
+                  mult: curMultNum,
+                  real: Math.round((nx.gs_fps_limit ?? 60) / curMultNum),
+                  target: (nx.gs_refresh ?? 0) >= 90 ? String(nx.gs_refresh) : t("off_title"),
+                })
+              : t("npu_extra.fg.steamCap", {
+                  lim: nx.gs_fps_limit ?? 60,
+                  mult: curMultNum,
+                  real: Math.round((nx.gs_fps_limit ?? 60) / curMultNum),
+                  target: (nx.gs_refresh ?? 0) >= 90 ? String(nx.gs_refresh) : t("off_title"),
+                })}
+          </div>
+        )}
+        {gs.running && nx.fg && fgTel?.state === "low_fps" && (
+          <Focusable style={{ display: "flex", flexDirection: "column", gap: 5 }} flow-children="column">
+            <div style={AMBER_PILL}>
+              {t("npu_extra.fg.pausedHintResume", {
+                fps: Math.round(fgTel.baseFps),
+                resume: Math.round(fgTel.resumeFps ?? 20),
+              })}
+            </div>
+            <VelaBtn variant="primary" busy={busy} onClick={() => toggleNpuFg(true, curMult, curCap, curQual, false)}>
+              {t("npu_extra.fg.keepRunning")}
+            </VelaBtn>
+          </Focusable>
+        )}
+        {nx.fg && nx.fg_lowfps_guard === false && (
+          <VelaBtn busy={busy} onClick={() => toggleNpuFg(true, curMult, curCap, curQual, true)}
+            style={{ fontSize: 11, padding: "5px 9px" }}>
+            {t("npu_extra.fg.reenableGuard")}
+          </VelaBtn>
+        )}
+        {(() => {
+          const npuUpscalerActive = (supported && (model === "fsr4" || model === "fsr4fast" || model === "anf")) || srModel !== "off";
+          const advAlreadyShown = gs.advisor?.id === "npu_try_fg_fast" && dismissedAdv !== `${game.appid}:${gs.advisor.id}` && !needRestart && !hasConflict;
+          const showFastTip = !advAlreadyShown && !!(nx.fg && curQual !== "fast" && npuUpscalerActive && (
+            fgTel?.state === "low_fps"
+            || (gs.running && fgTel && fgTel.npuMs >= 3.5 && fgTel.baseFps > 0 && fgTel.baseFps < 35)
+            || curMultNum >= 3
+          ));
+          if (!showFastTip) return null;
+          return (
+            <Focusable style={{ display: "flex", flexDirection: "column", gap: 5 }} flow-children="column">
+              <div style={AMBER_PILL}>{t("npu_extra.fg.fastTip")}</div>
+              <VelaBtn busy={busy} onClick={() => toggleNpuFg(true, curMult, curCap, "fast")}>
+                {t("npu_extra.fg.switchFast")}
+              </VelaBtn>
+            </Focusable>
+          );
+        })()}
+        {(() => {
+          const lowLatStr = (s3?.log?.low_latency ?? "").toLowerCase();
+          const showLfxTip = !!(gs.running && nx.fg && lowLatStr.includes("latencyflex") && (
+            fgTel?.state === "low_fps" || (fgTel && fgTel.baseFps > 0 && fgTel.baseFps < 30)
+          ));
+          return showLfxTip ? <div style={AMBER_PILL}>{t("npu_extra.fg.latencyFlexTip")}</div> : null;
+        })()}
+        {renderConflicts(fgConflicts)}
+        {busy && <div style={HINT_LINE}>{t("t.busy")}</div>}
+        {fgNeedsRestart && (
+          <div style={AMBER_PILL}>↻ {nx.fg ? t("npu_extra.fg.restartOn") : t("npu_extra.fg.restartOff")}</div>
+        )}
+      </>
+    );
+    return (
+      <Focusable style={{ display: "flex", flexDirection: "column", gap: 7 }} flow-children="column">
+        {renderProfileGrid(fgProfileTiles, activeFgProfile, pickFgProfile, fgRightTag, !!nx.streaming_app)}
+        {!showFgManual && fgAlerts}
+        {showFgManual && (
+          <Focusable style={{ display: "flex", flexDirection: "column", gap: 7, paddingTop: 6, borderTop: "1px solid rgba(255,255,255,0.10)" }} flow-children="column">
+            <VelaToggleRow
+              label={t("npu_extra.fg.label")}
+              description={fgDesc}
+              checked={nx.fg}
+              disabled={!nx.fg_ready && !nx.fg}
+              busy={busy}
+              onChange={(v: boolean) => toggleNpuFg(v)}
+            />
         {nx.fg && (
           <Focusable style={{ display: "flex", flexDirection: "column", gap: 5 }} flow-children="column">
             {chunkPairs(multOpts).map((pair, idx) => (
@@ -2486,176 +2690,122 @@ function Content() {
           </Focusable>
         )}
         {nx.fg && (
-          <VelaToggleRow
-            label={t("npu_extra.fg.esportsBypass")}
-            description={t("npu_extra.fg.esportsBypassDesc")}
-            checked={!!nx.esports_bypass}
-            busy={busy}
-            onChange={(v: boolean) => updateNpuWaves({ esportsBypass: v })}
-          />
-        )}
-        {nx.fg && (
-          <VelaToggleRow
-            label={t("npu_extra.fg.antiLag")}
-            description={t("npu_extra.fg.antiLagDesc")}
-            checked={curAntiLag}
-            busy={busy}
-            onChange={(v: boolean) => toggleNpuFg(true, curMult, curCap, curQual, nx.fg_lowfps_guard ?? true, curTargetFps, v, curOverlay)}
-          />
-        )}
-        {nx.fg && (
-          <VelaToggleRow
-            label={t("npu_extra.fg.reflex")}
-            description={t("npu_extra.fg.reflexDesc")}
-            checked={nx.fg_reflex ?? true}
-            busy={busy}
-            onChange={(v: boolean) => updateNpuWaves({ fgReflex: v })}
-          />
-        )}
-        {nx.fg && (
-          <VelaToggleRow
-            label={t("npu_extra.fg.crtBeam")}
-            description={t("npu_extra.fg.crtBeamDesc")}
-            checked={!!nx.fg_crt_beam}
-            busy={busy}
-            onChange={(v: boolean) => updateNpuWaves({ fgCrtBeam: v })}
-          />
-        )}
-        {nx.fg && (
-          <Focusable style={{ display: "flex", flexDirection: "column", gap: 4 }} flow-children="column">
-            <VelaToggleRow
-              label={t("npu_extra.fg.hudAuto")}
-              description={t("npu_extra.fg.hudAutoDesc")}
-              checked={!!nx.fg_hud_auto}
-              busy={busy}
-              onChange={(v: boolean) => updateNpuWaves({ fgHudAuto: v })}
-            />
-            {nx.fg_hud_auto && (
-              <>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "1px 2px 0" }}>
-                  <span style={SECTION_LABEL}>{t("npu_extra.fg.hudOffset")}</span>
-                  <span style={{ fontSize: 10.5, color: "#7dd3fc" }}>{nx.fg_hud_offset ?? 0}</span>
-                </div>
-                <Focusable style={{ display: "flex", gap: 3 }} flow-children="row">
-                  {([0, 1, 2, 3, 4] as const).map((off) => {
-                    const lit = (nx.fg_hud_offset ?? 0) === off;
-                    return (
-                      <VelaBtn key={off} variant="tile" active={lit} busy={busy}
-                        onClick={() => !lit && updateNpuWaves({ fgHudOffset: off })}
-                        style={{ flex: 1, padding: "5px 2px", textAlign: "center", fontSize: 11, fontWeight: lit ? 700 : 600 }}>
-                        {off}
-                      </VelaBtn>
-                    );
-                  })}
-                </Focusable>
-                <VelaToggleRow
-                  label={t("npu_extra.fg.hudDebug")}
-                  description={t("npu_extra.fg.hudDebugDesc")}
-                  checked={!!nx.fg_hud_debug}
-                  busy={busy}
-                  onChange={(v: boolean) => updateNpuWaves({ fgHudDebug: v })}
-                />
-              </>
-            )}
-          </Focusable>
-        )}
-        {nx.fg && (
-          <Focusable style={{ display: "flex", flexDirection: "column", gap: 4 }} flow-children="column">
-            <div style={SECTION_LABEL}>{t("npu_extra.fg.crop4x3")}</div>
-            <Focusable style={{ display: "flex", gap: 4 }} flow-children="row">
-              {(["auto", "on", "off"] as const).map((m) => {
-                const lit = (nx.fg_crop_4x3 ?? "auto") === m;
-                return (
-                  <VelaBtn key={m} variant="tile" active={lit} busy={busy}
-                    onClick={() => !lit && updateNpuWaves({ fgCrop4x3: m })}
-                    style={{ flex: 1, padding: "5px 3px", textAlign: "center", fontSize: 11, fontWeight: lit ? 700 : 600 }}>
-                    {t(`npu_extra.tri.${m}` as Key)}
-                  </VelaBtn>
-                );
-              })}
-            </Focusable>
-            <div style={SECTION_LABEL}>{t("npu_extra.fg.hwPacing")}</div>
-            <Focusable style={{ display: "flex", gap: 4 }} flow-children="row">
-              {(["auto", "on", "off"] as const).map((m) => {
-                const lit = (nx.fg_hw_pacing ?? "auto") === m;
-                return (
-                  <VelaBtn key={m} variant="tile" active={lit} busy={busy}
-                    onClick={() => !lit && updateNpuWaves({ fgHwPacing: m })}
-                    style={{ flex: 1, padding: "5px 3px", textAlign: "center", fontSize: 11, fontWeight: lit ? 700 : 600 }}>
-                    {t(`npu_extra.tri.${m}` as Key)}
-                  </VelaBtn>
-                );
-              })}
-            </Focusable>
-          </Focusable>
-        )}
-        {nx.fg && renderCompareBar()}
-        {fgSteamCap && (
-          <div style={AMBER_PILL}>
-            {(nx.gs_refresh ?? 0) > (nx.gs_fps_limit ?? 0)
-              ? t("npu_extra.fg.steamCapHz", {
-                  lim: nx.gs_fps_limit ?? 60,
-                  hz: nx.gs_refresh ?? 60,
-                  mult: curMultNum,
-                  real: Math.round((nx.gs_fps_limit ?? 60) / curMultNum),
-                  target: (nx.gs_refresh ?? 0) >= 90 ? String(nx.gs_refresh) : t("off_title"),
-                })
-              : t("npu_extra.fg.steamCap", {
-                  lim: nx.gs_fps_limit ?? 60,
-                  mult: curMultNum,
-                  real: Math.round((nx.gs_fps_limit ?? 60) / curMultNum),
-                  target: (nx.gs_refresh ?? 0) >= 90 ? String(nx.gs_refresh) : t("off_title"),
-                })}
-          </div>
-        )}
-        {gs.running && nx.fg && fgTel?.state === "low_fps" && (
-          <Focusable style={{ display: "flex", flexDirection: "column", gap: 5 }} flow-children="column">
-            <div style={AMBER_PILL}>
-              {t("npu_extra.fg.pausedHintResume", {
-                fps: Math.round(fgTel.baseFps),
-                resume: Math.round(fgTel.resumeFps ?? 20),
-              })}
-            </div>
-            <VelaBtn variant="primary" busy={busy} onClick={() => toggleNpuFg(true, curMult, curCap, curQual, false)}>
-              {t("npu_extra.fg.keepRunning")}
-            </VelaBtn>
-          </Focusable>
-        )}
-        {nx.fg && nx.fg_lowfps_guard === false && (
-          <VelaBtn busy={busy} onClick={() => toggleNpuFg(true, curMult, curCap, curQual, true)}
-            style={{ fontSize: 11, padding: "5px 9px" }}>
-            {t("npu_extra.fg.reenableGuard")}
+          <VelaBtn
+            variant="action"
+            active={fgAdvOpen}
+            onClick={() => setFgAdvOpen((o) => !o)}
+            style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, padding: "6px 9px", fontSize: 11.5 }}
+          >
+            <span style={{ fontWeight: 600 }}>{t("npu_extra.fg.advanced")}</span>
+            <span style={{ fontSize: 11, color: fgAdvOpen ? "#e0f2fe" : "#94a3b8" }}>{fgAdvOpen ? "▾" : "▸"}</span>
           </VelaBtn>
         )}
-        {(() => {
-          const npuUpscalerActive = (supported && (model === "fsr4" || model === "fsr4fast" || model === "anf")) || srModel !== "off";
-          const advAlreadyShown = gs.advisor?.id === "npu_try_fg_fast" && dismissedAdv !== `${game.appid}:${gs.advisor.id}` && !needRestart && !hasConflict;
-          const showFastTip = !advAlreadyShown && !!(nx.fg && curQual !== "fast" && npuUpscalerActive && (
-            fgTel?.state === "low_fps"
-            || (gs.running && fgTel && fgTel.npuMs >= 3.5 && fgTel.baseFps > 0 && fgTel.baseFps < 35)
-            || curMultNum >= 3
-          ));
-          if (!showFastTip) return null;
-          return (
-            <Focusable style={{ display: "flex", flexDirection: "column", gap: 5 }} flow-children="column">
-              <div style={AMBER_PILL}>{t("npu_extra.fg.fastTip")}</div>
-              <VelaBtn busy={busy} onClick={() => toggleNpuFg(true, curMult, curCap, "fast")}>
-                {t("npu_extra.fg.switchFast")}
-              </VelaBtn>
+        {nx.fg && fgAdvOpen && (
+          <Focusable style={{ display: "flex", flexDirection: "column", gap: 6 }} flow-children="column">
+            <VelaToggleRow
+              label={t("npu_extra.acAuto.label")}
+              description={t("npu_extra.acAuto.desc")}
+              checked={!!nx.ac_auto_switch}
+              busy={busy}
+              onChange={(v: boolean) => updateNpuWaves({ acAutoSwitch: v })}
+            />
+            <VelaToggleRow
+              label={t("npu_extra.fg.esportsBypass")}
+              description={t("npu_extra.fg.esportsBypassDesc")}
+              checked={!!nx.esports_bypass}
+              busy={busy}
+              onChange={(v: boolean) => updateNpuWaves({ esportsBypass: v })}
+            />
+            <VelaToggleRow
+              label={t("npu_extra.fg.antiLag")}
+              description={t("npu_extra.fg.antiLagDesc")}
+              checked={curAntiLag}
+              busy={busy}
+              onChange={(v: boolean) => toggleNpuFg(true, curMult, curCap, curQual, nx.fg_lowfps_guard ?? true, curTargetFps, v, curOverlay)}
+            />
+            <VelaToggleRow
+              label={t("npu_extra.fg.reflex")}
+              description={t("npu_extra.fg.reflexDesc")}
+              checked={nx.fg_reflex ?? true}
+              busy={busy}
+              onChange={(v: boolean) => updateNpuWaves({ fgReflex: v })}
+            />
+            <VelaToggleRow
+              label={t("npu_extra.fg.crtBeam")}
+              description={t("npu_extra.fg.crtBeamDesc")}
+              checked={!!nx.fg_crt_beam}
+              busy={busy}
+              onChange={(v: boolean) => updateNpuWaves({ fgCrtBeam: v })}
+            />
+            <Focusable style={{ display: "flex", flexDirection: "column", gap: 4 }} flow-children="column">
+              <VelaToggleRow
+                label={t("npu_extra.fg.hudAuto")}
+                description={t("npu_extra.fg.hudAutoDesc")}
+                checked={!!nx.fg_hud_auto}
+                busy={busy}
+                onChange={(v: boolean) => updateNpuWaves({ fgHudAuto: v })}
+              />
+              {nx.fg_hud_auto && (
+                <>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "1px 2px 0" }}>
+                    <span style={SECTION_LABEL}>{t("npu_extra.fg.hudOffset")}</span>
+                    <span style={{ fontSize: 10.5, color: "#7dd3fc" }}>{nx.fg_hud_offset ?? 0}</span>
+                  </div>
+                  <Focusable style={{ display: "flex", gap: 3 }} flow-children="row">
+                    {([0, 1, 2, 3, 4] as const).map((off) => {
+                      const lit = (nx.fg_hud_offset ?? 0) === off;
+                      return (
+                        <VelaBtn key={off} variant="tile" active={lit} busy={busy}
+                          onClick={() => !lit && updateNpuWaves({ fgHudOffset: off })}
+                          style={{ flex: 1, padding: "5px 2px", textAlign: "center", fontSize: 11, fontWeight: lit ? 700 : 600 }}>
+                          {off}
+                        </VelaBtn>
+                      );
+                    })}
+                  </Focusable>
+                  <VelaToggleRow
+                    label={t("npu_extra.fg.hudDebug")}
+                    description={t("npu_extra.fg.hudDebugDesc")}
+                    checked={!!nx.fg_hud_debug}
+                    busy={busy}
+                    onChange={(v: boolean) => updateNpuWaves({ fgHudDebug: v })}
+                  />
+                </>
+              )}
             </Focusable>
-          );
-        })()}
-        {(() => {
-          const lowLatStr = (s3?.log?.low_latency ?? "").toLowerCase();
-          const showLfxTip = !!(gs.running && nx.fg && lowLatStr.includes("latencyflex") && (
-            fgTel?.state === "low_fps" || (fgTel && fgTel.baseFps > 0 && fgTel.baseFps < 30)
-          ));
-          return showLfxTip ? <div style={AMBER_PILL}>{t("npu_extra.fg.latencyFlexTip")}</div> : null;
-        })()}
-        {renderConflicts(fgConflicts)}
-        {busy && <div style={HINT_LINE}>{t("t.busy")}</div>}
-        {fgNeedsRestart && (
-          <div style={AMBER_PILL}>↻ {nx.fg ? t("npu_extra.fg.restartOn") : t("npu_extra.fg.restartOff")}</div>
+            <Focusable style={{ display: "flex", flexDirection: "column", gap: 4 }} flow-children="column">
+              <div style={SECTION_LABEL}>{t("npu_extra.fg.crop4x3")}</div>
+              <Focusable style={{ display: "flex", gap: 4 }} flow-children="row">
+                {(["auto", "on", "off"] as const).map((m) => {
+                  const lit = (nx.fg_crop_4x3 ?? "auto") === m;
+                  return (
+                    <VelaBtn key={m} variant="tile" active={lit} busy={busy}
+                      onClick={() => !lit && updateNpuWaves({ fgCrop4x3: m })}
+                      style={{ flex: 1, padding: "5px 3px", textAlign: "center", fontSize: 11, fontWeight: lit ? 700 : 600 }}>
+                      {t(`npu_extra.tri.${m}` as Key)}
+                    </VelaBtn>
+                  );
+                })}
+              </Focusable>
+              <div style={SECTION_LABEL}>{t("npu_extra.fg.hwPacing")}</div>
+              <Focusable style={{ display: "flex", gap: 4 }} flow-children="row">
+                {(["auto", "on", "off"] as const).map((m) => {
+                  const lit = (nx.fg_hw_pacing ?? "auto") === m;
+                  return (
+                    <VelaBtn key={m} variant="tile" active={lit} busy={busy}
+                      onClick={() => !lit && updateNpuWaves({ fgHwPacing: m })}
+                      style={{ flex: 1, padding: "5px 3px", textAlign: "center", fontSize: 11, fontWeight: lit ? 700 : 600 }}>
+                      {t(`npu_extra.tri.${m}` as Key)}
+                    </VelaBtn>
+                  );
+                })}
+              </Focusable>
+            </Focusable>
+            {renderCompareBar()}
+          </Focusable>
+        )}
+            {fgAlerts}
+          </Focusable>
         )}
       </Focusable>
     );
@@ -2876,14 +3026,18 @@ function Content() {
           </div>
         </PanelSectionRow>
 
-        {/* Top 3-Tab Bar (full width so labels never clip; LB / RB shortcuts still active) */}
+        {/* Top 3-Tab Bar (full width so labels never clip; LB / RB shortcuts switch tabs) */}
         <PanelSectionRow>
           <Focusable style={{ display: "flex", gap: 5, marginBottom: 7 }} flow-children="row">
             {TABS.map((tb) => {
               const act = tab === tb.id;
               let dotColor: string | null = null;
-              if (tb.id === "upscale" && srTabOn) dotColor = srNeedsRestart || kitNeedsRestart || status?.dot === YELLOW || status?.dot === RED || srSurfCap || srNpuErr || srIdleRes || srWaiting ? DOT_AMBER : DOT_GREEN;
-              if (tb.id === "fg" && fgTabOn) dotColor = fgNeedsRestart || fgLowFps ? DOT_AMBER : DOT_BLUE;
+              if (tb.id === "upscale" && srTabOn) {
+                dotColor = srNeedsRestart || kitNeedsRestart || status?.dot === YELLOW || status?.dot === RED || srSurfCap || srNpuErr || srIdleRes || srWaiting ? DOT_AMBER : DOT_GREEN;
+              }
+              if (tb.id === "fg" && fgTabOn) {
+                dotColor = fgNeedsRestart || fgLowFps ? DOT_AMBER : DOT_BLUE;
+              }
               if (tb.id === "system" && sysBadge) dotColor = DOT_AMBER;
               return (
                 <VelaBtn

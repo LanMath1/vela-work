@@ -103,6 +103,16 @@ float16_t smoothsteph(float16_t e0, float16_t e1, float16_t x) {
     return u * u * (float16_t(3.0) - float16_t(2.0) * u);
 }
 
+float16_t toSigLuma(float16_t x) {
+    float16_t s = float16_t(2.0) * clamp(x, float16_t(0.0), float16_t(1.0)) - float16_t(1.0);
+    return s / max(float16_t(1.25) - abs(s), float16_t(0.25));
+}
+
+float16_t fromSigLuma(float16_t y) {
+    float16_t s = (float16_t(1.25) * y) / (float16_t(1.0) + abs(y));
+    return clamp(float16_t(0.5) + float16_t(0.5) * s, float16_t(0.0), float16_t(1.0));
+}
+
 f16vec3 sampleCatmullRom5AR(vec2 uv, vec2 texSize, vec2 invSize) {
     vec2 pos = uv * texSize;
     vec2 tc1 = floor(pos - 0.5) + 0.5;
@@ -230,8 +240,12 @@ f16vec3 applyPostRcas(f16vec3 e, f16vec3 b, f16vec3 d, f16vec3 f, f16vec3 h,
     float16_t contrastGate = smoothsteph(float16_t(0.024), float16_t(0.070), lRange);
     float16_t shimmerDamp = float16_t(1.0) - wAA * float16_t(0.50);
     lobe *= ((isThin1 || isThin2 || isThinDiag) ? thinMul : normMul) * contrastGate * shimmerDamp * (float16_t(1.0) - uiProtect * float16_t(0.40));
-    float16_t lSharp = (lobe * (lb + ld + lf + lh) + le) / max(float16_t(4.0) * lobe + float16_t(1.0), float16_t(1e-3));
-    lSharp = clamp(lSharp, mn, mx);
+    float16_t sigE  = toSigLuma(le);
+    float16_t sigNb = toSigLuma(lb) + toSigLuma(ld) + toSigLuma(lf) + toSigLuma(lh);
+    float16_t sigSharp = (lobe * sigNb + sigE) / max(float16_t(4.0) * lobe + float16_t(1.0), float16_t(1e-3));
+    float16_t lSharp = clamp(fromSigLuma(sigSharp), mn, mx);
+    float16_t arStrength = smoothsteph(float16_t(0.22), float16_t(0.55), lRange) * float16_t(0.72);
+    lSharp = mix(lSharp, clamp(lSharp, mn4, mx4), arStrength);
     f16vec3 mnRGB = min(min(min(b, d), min(f, h)), e);
     f16vec3 mxRGB = max(max(max(b, d), max(f, h)), e);
     f16vec3 sharp = (le > float16_t(0.04)) ? (e * (lSharp / le)) : (e + f16vec3(lSharp - le));

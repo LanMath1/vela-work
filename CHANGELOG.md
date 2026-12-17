@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.30.0 (2026-12-17)
+
+- **Sharper HUD, text, and motion in Frame Generation:**
+  - Improved automatic interface and text protection across all games (including games without built-in upscalers) so on-screen text, crosshairs, minimaps, compasses, and icons stay crisp and readable during fast camera movement.
+  - Reduced ghosting, halos, and double-vision around fast-moving characters, thin field lines, and high-contrast backgrounds during 30 to 60 FPS gameplay.
+  - Improved motion smoothness and background clarity during quick camera pans and rotations.
+- **Cleaner Universal Upscaling and StreamBoost:**
+  - Refined detail preservation and compression cleanup in Universal Upscaling and StreamBoost so fine textures and streamed scenes stay clearer with less blockiness.
+- **Fixed frozen menu background after level loads in built-in FSR 4 games:**
+  - Fixed an issue where some games (such as *Bright Memory: Infinite*) could keep showing a frozen main menu scene behind the live HUD after loading into gameplay with built-in upscaling enabled.
+- **Cleaner 3-tab menu with independent profiles:**
+  - Split **Upscale** and **FrameGen** into separate tabs with their own one-tap profiles (**Off**, **Light**, **Balanced**, **Quality**, **StreamBoost**, **Battery**, **Sharpest**, and **Custom**), so you can mix any upscaler with any Frame Generation profile independently.
+  - Tucked manual fine-tuning controls inside **Custom** and removed redundant summary boxes so both main tabs fit cleanly on handheld screens without extra scrolling.
+  - Moved per-game **Auto: AC / Battery** switching into **FrameGen -> Custom -> Advanced** and renamed the manual Frame Generation toggle to **Vela FG** across all 11 languages.
+- *Uses NPU Package 42 (no NPU reinstall needed if you already have Package 42; Package 41 also continues to work). Available via the in-panel NPU updater or `install-vela-npu.sh`.*
+
 ## 0.29.0 (2026-12-16)
 
 - **120 Hz OLED motion clarity (CRT Rolling Scan) and lower input lag:**
