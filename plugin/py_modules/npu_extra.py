@@ -1820,11 +1820,12 @@ class NpuExtra:
         gs_fps, gs_refresh = read_gamescope_limits() if (fg and running) else (0, 0)
         if fg and gs_fps > 0:
             mult_num = 2 if fg_mult == "auto" else int(fg_mult or 2)
+            eff_mult_div = 3 if (fg_target_fps > 0) else max(2, mult_num)
             tel_active = isinstance(fg_tel, dict) and fg_tel.get("state") == "active"
             shown_fps = float(fg_tel.get("shownFps") or 0.0) if tel_active else 0.0
             base_fps = float(fg_tel.get("baseFps") or 0.0) if tel_active else 0.0
             exceeding_atom = tel_active and (shown_fps > gs_fps + 3.0 or base_fps > (gs_fps / max(2, mult_num)) + 3.0)
-            pinned_to_cap = tel_active and ((gs_fps - 4.0) <= shown_fps <= (gs_fps + 3.0)) and (base_fps >= (gs_fps / max(2, mult_num)) - 3.0)
+            pinned_to_cap = tel_active and ((gs_fps - 4.0) <= shown_fps <= (gs_fps + 3.0)) and (base_fps >= (gs_fps / eff_mult_div) - 3.0)
             # When FrameGen telemetry is active on a >gs_fps Hz display (e.g. 120 Hz panel with stale GAMESCOPE_FPS_LIMIT=60),
             # suppress the cap warning unless live telemetry confirms output is actively pinned near gs_fps.
             stale_high_hz = bool(tel_active and gs_refresh > gs_fps and not pinned_to_cap)

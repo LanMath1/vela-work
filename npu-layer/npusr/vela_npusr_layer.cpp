@@ -55,7 +55,7 @@
 #include "stream_deblock_spv.h"
 
 static uint32_t computeNpusrPipeCacheBuildHash() {
-  uint32_t h = vela_pcache::fnv1a_str("vela-npusr-v0.26.0");
+  uint32_t h = vela_pcache::fnv1a_str("vela-npusr-v0.30.2");
   auto mixArr = [&](const void* ptr, size_t bytes) {
     h = vela_pcache::fnv1a_step(h, &bytes, sizeof(bytes));
     h = vela_pcache::fnv1a_step(h, ptr, bytes);
@@ -4090,6 +4090,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_CreateSwapchain(VkDevice dev, const VkS
     } else if (isSrgbFmt && hasFormatFeature(d, unormFmt, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) {
       if ((pCI->flags & VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR) && fmtListHasUnorm) {
         modCI.imageUsage |= VK_IMAGE_USAGE_STORAGE_BIT;
+        if (!hasAppFmtList && d->hasSwapMutableFmt) modCI.pNext = &fmtList;
         addedStorage = true;
       } else if (d->hasSwapMutableFmt && !hasAppFmtList && !(pCI->flags & VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR)) {
         modCI.imageUsage |= VK_IMAGE_USAGE_STORAGE_BIT;
@@ -4105,9 +4106,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_CreateSwapchain(VkDevice dev, const VkS
   VkResult r = d->createSwapchain(dev, &modCI, pA, pSC);
   if (r != VK_SUCCESS && wantUpscale && (addedStorage || addedMutable)) {
     addedStorage = false;
-    addedMutable = false;
     modCI.imageUsage &= ~VK_IMAGE_USAGE_STORAGE_BIT;
-    modCI.flags &= ~VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR;
+    if (addedMutable) {
+      modCI.flags &= ~VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR;
+      addedMutable = false;
+    }
     modCI.pNext = pCI->pNext;
     r = d->createSwapchain(dev, &modCI, pA, pSC);
   }
@@ -4214,6 +4217,9 @@ static VKAPI_ATTR void VKAPI_CALL vl_DestroySwapchain(VkDevice dev, VkSwapchainK
     teardownSwapState(d, s.get());
   }
   if (ps) {
+    if (ps->sentOod && d && d->devWaitIdle) {
+      d->devWaitIdle(d->dev);
+    }
     if (noMoreSwaps && !ps->statusPath.empty()) unlink(ps->statusPath.c_str());
   }
   if (d && d->destroySwapchain) d->destroySwapchain(dev, sc, pA);
@@ -4466,6 +4472,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
     }
     VkResult pr = d->queuePresent(q, pPI);
     if (triggerOod && (pr == VK_SUCCESS || pr == VK_SUBOPTIMAL_KHR)) {
+      if (d && d->devWaitIdle) d->devWaitIdle(d->dev);
       if (pPI->pResults && pPI->swapchainCount >= 1) pPI->pResults[0] = VK_ERROR_OUT_OF_DATE_KHR;
       return VK_ERROR_OUT_OF_DATE_KHR;
     }

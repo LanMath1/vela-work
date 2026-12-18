@@ -1,0 +1,133 @@
+#version 450
+// Unilateral two-frame symmetry-consistent disocclusion refinement + RIFE weight decode.
+// Runs at coarse RIFE grid (e.g. 288x160 or 320x192) right after NPU execution, writing:
+//   - refined FP16 flow_px -> uFlowOut (read by decode_mlfi_s1 / decode_rife_hires)
+//   - refined RGBA8 blend weights -> uWeightsOut (replaces decode_rife dispatch)
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+layout(local_size_x = 16, local_size_y = 8) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer RifeFlowIn {
+    uvec2 data[];
+} uFlowIn;
+layout(set = 0, binding = 1, std430) readonly buffer RifeMaskIn {
+    uint data[];
+} uMaskIn;
+layout(set = 0, binding = 2) uniform mediump sampler2D uSmall0;
+layout(set = 0, binding = 3) uniform mediump sampler2D uSmall1;
+layout(set = 0, binding = 4, std430) writeonly buffer RifeFlowOut {
+    uvec2 data[];
+} uFlowOut;
+layout(set = 0, binding = 5, rgba8) writeonly uniform image2D uWeightsOut;
+
+layout(push_constant) uniform PC {
+    int s1W;
+    int s1H;
+    float maskK; // 1.733 for rife415 single-t, 1.0 default / multi-t
+    int flags;   // bit0 = enable unilat refinement
+} pc;
+
+// 16x8 WG + 1-px halo = 18x10 tile (360 B LDS) for 3x3 average photometric error.
+shared float16_t sErr[10][18];
+
+bool hasHalfNanOrInf(uvec2 rawFl) {
+    return ((rawFl.x & 0x7C00u) == 0x7C00u) || ((rawFl.x & 0x7C000000u) == 0x7C000000u) ||
+           ((rawFl.y & 0x7C00u) == 0x7C00u) || ((rawFl.y & 0x7C000000u) == 0x7C000000u);
+}
+
+void main() {
+    bool doUnilat = (pc.flags & 1) != 0;
+    vec2 inv = vec2(1.0 / float(max(pc.s1W, 1)), 1.0 / float(max(pc.s1H, 1)));
+
+    if (doUnilat) {
+        ivec2 base = ivec2(gl_WorkGroupID.xy) * ivec2(16, 8) - ivec2(1, 1);
+        uint ulid = gl_LocalInvocationIndex;
+        for (uint idx = ulid; idx < 180u; idx += 128u) {
+            int ty = int(idx / 18u);
+            int tx = int(idx) - ty * 18;
+            int px = clamp(base.x + tx, 0, pc.s1W - 1);
+            int py = clamp(base.y + ty, 0, pc.s1H - 1);
+            uvec2 rawH = uFlowIn.data[uint(py) * uint(pc.s1W) + uint(px)];
+            if (hasHalfNanOrInf(rawH)) {
+                sErr[ty][tx] = float16_t(0.0);
+            } else {
+                vec2 f0H = unpackHalf2x16(rawH.x);
+                vec2 f1H = unpackHalf2x16(rawH.y);
+                vec2 uvH = (vec2(px, py) + 0.5) * inv;
+                f16vec3 w0H = f16vec3(textureLod(uSmall0, uvH + f0H * inv, 0.0).rgb);
+                f16vec3 w1H = f16vec3(textureLod(uSmall1, uvH + f1H * inv, 0.0).rgb);
+                f16vec3 ad = abs(w0H - w1H);
+                sErr[ty][tx] = (ad.r + ad.g + ad.b) * float16_t(1.0 / 3.0);
+            }
+        }
+        barrier();
+    }
+
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= pc.s1W || gid.y >= pc.s1H) return;
+
+    uint pIdx = uint(gid.y) * uint(pc.s1W) + uint(gid.x);
+    uvec2 raw = uFlowIn.data[pIdx];
+    if (hasHalfNanOrInf(raw)) {
+        uFlowOut.data[pIdx] = uvec2(0u);
+        imageStore(uWeightsOut, gid, vec4(0.0));
+        return;
+    }
+
+    uint mWord = uMaskIn.data[pIdx >> 2u];
+    uint mByte = (mWord >> ((pIdx & 3u) * 8u)) & 0xFFu;
+    float m = float(mByte) * (1.0 / 255.0);
+    vec2 f0 = unpackHalf2x16(raw.x);
+    vec2 f1 = unpackHalf2x16(raw.y);
+
+    if (doUnilat) {
+        int lx = int(gl_LocalInvocationID.x);
+        int ly = int(gl_LocalInvocationID.y);
+        float16_t errSum =
+            sErr[ly + 0][lx + 0] + sErr[ly + 0][lx + 1] + sErr[ly + 0][lx + 2] +
+            sErr[ly + 1][lx + 0] + sErr[ly + 1][lx + 1] + sErr[ly + 1][lx + 2] +
+            sErr[ly + 2][lx + 0] + sErr[ly + 2][lx + 1] + sErr[ly + 2][lx + 2];
+        float errOrig = float(errSum) * (1.0 / 9.0);
+
+        vec2 uv = (vec2(gid) + 0.5) * inv;
+        vec2 u0 = uv + f0 * inv;
+        vec2 u1 = uv + f1 * inv;
+        bool oob0 = any(lessThan(u0, vec2(0.0))) || any(greaterThan(u0, vec2(1.0)));
+        bool oob1 = any(lessThan(u1, vec2(0.0))) || any(greaterThan(u1, vec2(1.0)));
+
+        if (errOrig > 0.045 && !(oob0 && oob1)) {
+            f16vec3 w0 = f16vec3(textureLod(uSmall0, u0, 0.0).rgb);
+            f16vec3 w1 = f16vec3(textureLod(uSmall1, u1, 0.0).rgb);
+            vec2 u1m0 = uv - f0 * inv;
+            vec2 u0m1 = uv - f1 * inv;
+            bool o1m = any(lessThan(u1m0, vec2(0.0))) || any(greaterThan(u1m0, vec2(1.0)));
+            bool o0m = any(lessThan(u0m1, vec2(0.0))) || any(greaterThan(u0m1, vec2(1.0)));
+
+            float sym0 = 0.5;
+            if (!oob0 && !o1m) {
+                f16vec3 d0 = abs(w0 - f16vec3(textureLod(uSmall1, u1m0, 0.0).rgb));
+                sym0 = float(d0.r + d0.g + d0.b) * (1.0 / 3.0);
+            }
+            float sym1 = 0.5;
+            if (!oob1 && !o0m) {
+                f16vec3 d1 = abs(w1 - f16vec3(textureLod(uSmall0, u0m1, 0.0).rgb));
+                sym1 = float(d1.r + d1.g + d1.b) * (1.0 / 3.0);
+            }
+
+            if (sym0 < sym1 * 0.70) {
+                f1 = -f0;
+                m = clamp(m * 0.3 + 0.7, 0.0, 1.0);
+            } else if (sym1 < sym0 * 0.70) {
+                f0 = -f1;
+                m = clamp(m * 0.3, 0.0, 1.0);
+            }
+        }
+    }
+
+    float mc = clamp(m, 0.0, 1.0);
+    float k = (pc.maskK > 0.0) ? pc.maskK : 1.0;
+    mc = (mc * k) / (1.0 + mc * (k - 1.0));
+    uFlowOut.data[pIdx] = uvec2(packHalf2x16(f0), packHalf2x16(f1));
+    imageStore(uWeightsOut, gid, vec4(0.0, 0.0, mc, 1.0 - mc));
+}

@@ -1,8 +1,6 @@
 #version 450
-// Unpack HTP-aligned [1, H, W, 16] uint8 (4x RGB0 quads = 1 uvec4 per 2x2 output block) -> 2W x 2H formatless image.
-// Adreno 740/750/830 Wave128 (16x8 = 128 threads, sTile[18][34] = 2,448 B -> max LM occupancy):
-// - Specialization constants kHdrPq & kRcasOn eliminate dead npuToPq() pow() on SDR & dead RCAS path when off!
-// - Row-by-row RCAS with precomputed lumas (eliminates redundant luma dot products & cuts register pressure).
+// Unpack HTP-aligned [1, H, W, 16] uint8 -> 2W x 2H with [[dont_unroll]] 2x2 RCAS loop
+// Eliminates 4x inline duplication of applyRcas() + storeRgb() inside IR3!
 #if defined(GL_AMD_gpu_shader_half_float)
 #extension GL_AMD_gpu_shader_half_float : require
 #elif defined(GL_EXT_shader_explicit_arithmetic_types_float16)
@@ -10,11 +8,12 @@
 #else
 #error No FP16 extension
 #endif
+#extension GL_EXT_control_flow_attributes : require
 
 layout(local_size_x = 16, local_size_y = 8) in;
 
-layout(constant_id = 0) const int kHdrPq  = 0; // 0 = SDR (dead-code eliminate npuToPq), 1 = HDR10 PQ
-layout(constant_id = 1) const int kRcasOn = 1; // 0 = Off (no sTile/barrier/RCAS), 1 = On (pc.rcas = 1..3)
+layout(constant_id = 0) const int kHdrPq  = 0;
+layout(constant_id = 1) const int kRcasOn = 1;
 
 layout(set = 0, binding = 0, std430) readonly buffer SrcD2S2 {
     uvec4 data[];
@@ -23,15 +22,13 @@ layout(set = 0, binding = 1) writeonly uniform image2D uDst;
 layout(set = 0, binding = 2) uniform sampler2D uPqLut;
 
 layout(push_constant) uniform PC {
-    int inW;    // e.g. 960 (outW = 1920)
-    int inH;    // e.g. 540 (outH = 1080)
-    int swapRB; // bit 0: R<->B swap, bit 1: ST.2084 HDR10 PQ inverse
-    int rcas;   // 0 = Off (raw), 1 = Low, 2 = Medium (default), 3 = High
+    int inW;
+    int inH;
+    int swapRB;
+    int rcas;
 } pc;
 
-// 16x8 threads cover 32x16 output pixels -> shared tile 18x34 packed uint (2,448 B on-chip Adreno LM)
 shared uint sTile[18][34];
-
 const f16vec3 kLuma = f16vec3(float16_t(0.299), float16_t(0.587), float16_t(0.114));
 
 vec3 pqLutLookup(vec3 x, float rowV) {
@@ -48,9 +45,7 @@ float16_t smoothsteph(float16_t e0, float16_t e1, float16_t x) {
     return u * u * (float16_t(3.0) - float16_t(2.0) * u);
 }
 
-f16vec3 unpackRgb(uint p) {
-    return f16vec3(unpackUnorm4x8(p).rgb);
-}
+f16vec3 unpackRgb(uint p) { return f16vec3(unpackUnorm4x8(p).rgb); }
 
 uint packRgbLuma(uint p) {
     float16_t l = dot(unpackRgb(p), kLuma);
@@ -58,9 +53,7 @@ uint packRgbLuma(uint p) {
     return (p & 0x00FFFFFFu) | (l8 << 24u);
 }
 
-float16_t unpackLuma(uint p) {
-    return float16_t((p >> 24u) & 255u) * float16_t(1.0 / 255.0);
-}
+float16_t unpackLuma(uint p) { return float16_t((p >> 24u) & 255u) * float16_t(1.0 / 255.0); }
 
 float16_t toSigLuma(float16_t x) {
     float16_t s = float16_t(2.0) * clamp(x, float16_t(0.0), float16_t(1.0)) - float16_t(1.0);
@@ -78,25 +71,17 @@ f16vec3 applyRcas(f16vec3 e, f16vec3 b, f16vec3 d, f16vec3 f, f16vec3 h,
                   float16_t minLobe, float16_t thinMul, float16_t normMul) {
     float16_t mn4 = min(min(lb, ld), min(lf, lh));
     float16_t mx4 = max(max(lb, ld), max(lf, lh));
-    float16_t mn = min(mn4, le);
-    float16_t mx = max(mx4, le);
-
+    float16_t mn = min(mn4, le), mx = max(mx4, le);
     float16_t lRange = mx - mn;
-    float16_t dH0 = ld - le, dH1 = lf - le;
-    float16_t dV0 = lb - le, dV1 = lh - le;
+    float16_t dH0 = ld - le, dH1 = lf - le, dV0 = lb - le, dV1 = lh - le;
     bool isGridExtremum = (dH0 * dH1 > float16_t(0.0)) && (dV0 * dV1 > float16_t(0.0)) && (dH0 * dV0 > float16_t(0.0));
     if (isGridExtremum && lRange < float16_t(0.08)) {
-        if (lRange < float16_t(0.045)) {
-            return mix(e, float16_t(0.25) * (b + d + f + h), float16_t(0.10));
-        }
+        if (lRange < float16_t(0.045)) return mix(e, float16_t(0.25) * (b + d + f + h), float16_t(0.10));
         return e;
     }
-
     float16_t hitMin = mn / max(float16_t(4.0) * mx4, float16_t(1e-3));
     float16_t hitMax = (float16_t(1.0) - mx) / min(float16_t(4.0) * mn4 - float16_t(4.0), float16_t(-1e-3));
     float16_t lobe = clamp(max(-hitMin, hitMax), minLobe, float16_t(0.0));
-
-    // Bimodal HUD/font stroke protection + diagonal guard
     bool isThin1 = ((dH0 * dH1 > float16_t(0.0)) && (min(abs(dH0), abs(dH1)) > float16_t(0.25) * lRange)) ||
                    ((dV0 * dV1 > float16_t(0.0)) && (min(abs(dV0), abs(dV1)) > float16_t(0.25) * lRange));
     bool isThin2 = (lRange > float16_t(0.12)) && (
@@ -105,7 +90,6 @@ f16vec3 applyRcas(f16vec3 e, f16vec3 b, f16vec3 d, f16vec3 f, f16vec3 h,
         ((dV0 * (lh2 - le) > float16_t(0.0)) && (abs(dV1) < float16_t(0.20) * lRange) && (min(abs(dV0), abs(lh2 - le)) > float16_t(0.25) * lRange)) ||
         ((dV1 * (lb2 - le) > float16_t(0.0)) && (abs(dV0) < float16_t(0.20) * lRange) && (min(abs(dV1), abs(lb2 - le)) > float16_t(0.25) * lRange)));
     bool isThinDiag = (abs(float16_t(4.0) * le - (lb + ld + lf + lh)) > float16_t(0.65) * lRange);
-
     float16_t uiProtect = float16_t(0.0);
     if (lRange > float16_t(0.28)) {
         float16_t mid = float16_t(0.5) * (mn + mx), thr = lRange * float16_t(0.18);
@@ -113,17 +97,14 @@ f16vec3 applyRcas(f16vec3 e, f16vec3 b, f16vec3 d, f16vec3 f, f16vec3 h,
                + ((abs(ld - mid) > thr) ? 1 : 0) + ((abs(lf - mid) > thr) ? 1 : 0) + ((abs(lh - mid) > thr) ? 1 : 0);
         uiProtect = smoothsteph(float16_t(2.5), float16_t(4.8), float16_t(nx)) * smoothsteph(float16_t(0.28), float16_t(0.60), lRange);
     }
-
     float16_t contrastGate = smoothsteph(float16_t(0.022), float16_t(0.065), lRange);
     lobe *= ((isThin1 || isThin2 || isThinDiag) ? thinMul : normMul) * contrastGate * (float16_t(1.0) - uiProtect * float16_t(0.75));
-
     float16_t se  = toSigLuma(le);
     float16_t sNb = toSigLuma(lb) + toSigLuma(ld) + toSigLuma(lf) + toSigLuma(lh);
     float16_t sSharp = (lobe * sNb + se) / max(float16_t(4.0) * lobe + float16_t(1.0), float16_t(1e-3));
     float16_t lSharp = clamp(fromSigLuma(sSharp), mn, mx);
     float16_t arStrength = smoothsteph(float16_t(0.22), float16_t(0.55), lRange) * float16_t(0.72);
     lSharp = mix(lSharp, clamp(lSharp, mn4, mx4), arStrength);
-
     f16vec3 mnRGB = min(min(min(b, d), min(f, h)), e);
     f16vec3 mxRGB = max(max(max(b, d), max(f, h)), e);
     f16vec3 sharp = (le > float16_t(0.04)) ? (e * (lSharp / le)) : (e + f16vec3(lSharp - le));
@@ -140,22 +121,16 @@ void storeRgb(ivec2 pos, f16vec3 c, ivec2 dstSz) {
 }
 
 void main() {
-    int lx = int(gl_LocalInvocationID.x);
-    int ly = int(gl_LocalInvocationID.y);
-    int ix = int(gl_GlobalInvocationID.x);
-    int iy = int(gl_GlobalInvocationID.y);
+    int lx = int(gl_LocalInvocationID.x), ly = int(gl_LocalInvocationID.y);
+    int ix = int(gl_GlobalInvocationID.x), iy = int(gl_GlobalInvocationID.y);
     bool inBounds = (ix < pc.inW && iy < pc.inH);
     ivec2 dstSz = imageSize(uDst);
-
-    int ox = ix * 2;
-    int oy = iy * 2;
-    int outW = min(pc.inW * 2, dstSz.x);
-    int outH = min(pc.inH * 2, dstSz.y);
+    int ox = ix * 2, oy = iy * 2;
+    int outW = min(pc.inW * 2, dstSz.x), outH = min(pc.inH * 2, dstSz.y);
 
     uvec4 q = uvec4(0u);
     if (inBounds) {
         q = uSrc.data[iy * pc.inW + ix];
-        // Replicate 1px interior row/col onto outer 1px perimeter (eliminates zero-pad dark border)
         if (iy == 0)                                 { q.x = q.z; q.y = q.w; }
         if (iy == pc.inH - 1 || oy + 1 >= outH - 1)  { q.z = q.x; q.w = q.y; }
         if (ix == 0)                                 { q.x = q.y; q.z = q.w; }
@@ -171,121 +146,59 @@ void main() {
         return;
     }
 
-    int sx = lx * 2 + 1;
-    int sy = ly * 2 + 1;
-    sTile[sy + 0][sx + 0] = packRgbLuma(q.x);
-    sTile[sy + 0][sx + 1] = packRgbLuma(q.y);
-    sTile[sy + 1][sx + 0] = packRgbLuma(q.z);
-    sTile[sy + 1][sx + 1] = packRgbLuma(q.w);
-
-    int cx = min(ix, pc.inW - 1);
-    int cy = min(iy, pc.inH - 1);
+    int sx = lx * 2 + 1, sy = ly * 2 + 1;
+    sTile[sy + 0][sx + 0] = packRgbLuma(q.x); sTile[sy + 0][sx + 1] = packRgbLuma(q.y);
+    sTile[sy + 1][sx + 0] = packRgbLuma(q.z); sTile[sy + 1][sx + 1] = packRgbLuma(q.w);
+    int cx = min(ix, pc.inW - 1), cy = min(iy, pc.inH - 1);
     if (ly == 0) {
-        if (cy == 0) {
-            sTile[0][sx + 0] = sTile[sy + 0][sx + 0];
-            sTile[0][sx + 1] = sTile[sy + 0][sx + 1];
-        } else {
-            uvec4 uq = uSrc.data[(cy - 1) * pc.inW + cx];
-            if (cx == 0) uq.z = uq.w;
-            if (cx == pc.inW - 1 || ox + 1 >= outW - 1) uq.w = uq.z;
-            sTile[0][sx + 0] = packRgbLuma(uq.z);
-            sTile[0][sx + 1] = packRgbLuma(uq.w);
-        }
+        if (cy == 0) { sTile[0][sx] = sTile[sy][sx]; sTile[0][sx+1] = sTile[sy][sx+1]; }
+        else { uvec4 uq = uSrc.data[(cy-1)*pc.inW+cx]; if (cx==0) uq.z=uq.w; if (cx==pc.inW-1||ox+1>=outW-1) uq.w=uq.z; sTile[0][sx]=packRgbLuma(uq.z); sTile[0][sx+1]=packRgbLuma(uq.w); }
     }
     if (ly == 7) {
-        if (cy == pc.inH - 1) {
-            sTile[17][sx + 0] = sTile[sy + 1][sx + 0];
-            sTile[17][sx + 1] = sTile[sy + 1][sx + 1];
-        } else {
-            uvec4 dq = uSrc.data[(cy + 1) * pc.inW + cx];
-            if (cx == 0) dq.x = dq.y;
-            if (cx == pc.inW - 1 || ox + 1 >= outW - 1) dq.y = dq.x;
-            sTile[17][sx + 0] = packRgbLuma(dq.x);
-            sTile[17][sx + 1] = packRgbLuma(dq.y);
-        }
+        if (cy == pc.inH-1) { sTile[17][sx] = sTile[sy+1][sx]; sTile[17][sx+1] = sTile[sy+1][sx+1]; }
+        else { uvec4 dq = uSrc.data[(cy+1)*pc.inW+cx]; if (cx==0) dq.x=dq.y; if (cx==pc.inW-1||ox+1>=outW-1) dq.y=dq.x; sTile[17][sx]=packRgbLuma(dq.x); sTile[17][sx+1]=packRgbLuma(dq.y); }
     }
     if (lx == 0) {
-        if (cx == 0) {
-            sTile[sy + 0][0] = sTile[sy + 0][sx + 0];
-            sTile[sy + 1][0] = sTile[sy + 1][sx + 0];
-        } else {
-            uvec4 lq = uSrc.data[cy * pc.inW + (cx - 1)];
-            if (cy == 0) lq.y = lq.w;
-            if (cy == pc.inH - 1 || oy + 1 >= outH - 1) lq.w = lq.y;
-            sTile[sy + 0][0] = packRgbLuma(lq.y);
-            sTile[sy + 1][0] = packRgbLuma(lq.w);
-        }
+        if (cx == 0) { sTile[sy][0] = sTile[sy][sx]; sTile[sy+1][0] = sTile[sy+1][sx]; }
+        else { uvec4 lq = uSrc.data[cy*pc.inW+(cx-1)]; if (cy==0) lq.y=lq.w; if (cy==pc.inH-1||oy+1>=outH-1) lq.w=lq.y; sTile[sy][0]=packRgbLuma(lq.y); sTile[sy+1][0]=packRgbLuma(lq.w); }
     }
     if (lx == 15) {
-        if (cx == pc.inW - 1) {
-            sTile[sy + 0][33] = sTile[sy + 0][sx + 1];
-            sTile[sy + 1][33] = sTile[sy + 1][sx + 1];
-        } else {
-            uvec4 rq = uSrc.data[cy * pc.inW + (cx + 1)];
-            if (cy == 0) rq.x = rq.z;
-            if (cy == pc.inH - 1 || oy + 1 >= outH - 1) rq.z = rq.x;
-            sTile[sy + 0][33] = packRgbLuma(rq.x);
-            sTile[sy + 1][33] = packRgbLuma(rq.z);
-        }
+        if (cx == pc.inW-1) { sTile[sy][33] = sTile[sy][sx+1]; sTile[sy+1][33] = sTile[sy+1][sx+1]; }
+        else { uvec4 rq = uSrc.data[cy*pc.inW+(cx+1)]; if (cy==0) rq.x=rq.z; if (cy==pc.inH-1||oy+1>=outH-1) rq.z=rq.x; sTile[sy][33]=packRgbLuma(rq.x); sTile[sy+1][33]=packRgbLuma(rq.z); }
     }
-    if (lx == 0  && ly == 0) sTile[0][0]   = (cx == 0 || cy == 0)                     ? sTile[1][1]   : packRgbLuma(uSrc.data[(cy - 1) * pc.inW + (cx - 1)].w);
-    if (lx == 15 && ly == 0) sTile[0][33]  = (cx == pc.inW - 1 || cy == 0)            ? sTile[1][32]  : packRgbLuma(uSrc.data[(cy - 1) * pc.inW + (cx + 1)].z);
-    if (lx == 0  && ly == 7) sTile[17][0]  = (cx == 0 || cy == pc.inH - 1)            ? sTile[16][1]  : packRgbLuma(uSrc.data[(cy + 1) * pc.inW + (cx - 1)].y);
-    if (lx == 15 && ly == 7) sTile[17][33] = (cx == pc.inW - 1 || cy == pc.inH - 1)   ? sTile[16][32] : packRgbLuma(uSrc.data[(cy + 1) * pc.inW + (cx + 1)].x);
+    if (lx == 0  && ly == 0) sTile[0][0]   = (cx == 0 || cy == 0)                   ? sTile[1][1]   : packRgbLuma(uSrc.data[(cy - 1) * pc.inW + (cx - 1)].w);
+    if (lx == 15 && ly == 0) sTile[0][33]  = (cx == pc.inW - 1 || cy == 0)          ? sTile[1][32]  : packRgbLuma(uSrc.data[(cy - 1) * pc.inW + (cx + 1)].z);
+    if (lx == 0  && ly == 7) sTile[17][0]  = (cx == 0 || cy == pc.inH - 1)          ? sTile[16][1]  : packRgbLuma(uSrc.data[(cy + 1) * pc.inW + (cx - 1)].y);
+    if (lx == 15 && ly == 7) sTile[17][33] = (cx == pc.inW - 1 || cy == pc.inH - 1) ? sTile[16][32] : packRgbLuma(uSrc.data[(cy + 1) * pc.inW + (cx + 1)].x);
 
     barrier();
     if (!inBounds) return;
-
-    f16vec3 c00 = unpackRgb(sTile[sy + 0][sx + 0]);
-    f16vec3 c01 = unpackRgb(sTile[sy + 0][sx + 1]);
-    f16vec3 c10 = unpackRgb(sTile[sy + 1][sx + 0]);
-    f16vec3 c11 = unpackRgb(sTile[sy + 1][sx + 1]);
-    float16_t lc00 = unpackLuma(sTile[sy + 0][sx + 0]), lc01 = unpackLuma(sTile[sy + 0][sx + 1]);
-    float16_t lc10 = unpackLuma(sTile[sy + 1][sx + 0]), lc11 = unpackLuma(sTile[sy + 1][sx + 1]);
-
-    bool topOk = (oy > 0);
-    bool botOk = (oy + 1 < outH - 1);
-    bool lftOk = (ox > 0);
-    bool rgtOk = (ox + 1 < outW - 1);
 
     float16_t minLobe = (pc.rcas == 1) ? float16_t(-0.12) : ((pc.rcas >= 3) ? float16_t(-0.24) : float16_t(-0.18));
     float16_t thinMul = (pc.rcas == 1) ? float16_t(0.14)  : ((pc.rcas >= 3) ? float16_t(0.36)  : float16_t(0.25));
     float16_t normMul = (pc.rcas == 1) ? float16_t(0.28)  : ((pc.rcas >= 3) ? float16_t(0.82)  : float16_t(0.55));
 
-    int sxL2 = max(sx - 2, 0), sxR2 = min(sx + 3, 33);
-
-    // Row 0 (oy + 0)
-    f16vec3 t0 = unpackRgb(sTile[sy - 1][sx + 0]);
-    f16vec3 t1 = unpackRgb(sTile[sy - 1][sx + 1]);
-    float16_t lt0 = unpackLuma(sTile[sy - 1][sx + 0]), lt1 = unpackLuma(sTile[sy - 1][sx + 1]);
-    float16_t lb0 = unpackLuma(sTile[sy + 2][sx + 0]);
-    float16_t lb1 = unpackLuma(sTile[sy + 2][sx + 1]);
-    {
-        f16vec3 l0 = unpackRgb(sTile[sy + 0][sx - 1]);
-        f16vec3 r0 = unpackRgb(sTile[sy + 0][sx + 2]);
-        float16_t ll0 = unpackLuma(sTile[sy + 0][sx - 1]), lr0 = unpackLuma(sTile[sy + 0][sx + 2]);
-        int syU2 = max(sy - 2, 0);
-        float16_t u2_0 = unpackLuma(sTile[syU2][sx + 0]);
-        float16_t u2_1 = unpackLuma(sTile[syU2][sx + 1]);
-        float16_t l2_0 = unpackLuma(sTile[sy + 0][sxL2]);
-        float16_t r2_0 = unpackLuma(sTile[sy + 0][sxR2]);
-        storeRgb(ivec2(ox + 0, oy + 0), (topOk && lftOk) ? applyRcas(c00, t0, l0,  c01, c10, lc00, lt0, ll0,  lc01, lc10, u2_0, l2_0, lr0,  lb0, minLobe, thinMul, normMul) : c00, dstSz);
-        storeRgb(ivec2(ox + 1, oy + 0), (topOk && rgtOk) ? applyRcas(c01, t1, c00, r0,  c11, lc01, lt1, lc00, lr0,  lc11, u2_1, ll0,  r2_0, lb1, minLobe, thinMul, normMul) : c01, dstSz);
-    }
-
-    // Row 1 (oy + 1)
-    {
-        f16vec3 b0 = unpackRgb(sTile[sy + 2][sx + 0]);
-        f16vec3 b1 = unpackRgb(sTile[sy + 2][sx + 1]);
-        f16vec3 l1 = unpackRgb(sTile[sy + 1][sx - 1]);
-        f16vec3 r1 = unpackRgb(sTile[sy + 1][sx + 2]);
-        float16_t ll1 = unpackLuma(sTile[sy + 1][sx - 1]), lr1 = unpackLuma(sTile[sy + 1][sx + 2]);
-        int syD2 = min(sy + 3, 17);
-        float16_t d2_0 = unpackLuma(sTile[syD2][sx + 0]);
-        float16_t d2_1 = unpackLuma(sTile[syD2][sx + 1]);
-        float16_t l2_1 = unpackLuma(sTile[sy + 1][sxL2]);
-        float16_t r2_1 = unpackLuma(sTile[sy + 1][sxR2]);
-        storeRgb(ivec2(ox + 0, oy + 1), (botOk && lftOk) ? applyRcas(c10, c00, l1,  c11, b0, lc10, lc00, ll1,  lc11, lb0, lt0, l2_1, lr1,  d2_0, minLobe, thinMul, normMul) : c10, dstSz);
-        storeRgb(ivec2(ox + 1, oy + 1), (botOk && rgtOk) ? applyRcas(c11, c01, c10, r1,  b1, lc11, lc01, lc10, lr1,  lb1, lt1, ll1,  r2_1, d2_1, minLobe, thinMul, normMul) : c11, dstSz);
+    [[dont_unroll]] for (int ry = 0; ry < 2; ++ry) {
+        int py = oy + ry;
+        int ty = sy + ry;
+        bool yOk = (py > 0 && py < outH - 1);
+        int tyU2 = max(ty - 2, 0), tyD2 = min(ty + 2, 17);
+        [[dont_unroll]] for (int rx = 0; rx < 2; ++rx) {
+            int px = ox + rx;
+            int tx = sx + rx;
+            uint pe = sTile[ty][tx];
+            f16vec3 ce = unpackRgb(pe);
+            if (yOk && px > 0 && px < outW - 1) {
+                uint pb = sTile[ty - 1][tx], pd = sTile[ty][tx - 1], pf = sTile[ty][tx + 1], ph = sTile[ty + 1][tx];
+                int txL2 = max(tx - 2, 0), txR2 = min(tx + 2, 33);
+                ce = applyRcas(
+                    ce, unpackRgb(pb), unpackRgb(pd), unpackRgb(pf), unpackRgb(ph),
+                    unpackLuma(pe), unpackLuma(pb), unpackLuma(pd), unpackLuma(pf), unpackLuma(ph),
+                    unpackLuma(sTile[tyU2][tx]), unpackLuma(sTile[ty][txL2]), unpackLuma(sTile[ty][txR2]), unpackLuma(sTile[tyD2][tx]),
+                    minLobe, thinMul, normMul
+                );
+            }
+            storeRgb(ivec2(px, py), ce, dstSz);
+        }
     }
 }

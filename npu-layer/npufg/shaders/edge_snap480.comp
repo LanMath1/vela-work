@@ -8,7 +8,7 @@
 #extension GL_EXT_shader_explicit_arithmetic_types : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
-layout(local_size_x = 16, local_size_y = 16) in;
+layout(local_size_x = 20, local_size_y = 20) in;
 
 layout(set = 0, binding = 0, rgba16f) uniform image2D uFlow;
 layout(set = 0, binding = 1) uniform sampler2D uImg0;
@@ -88,11 +88,14 @@ vec2 evalHomDelta(vec2 uv) {
                 (uPan.h0.w * xn + uPan.h1.x * yn + uPan.h1.y) * (1.0 / 270.0));
 }
 
-vec4 evalHomMid(vec2 uv) {
-    vec2 v0 = evalHomDelta(uv);
+vec4 evalHomMidFromV0(vec2 uv, vec2 v0) {
     vec2 uv0m = clamp(uv - 0.5 * v0, vec2(0.0), vec2(1.0));
     vec2 vMid = evalHomDelta(uv0m);
     return vec4(-0.5 * vMid, 0.5 * vMid);
+}
+
+vec4 evalHomMid(vec2 uv) {
+    return evalHomMidFromV0(uv, evalHomDelta(uv));
 }
 
 bool panDropsLuma(vec2 uv, vec4 curFl, vec4 candFl, float16_t curS, float16_t candS) {
@@ -104,6 +107,26 @@ bool panDropsLuma(vec2 uv, vec4 curFl, vec4 candFl, float16_t curS, float16_t ca
     float16_t refMin = min(l0c, l1c);
     float16_t candAvg = float16_t(0.5) * (l0p + l1p);
     return (refMin - candAvg > float16_t(0.120)) && (candS > float16_t(0.025));
+}
+
+float16_t fastExpNeg(float16_t x) {
+    float16_t t = max(float16_t(1.0) - x * float16_t(0.25), float16_t(0.0));
+    t *= t;
+    return t * t;
+}
+
+float16_t patchSad2(vec2 uv, vec4 fl) {
+    vec2 u0 = uv + fl.xy;
+    vec2 u1 = uv + fl.zw;
+    bool oob = (u0.x < 0.0 || u0.x > 1.0 || u0.y < 0.0 || u0.y > 1.0 ||
+                u1.x < 0.0 || u1.x > 1.0 || u1.y < 0.0 || u1.y > 1.0);
+    const vec2 od0 = vec2(0.75 / 480.0,  0.75 / 270.0);
+    vec3 a0 = textureLod(uImg0, u0 - od0, 0.0).rgb;
+    vec3 b0 = textureLod(uImg1, u1 - od0, 0.0).rgb;
+    vec3 a1 = textureLod(uImg0, u0 + od0, 0.0).rgb;
+    vec3 b1 = textureLod(uImg1, u1 + od0, 0.0).rgb;
+    float16_t d = chromaDiff(a0, b0) + chromaDiff(a1, b1);
+    return d * float16_t(0.5) + (oob ? float16_t(0.5) : float16_t(0.0));
 }
 
 float16_t patchSad4(vec2 uv, vec4 fl) {
@@ -127,7 +150,8 @@ float16_t patchSad4(vec2 uv, vec4 fl) {
 }
 
 void phaseACell(uint idx, ivec2 wgBase, bool doPan, bool hasHom, bool isFastCam,
-                out vec4 outFl, out float16_t outSad, out vec4 outPanFl, out float16_t outPanSad, out f16vec4 outFastInfo) {
+                out vec4 outFl, out float16_t outSad, out vec4 outPanFl, out float16_t outPanSad, out f16vec4 outFastInfo,
+                out float16_t outSad0, out float16_t outCdiff, out float16_t outL1c) {
     const vec2 inv4 = vec2(1.0 / 480.0, 1.0 / 270.0);
     int ty = int(idx / 20u);
     int tx = int(idx) - ty * 20;
@@ -145,6 +169,9 @@ void phaseACell(uint idx, ivec2 wgBase, bool doPan, bool hasHom, bool isFastCam,
     outPanFl = outFl;
     outPanSad = outSad;
     outFastInfo = f16vec4(0.0);
+    outSad0 = outSad;
+    outCdiff = float16_t(0.0);
+    outL1c = float16_t(c0c.r);
     uint meta = 0u;
 
     if (doPan) {
@@ -159,11 +186,14 @@ void phaseACell(uint idx, ivec2 wgBase, bool doPan, bool hasHom, bool isFastCam,
         vec3 c1c = textureLod(uImg1, puv, 0.0).rgb;
         float16_t cdiff = chromaDiff(c0c, c1c);
         float16_t sad0 = patchSad4(puv, vec4(0.0));
+        outCdiff = cdiff;
+        outSad0 = sad0;
+        outL1c = float16_t(c1c.r);
 
         if (isFastCam) {
-            outPanFl = evalHomMid(puv);
-            outPanSad = patchSad4(puv, outPanFl);
             vec2 vFwd = evalHomDelta(puv);
+            outPanFl = evalHomMidFromV0(puv, vFwd);
+            outPanSad = patchSad4(puv, outPanFl);
             vec2 vBwd = evalHomDelta(clamp(puv - vFwd, vec2(0.0), vec2(1.0)));
             vec2 u1Fwd = puv + vFwd;
             vec2 u0Bwd = puv - vBwd;
@@ -210,19 +240,28 @@ void phaseACell(uint idx, ivec2 wgBase, bool doPan, bool hasHom, bool isFastCam,
             }
 
             if (!(hasHom && uPan.homConf >= 0.70) && outPanSad < outSad * float16_t(0.95) &&
+                outPanSad > float16_t(0.0008) &&
                 !((grad480 >= float16_t(0.025)) && (cdiff < float16_t(0.012) || sad0 < float16_t(0.015)))) {
                 const vec2 dirs[4] = vec2[4](vec2(1.0, 0.0), vec2(-1.0, 0.0), vec2(0.0, 1.0), vec2(0.0, -1.0));
-                for (int st = 0; st < 2; st++) {
-                    float stepPx = (st == 0) ? 0.5 : 0.25;
-                    vec2 curBaseV = outPanFl.zw - outPanFl.xy;
-                    for (int k = 0; k < 4; k++) {
-                        vec2 vc = curBaseV + dirs[k] * (stepPx * inv4);
-                        vec4 flC = vec4(-0.5 * vc, 0.5 * vc);
-                        float16_t sC = patchSad4(puv, flC);
-                        if (sC < outPanSad * float16_t(0.94) && (outPanSad - sC) > float16_t(0.0008)) {
-                            outPanFl = flC;
-                            outPanSad = sC;
-                        }
+                vec4 refFl = outPanFl;
+                float16_t refS2 = patchSad2(puv, refFl);
+                bool refined = false;
+                vec2 curBaseV = refFl.zw - refFl.xy;
+                for (int k = 0; k < 4; k++) {
+                    vec2 vc = curBaseV + dirs[k] * (0.375 * inv4);
+                    vec4 flC = vec4(-0.5 * vc, 0.5 * vc);
+                    float16_t sC = patchSad2(puv, flC);
+                    if (sC < refS2 * float16_t(0.94) && (refS2 - sC) > float16_t(0.0008)) {
+                        refFl = flC;
+                        refS2 = sC;
+                        refined = true;
+                    }
+                }
+                if (refined) {
+                    float16_t sVer = patchSad4(puv, refFl);
+                    if (sVer < outPanSad) {
+                        outPanFl = refFl;
+                        outPanSad = sVer;
                     }
                 }
             }
@@ -239,6 +278,7 @@ void phaseACell(uint idx, ivec2 wgBase, bool doPan, bool hasHom, bool isFastCam,
 }
 
 void phaseBCell(uint idx, ivec2 wgBase, bool doPan, bool isModGlobal, bool isFastCam, f16vec4 fastInfo,
+                float16_t sad0In, float16_t cdiffIn, float16_t l1cIn,
                 inout vec4 fl, inout float16_t cSad, vec4 panFl, float16_t panSad, out bool isProt, out uint outPostMeta) {
     const vec2 inv4 = vec2(1.0 / 480.0, 1.0 / 270.0);
     int ty = int(idx / 20u);
@@ -252,6 +292,7 @@ void phaseBCell(uint idx, ivec2 wgBase, bool doPan, bool isModGlobal, bool isFas
         uint supCnt = 0u;
         uint winCnt = 0u;
         uint statCnt = 0u;
+        uint statCntF = 0u;
         uint camGoodCnt = 0u;
         uint rifeFgCnt = 0u;
         bool isFlatBg = true;
@@ -264,6 +305,7 @@ void phaseBCell(uint idx, ivec2 wgBase, bool doPan, bool isModGlobal, bool isFas
                 if ((m & 4u) != 0u) isFlatBg = false;
                 if (isFastCam) {
                     statCnt += ((m >> 3u) & 1u);
+                    statCntF += ((m >> 5u) & 1u);
                     camGoodCnt += ((m >> 6u) & 1u);
                     rifeFgCnt += ((m >> 7u) & 1u);
                 } else {
@@ -281,22 +323,13 @@ void phaseBCell(uint idx, ivec2 wgBase, bool doPan, bool isModGlobal, bool isFas
             uint tfCnt = supCnt;
             uint fgCnt = winCnt;
             uint winCntF = statCnt;
-            uint statCntF = 0u;
-            for (int dy = -1; dy <= 1; dy++) {
-                int sy = clamp(ty + dy, 0, 19);
-                for (int dx = -1; dx <= 1; dx++) {
-                    statCntF += ((uint(sMeta[sy][clamp(tx + dx, 0, 19)]) >> 5u) & 1u);
-                }
-            }
             float16_t minT1 = fastInfo.x;
             float16_t maxT1 = fastInfo.y;
             float16_t effPan = fastInfo.z;
             float16_t grad480F = fastInfo.w;
 
-            float16_t sad0F = patchSad4(puv, vec4(0.0));
-            vec3 c0cF = textureLod(uImg0, puv, 0.0).rgb;
-            vec3 c1cF = textureLod(uImg1, puv, 0.0).rgb;
-            float16_t cdiffF = chromaDiff(c0cF, c1cF);
+            float16_t sad0F = sad0In;
+            float16_t cdiffF = cdiffIn;
             float16_t jThr = (cdiffF < float16_t(0.045)) ? float16_t(0.065) : float16_t(0.100);
             bool jumpOffFast = ((cdiffF < float16_t(0.068)) && (statCntF >= 3u) && (sad0F < float16_t(0.15)) &&
                                 (minT1 > jThr) && (maxT1 > jThr + float16_t(0.015)) &&
@@ -340,21 +373,28 @@ void phaseBCell(uint idx, ivec2 wgBase, bool doPan, bool isModGlobal, bool isFas
 
             bool softCollapse = isModGlobal && (vCurMag480 < 1.5) && (vPanMag480 <= 10.0) && (cSad > float16_t(0.012));
             bool needPan = (!staticHud) && ((cSad > float16_t(0.018)) || ((cSad > float16_t(0.012)) && gradGt022) || softCollapse);
+            bool isRigidPan = isModGlobal && ((uPan.homConf >= 0.55) || (uPan.panConf >= 0.65 && uPan.gLoss < 0.015)) && (vPanMag480 <= 10.0);
+            uint rigidSupReq = (uPan.homConf >= 0.70) ? 2u : 5u;
+            bool needThinCheck = isModGlobal && !staticHud && vPanMag480 <= 10.0 && dv480 > 1.2 && (supCnt >= 2u || uPan.homConf >= 0.65);
 
-            float16_t l0 = sLuma[ty][tx];
-            vec3 c0p = textureLod(uImg0, clamp(puv + panFl.xy, vec2(0.0), vec2(1.0)), 0.0).rgb;
-            vec3 c1p = textureLod(uImg1, clamp(puv + panFl.zw, vec2(0.0), vec2(1.0)), 0.0).rgb;
-            float16_t l0_u0 = float16_t(c0p.r);
-            float16_t l1_u1 = float16_t(c1p.r);
             bool accept = false;
+            vec3 c0p = vec3(0.0);
+            vec3 c1p = vec3(0.0);
+            float16_t l0 = sLuma[ty][tx];
+            float16_t l0_u0 = float16_t(0.0);
+            float16_t l1_u1 = float16_t(0.0);
+            if (needPan || isRigidPan || needThinCheck) {
+                c0p = textureLod(uImg0, clamp(puv + panFl.xy, vec2(0.0), vec2(1.0)), 0.0).rgb;
+                c1p = textureLod(uImg1, clamp(puv + panFl.zw, vec2(0.0), vec2(1.0)), 0.0).rgb;
+                l0_u0 = float16_t(c0p.r);
+                l1_u1 = float16_t(c1p.r);
+            }
             if (needPan) {
-                float16_t l1c = float16_t(textureLod(uImg1, puv, 0.0).r);
-                bool jumpOffHud = cdiffLt030 && (abs(l0 - l0_u0) > float16_t(0.050)) && (abs(l1c - l1_u1) > float16_t(0.050));
+                bool jumpOffHud = cdiffLt030 && (abs(l0 - l0_u0) > float16_t(0.050)) && (abs(l1cIn - l1_u1) > float16_t(0.050));
                 bool isLarge = isModGlobal ? (vPanMag480 > 12.0) : true;
                 bool allowLarge = (!isLarge) || ((vCurMag480 < 2.5) && (panSad < float16_t(0.014)) && (supCnt >= 6u));
                 if (!jumpOffHud && allowLarge && (cSad - panSad) > float16_t(0.004)) {
-                    float16_t sad0 = patchSad4(puv, vec4(0.0));
-                    float16_t refSad = min(cSad, sad0);
+                    float16_t refSad = min(cSad, sad0In);
                     float16_t ratioReq = (dv480 > 5.0) ? float16_t(0.58) : (softCollapse ? float16_t(0.72) : float16_t(0.68));
                     float16_t absReq = (dv480 > 5.0) ? float16_t(0.022) : float16_t(0.026);
                     uint supReq = (dv480 > 5.0) ? 4u : 3u;
@@ -369,24 +409,20 @@ void phaseBCell(uint idx, ivec2 wgBase, bool doPan, bool isModGlobal, bool isFas
                 }
             }
 
-            bool isRigidPan = isModGlobal && ((uPan.homConf >= 0.55) || (uPan.panConf >= 0.65 && uPan.gLoss < 0.015)) && (vPanMag480 <= 10.0);
-            uint rigidSupReq = (uPan.homConf >= 0.70) ? 2u : 5u;
-            float16_t pairDiffP = chromaDiff(c0p, c1p);
+            float16_t pairDiffP = (isRigidPan || needThinCheck) ? chromaDiff(c0p, c1p) : float16_t(0.0);
             if (!accept && isRigidPan && !staticHud && supCnt >= rigidSupReq &&
                 panSad < float16_t(0.028) && pairDiffP < float16_t(0.036)) {
-                float16_t l1cR = float16_t(textureLod(uImg1, puv, 0.0).r);
-                bool jumpOffR = cdiffLt030 && (abs(l0 - l0_u0) > float16_t(0.050)) && (abs(l1cR - l1_u1) > float16_t(0.050));
-                float16_t sad0R = patchSad4(puv, vec4(0.0));
+                bool jumpOffR = cdiffLt030 && (abs(l0 - l0_u0) > float16_t(0.050)) && (abs(l1cIn - l1_u1) > float16_t(0.050));
                 bool iceBleedFix = (dv480 > 2.5) && (max(l0_u0, l1_u1) > float16_t(0.55));
                 bool logoSnapFix = (dv480 > 0.5) && (panSad < cSad * float16_t(0.80)) && ((cSad - panSad) > float16_t(0.002));
                 bool strongRigidAgree = (dv480 > 1.5) && (panSad < float16_t(0.022)) && (panSad <= cSad + float16_t(0.004));
-                if (!jumpOffR && (panSad <= sad0R + float16_t(0.004)) && (iceBleedFix || logoSnapFix || strongRigidAgree)) {
+                if (!jumpOffR && (panSad <= sad0In + float16_t(0.004)) && (iceBleedFix || logoSnapFix || strongRigidAgree)) {
                     accept = true;
                 }
             }
 
             bool skippedThinLine = false;
-            if (!accept && isModGlobal && !staticHud && vPanMag480 <= 10.0 && dv480 > 1.2 && (supCnt >= 2u || uPan.homConf >= 0.65)) {
+            if (!accept && needThinCheck) {
                 vec3 c0c = textureLod(uImg0, clamp(puv + fl.xy, vec2(0.0), vec2(1.0)), 0.0).rgb;
                 vec3 c1c = textureLod(uImg1, clamp(puv + fl.zw, vec2(0.0), vec2(1.0)), 0.0).rgb;
                 float16_t l0_cur_u0 = float16_t(c0c.r);
@@ -430,7 +466,8 @@ void main() {
     const vec2 scale1080 = vec2(1920.0, 1080.0);
 
     ivec2 wgBase = ivec2(gl_WorkGroupID.xy) * 16 - 2;
-    uint ulid = gl_LocalInvocationIndex;
+    ivec2 sl = ivec2(gl_LocalInvocationID.xy);
+    uint ulid = uint(sl.y * 20 + sl.x);
     bool hasHom = ((pc.flags & 1) == 0) && (uPan.homConf >= 0.25);
     float vGlob480 = length(uPan.vGlobal * vec2(480.0, 270.0));
     float vCamCenter480 = hasHom ? length(evalHomDelta(vec2(0.5)) * vec2(480.0, 270.0)) : 0.0;
@@ -438,47 +475,31 @@ void main() {
     bool isModGlobal = ((pc.flags & 1) == 0) && (max(uPan.panConf, uPan.homConf) >= 0.25) && (max(vGlob480, vCamCenter480) <= 12.0) && !isFastCam;
     bool doPan = isModGlobal || isFastCam;
 
-    vec4 f0, f1, pf0, pf1;
-    float16_t sad0, sad1, psad0, psad1;
-    f16vec4 fi0, fi1;
-    phaseACell(ulid, wgBase, doPan, hasHom, isFastCam, f0, sad0, pf0, psad0, fi0);
-    bool hasSecond = (ulid + 256u < 400u);
-    if (hasSecond) {
-        phaseACell(ulid + 256u, wgBase, doPan, hasHom, isFastCam, f1, sad1, pf1, psad1, fi1);
-    }
+    vec4 f0, pf0;
+    float16_t sad0, psad0;
+    f16vec4 fi0;
+    float16_t s00, cd0, l1c0;
+    phaseACell(ulid, wgBase, doPan, hasHom, isFastCam, f0, sad0, pf0, psad0, fi0, s00, cd0, l1c0);
     barrier();
 
-    bool prot0 = false, prot1 = false;
-    uint pm0 = 0u, pm1 = 0u;
-    phaseBCell(ulid, wgBase, doPan, isModGlobal, isFastCam, fi0, f0, sad0, pf0, psad0, prot0, pm0);
-    if (hasSecond) {
-        phaseBCell(ulid + 256u, wgBase, doPan, isModGlobal, isFastCam, fi1, f1, sad1, pf1, psad1, prot1, pm1);
-    }
+    bool prot0 = false;
+    uint pm0 = 0u;
+    phaseBCell(ulid, wgBase, doPan, isModGlobal, isFastCam, fi0, s00, cd0, l1c0, f0, sad0, pf0, psad0, prot0, pm0);
     barrier();
-    {
-        int ty0 = int(ulid / 20u);
-        int tx0 = int(ulid) - ty0 * 20;
-        sMeta[ty0][tx0] = uint16_t(pm0);
-        if (hasSecond) {
-            uint idx1 = ulid + 256u;
-            int ty1 = int(idx1 / 20u);
-            int tx1 = int(idx1) - ty1 * 20;
-            sMeta[ty1][tx1] = uint16_t(pm1);
-        }
-    }
+    sMeta[sl.y][sl.x] = uint16_t(pm0);
     barrier();
 
-    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
-    bool inBounds = (gid.x < W4 && gid.y < H4);
-    ivec2 sl = ivec2(gl_LocalInvocationID.xy) + 2;
-    vec2 uv = (vec2(min(gid, ivec2(W4 - 1, H4 - 1))) + 0.5) * inv4;
+    bool isCore = (sl.x >= 2 && sl.x < 18 && sl.y >= 2 && sl.y < 18);
+    ivec2 gid = ivec2(gl_WorkGroupID.xy) * 16 + (sl - 2);
+    bool inBounds = isCore && (gid.x < W4 && gid.y < H4);
+    vec2 uv = (vec2(clamp(gid, ivec2(0), ivec2(W4 - 1, H4 - 1))) + 0.5) * inv4;
 
     vec4 fl = unpackFl(sFl[sl.y][sl.x]);
-    vec4 origFl = imageLoad(uFlow, min(gid, ivec2(W4 - 1, H4 - 1)));
+    vec4 origFl = inBounds ? imageLoad(uFlow, gid) : vec4(0.0);
     vec4 preFl = fl;
     float16_t curSad = sSad[sl.y][sl.x];
     float16_t preSad = curSad;
-    uint myMeta = uint(sMeta[sl.y][sl.x]);
+    uint myMeta = pm0;
     bool isStatHud = (myMeta & 64u) != 0u;
     bool isProtected = (myMeta & 128u) != 0u;
 
@@ -565,28 +586,29 @@ void main() {
     bool doFastSm = false;
     if (inBounds && !isStatHud && !fastProt) {
         vec2 vp = (fl.zw - fl.xy) * scale1080;
-        float speedPx = length(vp);
+        float speed2 = dot(vp, vp);
+        float speedPx = sqrt(speed2);
         float fastFade = 1.0 - smoothstep(32.0, 56.0, speedPx);
         if (fastFade > 1e-4) {
-            float lp = float(sLuma[sl.y][sl.x]);
-            const float kWg[3] = float[3](1.0, 0.81873075, 0.44932896);
+            float16_t lp = sLuma[sl.y][sl.x];
+            const float16_t kWg[3] = float16_t[3](float16_t(1.0), float16_t(0.81873075), float16_t(0.44932896));
             vec4 sumFl = vec4(0.0);
             float sumW = 0.0;
             for (int dy = -2; dy <= 2; dy++) {
-                float wgy = kWg[abs(dy)];
+                float16_t wgy = kWg[abs(dy)];
                 int sy = sl.y + dy;
                 for (int dx = -2; dx <= 2; dx++) {
                     int sx = sl.x + dx;
-                    float wg = wgy * kWg[abs(dx)];
-                    float dl = float(sLuma[sy][sx]) - lp;
+                    float16_t wg = wgy * kWg[abs(dx)];
+                    float16_t dl = sLuma[sy][sx] - lp;
                     vec4 nfl = unpackFl(sFl[sy][sx]);
                     vec2 dv = (nfl.zw - nfl.xy) * scale1080 - vp;
-                    float dv2 = dot(dv, dv);
-                    float wl = (dv2 < 36.0 && abs(dl) < 0.25) ? 1.0 : exp(-(dl * dl) * 20.0);
-                    float wv = exp(-dv2 * (1.0 / 81.0));
-                    float nhud = ((uint(sMeta[sy][sx]) & 64u) != 0u) ? 1.0 : 0.0;
-                    float wp = (1.0 - nhud) / (0.012 + float(sSad[sy][sx]));
-                    float wi = wg * wl * wv * wp;
+                    float16_t dv2 = float16_t(min(dot(dv, dv), 1024.0));
+                    float16_t wl = (dv2 < float16_t(36.0) && abs(dl) < float16_t(0.25)) ? float16_t(1.0) : fastExpNeg((dl * dl) * float16_t(20.0));
+                    float16_t wv = fastExpNeg(dv2 * float16_t(1.0 / 81.0));
+                    bool nhud = ((uint(sMeta[sy][sx]) & 64u) != 0u);
+                    float16_t wp = nhud ? float16_t(0.0) : (float16_t(1.0) / (float16_t(0.012) + sSad[sy][sx]));
+                    float wi = float(wg * wl * wv * wp);
                     sumFl += wi * nfl;
                     sumW += wi;
                 }
@@ -606,22 +628,24 @@ void main() {
         fastSmooth = smoothstep(64.0, 92.0, speedPx);
         doFastSm = (fastSmooth > 1e-4) && (abs(float(sLuma[sl.y][sl.x]) - float(textureLod(uImg1, uv, 0.0).r)) > 0.025);
         if (doFastSm) {
-            const float kWgF[3] = float[3](1.0, 0.78, 0.45);
+            const float16_t kWgF[3] = float16_t[3](float16_t(1.0), float16_t(0.78), float16_t(0.45));
             vec4 sumF = vec4(0.0);
             float sumWF = 0.0;
             for (int iy = -2; iy <= 2; iy++) {
-                float wy = kWgF[abs(iy)];
+                float16_t wy = kWgF[abs(iy)];
                 int sy = sl.y + iy;
                 for (int ix = -2; ix <= 2; ix++) {
+                    if (abs(ix) + abs(iy) > 2) continue;
                     int sx = sl.x + ix;
                     if ((uint(sMeta[sy][sx]) & 64u) != 0u) continue;
                     vec4 nfl = unpackFl(sFl[sy][sx]);
                     vec2 nv = (nfl.zw - nfl.xy) * scale1080;
-                    float nSpd = length(nv);
-                    float dv = length(nv - vp);
-                    float w = step(48.0, nSpd) * (1.0 - smoothstep(16.0, 44.0, dv)) * wy * kWgF[abs(ix)];
-                    sumF += w * nfl;
-                    sumWF += w;
+                    float nSpd2 = dot(nv, nv);
+                    vec2 dnv = nv - vp;
+                    float dv2 = dot(dnv, dnv);
+                    float16_t w = (nSpd2 >= 2304.0 ? float16_t(1.0) : float16_t(0.0)) * (float16_t(1.0) - smoothstep(float16_t(256.0), float16_t(1936.0), float16_t(min(dv2, 2048.0)))) * wy * kWgF[abs(ix)];
+                    sumF += float(w) * nfl;
+                    sumWF += float(w);
                 }
             }
             if (sumWF > 1.5) {
@@ -631,45 +655,18 @@ void main() {
             }
         }
     }
-    barrier();
-    if (inBounds && doFastSm && !isStatHud && !fastProt) {
-        sFl[sl.y][sl.x] = packFl(fl);
-    }
-    barrier();
 
     if (inBounds && !isStatHud) {
-        if (doFastSm && !fastProt) {
-            vec2 vp2 = (fl.zw - fl.xy) * scale1080;
-            const float kWgF[3] = float[3](1.0, 0.78, 0.45);
-            vec4 sumF = vec4(0.0);
-            float sumWF = 0.0;
-            for (int iy = -2; iy <= 2; iy++) {
-                float wy = kWgF[abs(iy)];
-                int sy = sl.y + iy;
-                for (int ix = -2; ix <= 2; ix++) {
-                    int sx = sl.x + ix;
-                    if ((uint(sMeta[sy][sx]) & 64u) != 0u) continue;
-                    vec4 nfl = unpackFl(sFl[sy][sx]);
-                    vec2 nv = (nfl.zw - nfl.xy) * scale1080;
-                    float nSpd = length(nv);
-                    float dv = length(nv - vp2);
-                    float w = step(48.0, nSpd) * (1.0 - smoothstep(16.0, 44.0, dv)) * wy * kWgF[abs(ix)];
-                    sumF += w * nfl;
-                    sumWF += w;
-                }
-            }
-            if (sumWF > 1.5) {
-                vec4 flF = mix(fl, sumF / sumWF, fastSmooth);
-                float16_t sadF = patchSad4(uv, flF);
-                if (sadF <= curSad * float16_t(1.25) + float16_t(0.025) && !panDropsLuma(uv, fl, flF, curSad, sadF)) fl = flF;
-            }
-        }
 
         // Preserve pre-EdgeSnap pan rescue on protected pixels
         if (doPan && isProtected) {
-            float16_t sAj = patchSad4(uv, fl);
-            if (isFastCam || sAj > preSad + float16_t(0.004) || preSad < float16_t(0.015)) {
+            if (isFastCam || preSad < float16_t(0.015)) {
                 fl = preFl;
+            } else if (any(notEqual(fl, preFl))) {
+                float16_t sAj = patchSad4(uv, fl);
+                if (sAj > preSad + float16_t(0.004)) {
+                    fl = preFl;
+                }
             }
         }
     }
@@ -696,18 +693,16 @@ void main() {
             float gL = max(abs(float(sLuma[sl.y][sl.x + 1] - sLuma[sl.y][sl.x - 1])),
                            abs(float(sLuma[sl.y + 1][sl.x] - sLuma[sl.y - 1][sl.x])));
             if (gL > 0.030) {
-                float16_t bestS = patchSad4(uv, vec4(0.0));
+                float16_t bestS2 = patchSad2(uv, vec4(0.0));
                 vec2 bestD480 = vec2(0.0);
-                for (int dy = -1; dy <= 1; dy++) {
-                    for (int dx = -1; dx <= 1; dx++) {
-                        if (dx == 0 && dy == 0) continue;
-                        vec2 d4 = vec2(float(dx) * 0.5, float(dy) * 0.5);
-                        vec2 dv = d4 * inv4;
-                        float16_t s = patchSad4(uv, vec4(-0.5 * dv, 0.5 * dv));
-                        if (s < bestS) {
-                            bestS = s;
-                            bestD480 = d4;
-                        }
+                const vec2 kCard4[4] = vec2[4](vec2(0.5, 0.0), vec2(-0.5, 0.0), vec2(0.0, 0.5), vec2(0.0, -0.5));
+                for (int k = 0; k < 4; k++) {
+                    vec2 d4 = kCard4[k];
+                    vec2 dv = d4 * inv4;
+                    float16_t s = patchSad2(uv, vec4(-0.5 * dv, 0.5 * dv));
+                    if (s < bestS2) {
+                        bestS2 = s;
+                        bestD480 = d4;
                     }
                 }
                 const vec2 kRef4[4] = vec2[4](vec2(0.25, 0.0), vec2(-0.25, 0.0), vec2(0.0, 0.25), vec2(0.0, -0.25));
@@ -715,15 +710,19 @@ void main() {
                 for (int k = 0; k < 4; k++) {
                     vec2 d4 = baseD + kRef4[k];
                     vec2 dv = d4 * inv4;
-                    float16_t s = patchSad4(uv, vec4(-0.5 * dv, 0.5 * dv));
-                    if (s < bestS) {
-                        bestS = s;
+                    float16_t s = patchSad2(uv, vec4(-0.5 * dv, 0.5 * dv));
+                    if (s < bestS2) {
+                        bestS2 = s;
                         bestD480 = d4;
                     }
                 }
-                if (bestS < float16_t(0.045) && bestS < curSad * float16_t(0.45) && (curSad - bestS) > float16_t(0.045)) {
+                if (bestS2 < float16_t(0.060) && bestS2 < curSad * float16_t(0.55)) {
                     vec2 dvB = bestD480 * inv4;
-                    fl = vec4(-0.5 * dvB, 0.5 * dvB);
+                    vec4 candFl = vec4(-0.5 * dvB, 0.5 * dvB);
+                    float16_t bestS = patchSad4(uv, candFl);
+                    if (bestS < float16_t(0.045) && bestS < curSad * float16_t(0.45) && (curSad - bestS) > float16_t(0.045)) {
+                        fl = candFl;
+                    }
                 }
             }
         }

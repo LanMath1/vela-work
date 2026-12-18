@@ -17,6 +17,7 @@ SPECS = [
     ("decode_mlfi_s3",  "decode_mlfi_s3_spv"),
     ("decode_rife",       "decode_rife_spv"),
     ("decode_rife_hires", "decode_rife_hires_spv"),
+    ("refine_rife_unilat","refine_rife_unilat_spv"),
     ("splat_flow",      "splat_flow_spv"),
     ("bridge_mlfi",     "kBridgeMlfiSpv"),
     ("bridge_gamemv",   "bridge_gamemv_spv"),

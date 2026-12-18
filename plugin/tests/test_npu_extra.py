@@ -535,6 +535,19 @@ with tempfile.TemporaryDirectory() as tmp:
     assert "RP6FG=1" not in lo_restored and "~/lsfg" not in lo_restored and "DISABLE_GAMESCOPE_WSI=1" not in lo_restored
     assert "MANGOHUD=1" in lo_restored and "--play" in lo_restored
 
+    # Fractional fg_target_fps=90 with 20->59.5 FPS telemetry on stale GAMESCOPE_FPS_LIMIT=60 / 120Hz -> pinned_to_cap emits gamescope_fps_cap
+    orig_read_gs = npu_extra.read_gamescope_limits
+    try:
+        npu_extra.read_gamescope_limits = lambda: (60, 120)
+        lo_tfps = nx.apply("1566200", "MANGOHUD=0 %command%", fg=True, fg_target_fps=90)
+        os.makedirs(live_dir, exist_ok=True)
+        with open(nx.fg_status_path("1566200"), "w") as sf:
+            json.dump({"state": "active", "mult": 3, "baseFps": 20.0, "shownFps": 59.5, "npuMs": 3.0}, sf)
+        st_tfps = nx.status("1566200", launch_options=lo_tfps, running=True)
+        assert any(c["id"] == "gamescope_fps_cap" for c in st_tfps["conflicts"]), st_tfps["conflicts"]
+    finally:
+        npu_extra.read_gamescope_limits = orig_read_gs
+
     # Uninstall cleanup removes active manifests
     assert nx.manifest_out() is True
     assert not os.path.exists(sr_man_path)

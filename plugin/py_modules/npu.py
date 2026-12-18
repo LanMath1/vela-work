@@ -20,6 +20,7 @@ Three parts, two of them outside the plugin:
 import json
 import os
 import re
+import shlex
 import subprocess
 import time
 
@@ -361,14 +362,62 @@ class Npu:
             pass
         return "auto"
 
-    def set_selfcheck_mode(self, mode):
-        """Enable or clear FSR4NPUD_SELFCHECK=fg_only drop-in and restart vela-npu.service (user-space or root)."""
+    def set_selfcheck_mode(self, mode, password=None):
+        """Enable or clear FSR4NPUD_SELFCHECK=fg_only drop-in and restart vela-npu.service (user-space or root/sudo)."""
         want = "fg_only" if str(mode).strip().lower() == "fg_only" else "auto"
         svc = self.service(fresh=True)
         install_mode = svc.get("install_mode") or ("user" if os.path.isdir(user_graph_dir(self.home)) else "sysext")
-        if install_mode != "user" and hasattr(os, "geteuid") and os.geteuid() != 0:
-            raise RuntimeError("FG-only toggle needs User-Space NPU (switch in System tab or use SSH for sysext)")
         conf = self._selfcheck_conf_path(install_mode)
+        env = {k: v for k, v in os.environ.items() if k not in ("LD_LIBRARY_PATH", "LD_PRELOAD", "PYTHONHOME", "PYTHONPATH")}
+        env["LC_ALL"] = "C"
+        env["LANG"] = "C"
+        if install_mode != "user" and hasattr(os, "geteuid") and os.geteuid() != 0:
+            conf_dir = shlex.quote(os.path.dirname(conf))
+            conf_q = shlex.quote(conf)
+            if want == "fg_only":
+                body = (
+                    f"mkdir -p {conf_dir} && "
+                    f"printf '[Service]\\nEnvironment=FSR4NPUD_SELFCHECK=fg_only\\n' > {conf_q}.tmp && "
+                    f"mv -f {conf_q}.tmp {conf_q} && "
+                    f"systemctl daemon-reload && systemctl restart {UNIT}"
+                )
+            else:
+                body = (
+                    f"rm -f {conf_q} && "
+                    f"systemctl daemon-reload && systemctl restart {UNIT}"
+                )
+            if password is None or password == "":
+                r = subprocess.run(
+                    ["sudo", "-n", "/bin/sh", "-c", body],
+                    capture_output=True, text=True, timeout=25, env=env,
+                )
+                if r.returncode != 0:
+                    err_low = ((r.stderr or "") + "\n" + (r.stdout or "")).lower()
+                    if "password" in err_low or "sudo" in err_low or r.returncode == 1:
+                        return {
+                            "needs_password": True,
+                            "selfcheck_mode": self.get_selfcheck_mode(install_mode),
+                            "service": svc,
+                        }
+                    raise RuntimeError(((r.stderr or r.stdout or f"sudo exit {r.returncode}").strip())[:160])
+            else:
+                r = subprocess.run(
+                    ["sudo", "-S", "-k", "-p", "", "/bin/sh", "-c", body],
+                    input=str(password) + "\n",
+                    capture_output=True, text=True, timeout=25, env=env,
+                )
+                if r.returncode != 0:
+                    err_low = ((r.stderr or "") + "\n" + (r.stdout or "")).lower()
+                    if "incorrect password" in err_low or "sorry, try again" in err_low or "authentication failure" in err_low:
+                        raise RuntimeError("Incorrect sudo password")
+                    raise RuntimeError(((r.stderr or r.stdout or f"sudo exit {r.returncode}").strip())[:160])
+            self._svc = None
+            fresh = self.service(fresh=True)
+            if not fresh.get("fg_running") and not fresh.get("running"):
+                raise RuntimeError("vela-npu.service did not restart after changing FG-only mode")
+            self.log(f"npu: selfcheck mode -> {want} via sudo (fg_only={fresh.get('fg_only')}, running={fresh.get('running')})")
+            return {"selfcheck_mode": want, "service": fresh}
+
         if want == "fg_only":
             os.makedirs(os.path.dirname(conf), exist_ok=True)
             tmp = conf + ".tmp"
@@ -380,8 +429,6 @@ class Npu:
                 os.remove(conf)
             except FileNotFoundError:
                 pass
-        env = {k: v for k, v in os.environ.items() if k not in ("LD_LIBRARY_PATH", "LD_PRELOAD", "PYTHONHOME", "PYTHONPATH")}
-        env["LC_ALL"] = "C"
         base = ["systemctl", "--user"] if install_mode == "user" else ["systemctl"]
         if install_mode == "user":
             env.setdefault("XDG_RUNTIME_DIR", self._runtime_dir)

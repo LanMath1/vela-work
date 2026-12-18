@@ -32,9 +32,32 @@ layout(set = 0, binding = 7)  uniform mediump sampler2D uPyr1; // W/4  x H/4
 layout(set = 0, binding = 8)  uniform mediump sampler2D uPyr2; // W/8  x H/8
 layout(set = 0, binding = 9)  uniform mediump sampler2D uPyr3; // W/16 x H/16
 
+#ifndef BH_F_RGBA8
+#define BH_F_RGBA8 1
+#endif
+#ifndef BH_F_HALF
+#define BH_F_HALF 0
+#endif
+#ifndef BH_SKIP_DEHUD
+#define BH_SKIP_DEHUD 0
+#endif
+#ifndef BH_STATE_SAMP
+#define BH_STATE_SAMP 0
+#endif
+
+#if BH_F_RGBA8
+layout(set = 0, binding = 10, rgba8)   uniform image2D uF0;          // bhGradX (M0/M1) or bhStatsA (M3)
+layout(set = 0, binding = 11, rgba8)   uniform image2D uF1;          // bhGradY (M0/M1) or bhStatsB (M3)
+#else
 layout(set = 0, binding = 10, rgba16f) uniform image2D uF0;          // bhGradX (M0/M1) or bhStatsA (M3)
 layout(set = 0, binding = 11, rgba16f) uniform image2D uF1;          // bhGradY (M0/M1) or bhStatsB (M3)
+#endif
+#if BH_STATE_SAMP
+layout(set = 0, binding = 12, rgba8)   uniform writeonly image2D uU0; // bhState out
+layout(set = 0, binding = 19)          uniform mediump sampler2D uStateIn; // bhState in (sampler2D)
+#else
 layout(set = 0, binding = 12, rgba8)   uniform image2D uU0;          // bhState (M0/M1/M3): (n_obs/16, conf_comp, conf_raw, vanish)
+#endif
 layout(set = 0, binding = 13, rgba8)   uniform image2D uU1;          // bhDeHud[cur/prev], uMipOut, uOut
 layout(set = 0, binding = 14, rgba8)   uniform writeonly image2D uMatteOut; // bhMatte: (C.rgb, beta)
 layout(set = 0, binding = 15, rg8)     uniform writeonly image2D uMaskOut;  // bhMask[0/1]
@@ -57,6 +80,96 @@ layout(set = 0, binding = 16, std430) readonly buffer PanBuf {
     float homConf;
     float homLoss;
 } uPan;
+layout(set = 0, binding = 18, std430) buffer BhMeta {
+    uint flags;
+    uint tilesX;
+    uint pad1;
+    uint pad2;
+    uint tileMask[2048];
+    uint tilePrev[2048];
+    uint tileMaskPrev[2048];
+} uBhMeta;
+
+#if BH_F_RGBA8
+vec4 bhEncGrad4(vec4 v) {
+    vec4 s = clamp(v, vec4(-1.0), vec4(1.0));
+    return sign(s) * sqrt(abs(s)) * 0.5 + 0.5;
+}
+vec4 bhDecGrad4(vec4 c) {
+    vec4 t = c * 2.0 - 1.0;
+    return sign(t) * (t * t);
+}
+vec4 bhEncF1M0(vec4 v) {
+    vec2 s = clamp(v.xy, vec2(-1.0), vec2(1.0));
+    return vec4(sign(s) * sqrt(abs(s)) * 0.5 + 0.5, clamp(v.zw, vec2(0.0), vec2(1.0)));
+}
+vec4 bhDecF1M0(vec4 c) {
+    vec2 t = c.xy * 2.0 - 1.0;
+    return vec4(sign(t) * (t * t), c.zw);
+}
+vec4 bhEncStatsA(vec4 v) {
+    return vec4(clamp(v.rgb, vec3(0.0), vec3(1.0)), sqrt(clamp(v.a, 0.0, 0.5) * 2.0));
+}
+vec4 bhDecStatsA(vec4 c) {
+    return vec4(c.rgb, (c.a * c.a) * 0.5);
+}
+vec4 bhEncStatsB(vec4 v) {
+    float s = clamp(v.a * 2.0, -1.0, 1.0);
+    return vec4(clamp(v.rgb, vec3(0.0), vec3(1.0)), sign(s) * sqrt(abs(s)) * 0.5 + 0.5);
+}
+vec4 bhDecStatsB(vec4 c) {
+    float t = c.a * 2.0 - 1.0;
+    return vec4(c.rgb, sign(t) * (t * t) * 0.5);
+}
+#endif
+
+ivec2 bhFCoord(ivec2 gid) {
+#if BH_F_HALF
+    return gid >> 1;
+#else
+    return gid;
+#endif
+}
+
+vec4 bhLoadF0(ivec2 gp) {
+    vec4 raw = imageLoad(uF0, bhFCoord(gp));
+#if BH_F_RGBA8
+    return bhDecGrad4(raw);
+#else
+    return raw;
+#endif
+}
+vec4 bhLoadF1M0(ivec2 gp) {
+    vec4 raw = imageLoad(uF1, bhFCoord(gp));
+#if BH_F_RGBA8
+    return bhDecF1M0(raw);
+#else
+    return raw;
+#endif
+}
+vec4 bhLoadStatsA(ivec2 gp) {
+    vec4 raw = imageLoad(uF0, bhFCoord(gp));
+#if BH_F_RGBA8
+    return bhDecStatsA(raw);
+#else
+    return raw;
+#endif
+}
+vec4 bhLoadStatsB(ivec2 gp) {
+    vec4 raw = imageLoad(uF1, bhFCoord(gp));
+#if BH_F_RGBA8
+    return bhDecStatsB(raw);
+#else
+    return raw;
+#endif
+}
+vec4 bhLoadState(ivec2 gp) {
+#if BH_STATE_SAMP
+    return texelFetch(uStateIn, gp, 0);
+#else
+    return imageLoad(uU0, gp);
+#endif
+}
 
 layout(push_constant) uniform PC {
     int outW;
@@ -227,9 +340,9 @@ void main() {
             sM0Rgb[sy][sx] = packUnorm4x8(vec4(vec3(p1), 0.0));
             float bGConf = 0.0, bStat = 0.0;
             if (!isReset) {
-                float bA = imageLoad(uU0, gp).a;
+                float bA = bhLoadState(gp).a;
                 if (bA > 0.10 && bA < 0.75) {
-                    vec4 bGy = imageLoad(uF1, gp);
+                    vec4 bGy = bhLoadF1M0(gp);
                     bGConf = bGy.b;
                     bStat  = bGy.a;
                     borderHasPrev = (bGConf > 0.0 || bStat > 0.0);
@@ -237,10 +350,10 @@ void main() {
             }
             sM0Prev[sy][sx] = packUnorm4x8(vec4(bGConf, bStat, 0.0, 0.0));
         }
-        vec4 prevSt = (inBounds && !isReset) ? imageLoad(uU0, gid) : vec4(0.0);
+        vec4 prevSt = (inBounds && !isReset) ? bhLoadState(gid) : vec4(0.0);
         bool hasPrevGrad = (!isReset) && (prevSt.a > 0.10) && (prevSt.a < 0.75);
         bool prevHadSync = (!isReset) && ((prevSt.a > 0.03 && prevSt.a < 0.10) || (prevSt.a > 0.31 && prevSt.a < 0.50));
-        vec4 prevGy = hasPrevGrad ? imageLoad(uF1, gid) : vec4(0.0);
+        vec4 prevGy = hasPrevGrad ? bhLoadF1M0(gid) : vec4(0.0);
         float prevGConf = prevGy.b;
         float prevStatCnt = prevGy.a;
         sM0Prev[lid.y + 1][lid.x + 1] = packUnorm4x8(vec4(prevGConf, prevStatCnt, 0.0, 0.0));
@@ -271,7 +384,13 @@ void main() {
         if (subgroupElect()) atomicMax(sMoveMaxU, floatBitsToUint(sgMax));
         if (subgroupAny(isDither) && subgroupElect()) atomicOr(sM0Flags, 1u);
         if (subgroupAny(prevGConf > 0.0 || prevStatCnt > 0.0 || borderHasPrev) && subgroupElect()) atomicOr(sM0Flags, 2u);
+        bool needPrevClear = inBounds && !isReset && (prevSt.r != 0.0 || prevSt.g != 0.0 || prevSt.b != 0.0 || prevSt.a >= 0.75);
+        if (subgroupAny(needPrevClear) && subgroupElect()) atomicOr(sM0Flags, 4u);
         barrier();
+        uint tileIdx = gl_WorkGroupID.y * uint((pc.outW + 15) >> 4) + gl_WorkGroupID.x;
+        if (lidx == 0u && (sM0Flags & 4u) != 0u && tileIdx < 65536u) {
+            atomicOr(uBhMeta.tilePrev[tileIdx >> 5u], 1u << (tileIdx & 31u));
+        }
 
         if (!inBounds) return;
         vec4 fl = textureLod(uS2, uv, 0.0);
@@ -283,9 +402,13 @@ void main() {
         bool prevHasFlag = (prevSt.a > 0.10) && (prevSt.a < 0.75);
         bool prevVanish  = (prevSt.a >= 0.75);
         if (!isReset && !hasPrevGrad && movingOk <= 0.0) {
+#if BH_STATE_SAMP
+            imageStore(uU0, gid, vec4(prevSt.r, prevSt.g, prevSt.b, (prevVanish || prevHadSync) ? (prevHasFlag ? 0.25 : 0.0) : prevSt.a));
+#else
             if (prevVanish || prevHadSync) {
                 imageStore(uU0, gid, vec4(prevSt.r, prevSt.g, prevSt.b, prevHasFlag ? 0.25 : 0.0));
             }
+#endif
             imageStore(uMaskOut, gid, vec4(0.0));
             return;
         }
@@ -314,10 +437,10 @@ void main() {
         ivec2 gpD = clamp(gid + ivec2(0, 1), ivec2(0), maxXy);
         mediump vec3 gx0 = texelFetch(uS0, gpR, 0).rgb - i0;
         mediump vec3 gy0 = texelFetch(uS0, gpD, 0).rgb - i0;
-        mediump vec3 gx1 = texelFetch(uS1, gpR, 0).rgb - i1;
-        mediump vec3 gy1 = texelFetch(uS1, gpD, 0).rgb - i1;
+        mediump vec3 gx1 = unpackUnorm4x8(sM0Rgb[lid.y + 1][lid.x + 2]).rgb - i1;
+        mediump vec3 gy1 = unpackUnorm4x8(sM0Rgb[lid.y + 2][lid.x + 1]).rgb - i1;
 
-        vec4 prevGx = hasPrevGrad ? imageLoad(uF0, gid) : vec4(0.0);
+        vec4 prevGx = hasPrevGrad ? bhLoadF0(gid) : vec4(0.0);
 
         mediump vec3 gcx = mix(vec3(0.0), sign(gx1) * min(abs(gx0), abs(gx1)), greaterThan(gx0 * gx1, vec3(0.0)));
         mediump vec3 gcy = mix(vec3(0.0), sign(gy1) * min(abs(gy0), abs(gy1)), greaterThan(gy0 * gy1, vec3(0.0)));
@@ -445,15 +568,42 @@ void main() {
         }
 
         if (isReset || prevGConf > 0.0 || prevStatCnt > 0.0 || gConf > 0.0 || statCnt > 0.0) {
-            imageStore(uF0, gid, vec4(gxBar, gyBar.x));
-            imageStore(uF1, gid, vec4(gyBar.y, gyBar.z, gConf, statCnt));
+#if !BH_F_HALF
+            ivec2 fCoord = gid;
+            vec4 f0v = vec4(gxBar, gyBar.x);
+            vec4 f1v = vec4(gyBar.y, gyBar.z, gConf, statCnt);
+            {
+#else
+            bool writeHalf = (gConf > 0.0 || statCnt > 0.0 || ((gid.x | gid.y) & 1) == 0);
+            ivec2 fCoord = gid >> 1;
+            vec4 f0v = vec4(gxBar, gyBar.x);
+            vec4 f1v = vec4(gyBar.y, gyBar.z, gConf, statCnt);
+            if (writeHalf)
+            {
+#endif
+#if BH_F_RGBA8
+                imageStore(uF0, fCoord, bhEncGrad4(f0v));
+                imageStore(uF1, fCoord, bhEncF1M0(f1v));
+#else
+                imageStore(uF0, fCoord, f0v);
+                imageStore(uF1, fCoord, f1v);
+#endif
+            }
         }
         bool curHasFlag = (gConf > 0.0 || statCnt > 0.0);
         float outStateA = (vanish > 0.0) ? 1.0 : (curHasFlag ? 0.25 : 0.0);
+        if (subgroupAny(vanish > 0.0) && subgroupElect() && tileIdx < 65536u) {
+            atomicOr(uBhMeta.tilePrev[tileIdx >> 5u], 1u << (tileIdx & 31u));
+        }
+#if BH_STATE_SAMP
+        imageStore(uU0, gid, isReset ? vec4(0.0, 0.0, 0.0, curHasFlag ? 0.25 : 0.0)
+                                     : vec4(prevSt.r, prevSt.g, prevSt.b, outStateA));
+#else
         if (isReset || vanish > 0.0 || prevVanish || prevHadSync || prevHasFlag != curHasFlag) {
             imageStore(uU0, gid, isReset ? vec4(0.0, 0.0, 0.0, curHasFlag ? 0.25 : 0.0)
                                          : vec4(prevSt.r, prevSt.g, prevSt.b, outStateA));
         }
+#endif
         imageStore(uMaskOut, gid, vec4(gConf, statCnt, 0.0, 0.0));
         return;
     }
@@ -517,7 +667,7 @@ void main() {
             int sy = ly + 1;
             int sx = lx + 1;
             ivec2 gp = clamp(wgBase + ivec2(sx - 5, sy - 5), ivec2(0), maxXy);
-            float stA = imageLoad(uU0, gp).a;
+            float stA = texelFetch(uS4, gp, 0).a;
             if (stA > 0.5) {
                 atomicOr(sVanMask[ly], 1u << sx);
                 localVan = true;
@@ -595,8 +745,8 @@ void main() {
                 bool selfVan = hasVan && (((sVanMask[sy - 1] >> sx) & 1u) != 0u);
                 if (strong5 && core < 0.85 && !selfVan) {
                     ivec2 gp = clamp(wgBase + ivec2(sx - 5, sy - 5), ivec2(0), maxXy);
-                    vec4 gx = imageLoad(uF0, gp);
-                    vec4 gy = imageLoad(uF1, gp);
+                    vec4 gx = bhLoadF0(gp);
+                    vec4 gy = bhLoadF1M0(gp);
                     float gbMax = max(max3(abs(gx.rgb)), max(abs(gx.a), max(abs(gy.r), abs(gy.g))));
                     sCore[by][bx] = float16_t(max(core, smoothstep(0.012, 0.040, gbMax) * 0.85));
                 }
@@ -683,20 +833,31 @@ void main() {
             }
         }
 
-        if (!inBounds) return;
-        int cyOut = lid.y + 2, cxOut = lid.x + 2;
-        float maskCur = float((curBuf == 0) ? sM1F0[cyOut][cxOut] : sM1F1[cyOut][cxOut]);
-        float16_t maskExcl = float16_t(0.0);
-        if (curBuf == 0) {
-            for (int dy = -1; dy <= 1; dy++)
-                for (int dx = -1; dx <= 1; dx++)
-                    maskExcl = max(maskExcl, sM1F0[cyOut + dy][cxOut + dx]);
-        } else {
-            for (int dy = -1; dy <= 1; dy++)
-                for (int dx = -1; dx <= 1; dx++)
-                    maskExcl = max(maskExcl, sM1F1[cyOut + dy][cxOut + dx]);
+        bool tileAct = false;
+        if (inBounds) {
+            int cyOut = lid.y + 2, cxOut = lid.x + 2;
+            float maskCur = float((curBuf == 0) ? sM1F0[cyOut][cxOut] : sM1F1[cyOut][cxOut]);
+            float16_t maskExcl = float16_t(0.0);
+            if (curBuf == 0) {
+                for (int dy = -1; dy <= 1; dy++)
+                    for (int dx = -1; dx <= 1; dx++)
+                        maskExcl = max(maskExcl, sM1F0[cyOut + dy][cxOut + dx]);
+            } else {
+                for (int dy = -1; dy <= 1; dy++)
+                    for (int dx = -1; dx <= 1; dx++)
+                        maskExcl = max(maskExcl, sM1F1[cyOut + dy][cxOut + dx]);
+            }
+            float maskExclF = clamp(float(maskExcl), 0.0, 1.0);
+            imageStore(uMaskOut, gid, vec4(maskCur, maskExclF, 0.0, 0.0));
+            tileAct = (maskCur > 0.25) || (maskExclF >= 0.20);
         }
-        imageStore(uMaskOut, gid, vec4(maskCur, clamp(float(maskExcl), 0.0, 1.0), 0.0, 0.0));
+        if (subgroupAny(tileAct) && subgroupElect()) {
+            uint tileIdx = gl_WorkGroupID.y * uint((pc.outW + 15) >> 4) + gl_WorkGroupID.x;
+            if (tileIdx < 65536u) {
+                atomicOr(uBhMeta.tileMask[tileIdx >> 5u], 1u << (tileIdx & 31u));
+                atomicOr(uBhMeta.flags, 2u);
+            }
+        }
         return;
     }
 #endif
@@ -709,8 +870,36 @@ void main() {
 #if !defined(BH_ONLY_MODE) || BH_ONLY_MODE == 21
         if (effSub == 1) {
             if (!inBounds) return;
+#if BH_SKIP_DEHUD
+            if ((uBhMeta.flags & 2u) == 0u) return;
+#endif
             ivec2 sMax = ivec2(max(pc.srcW - 1, 0), max(pc.srcH - 1, 0));
             ivec2 b = gid * 2;
+#if BH_SKIP_DEHUD
+            if ((pc.flags & 32) != 0) {
+                uint tilesX = uint((pc.srcW + 15) >> 4);
+                uint tileIdx = uint(gid.y >> 2) * tilesX + uint(gid.x >> 3);
+                bool hasTile = (tileIdx < 65536u) && (((uBhMeta.tileMask[tileIdx >> 5u] >> (tileIdx & 31u)) & 1u) != 0u);
+                if (hasTile) {
+                    vec4 p00 = texelFetch(uS0, clamp(b + ivec2(0, 0), ivec2(0), sMax), 0);
+                    vec4 p10 = texelFetch(uS0, clamp(b + ivec2(1, 0), ivec2(0), sMax), 0);
+                    vec4 p01 = texelFetch(uS0, clamp(b + ivec2(0, 1), ivec2(0), sMax), 0);
+                    vec4 p11 = texelFetch(uS0, clamp(b + ivec2(1, 1), ivec2(0), sMax), 0);
+                    vec3 cd = p00.rgb + p10.rgb + p01.rgb + p11.rgb;
+                    float wd = p00.a + p10.a + p01.a + p11.a;
+                    vec3 cn = (wd > 1e-5) ? (cd / wd) : vec3(0.0);
+                    float wn = min(1.0, wd * 0.25);
+                    imageStore(uU1, gid, vec4(cn * wn, wn));
+                } else {
+                    vec3 c00 = texelFetch(uS1, clamp(b + ivec2(0, 0), ivec2(0), sMax), 0).rgb;
+                    vec3 c10 = texelFetch(uS1, clamp(b + ivec2(1, 0), ivec2(0), sMax), 0).rgb;
+                    vec3 c01 = texelFetch(uS1, clamp(b + ivec2(0, 1), ivec2(0), sMax), 0).rgb;
+                    vec3 c11 = texelFetch(uS1, clamp(b + ivec2(1, 1), ivec2(0), sMax), 0).rgb;
+                    imageStore(uU1, gid, vec4((c00 + c10 + c01 + c11) * 0.25, 1.0));
+                }
+                return;
+            }
+#endif
             vec4 p00 = texelFetch(uS0, clamp(b + ivec2(0, 0), ivec2(0), sMax), 0);
             vec4 p10 = texelFetch(uS0, clamp(b + ivec2(1, 0), ivec2(0), sMax), 0);
             vec4 p01 = texelFetch(uS0, clamp(b + ivec2(0, 1), ivec2(0), sMax), 0);
@@ -725,6 +914,16 @@ void main() {
 #endif
 
 #if !defined(BH_ONLY_MODE) || BH_ONLY_MODE == 20
+        uint tileIdx = gl_WorkGroupID.y * uint((pc.outW + 15) >> 4) + gl_WorkGroupID.x;
+        if (tileIdx < 65536u && ((uBhMeta.tileMask[tileIdx >> 5u] >> (tileIdx & 31u)) & 1u) == 0u) {
+#if !BH_SKIP_DEHUD
+            if (inBounds) {
+                mediump vec3 col = texelFetch(uS0, gid, 0).rgb;
+                imageStore(uU1, gid, vec4(col, 1.0));
+            }
+#endif
+            return;
+        }
         if (lidx == 0u) sM2Any = 0u;
         if (lidx < 14u) sM2PinMask[lidx] = 0u;
         vec2 invSz = 1.0 / vec2(max(pc.outW, 1), max(pc.outH, 1));
@@ -889,6 +1088,10 @@ void main() {
 
         // subMode == 1: cold-start pull-up B_hat_0 into uU1 (bhDeHud[prev])
         if (effSub == 1) {
+#if BH_SKIP_DEHUD
+            uint tIdx1 = gl_WorkGroupID.y * uint((pc.outW + 15) >> 4) + gl_WorkGroupID.x;
+            if (tIdx1 < 65536u && ((uBhMeta.tileMask[tIdx1 >> 5u] >> (tIdx1 & 31u)) & 1u) == 0u) return;
+#endif
             vec4 locPremul = imageLoad(uU1, gid);
             vec3 bHat0; float wNear0;
             reconstructPushPull(uv, locPremul, bHat0, wNear0);
@@ -899,6 +1102,7 @@ void main() {
         // subMode == 2: cold-start finalize bhDeHud[prev] OR steady-state SYNC_PREV_ONLY (flags & 16)
         if (effSub == 2) {
             if ((pc.flags & 16) != 0) {
+                if ((uBhMeta.flags & 1u) == 0u) return;
                 vec4 st = texelFetch(uS3, gid, 0);
                 bool needSync = (st.a > 0.03 && st.a < 0.10) || (st.a > 0.31 && st.a < 0.50);
                 if (!needSync) return;
@@ -912,6 +1116,10 @@ void main() {
                 }
                 return;
             }
+#if BH_SKIP_DEHUD
+            uint tIdx2 = gl_WorkGroupID.y * uint((pc.outW + 15) >> 4) + gl_WorkGroupID.x;
+            if (tIdx2 < 65536u && ((uBhMeta.tileMask[tIdx2 >> 5u] >> (tIdx2 & 31u)) & 1u) == 0u) return;
+#endif
             vec3 i0 = texelFetch(uS0, gid, 0).rgb;
             vec4 matte = texelFetch(uS1, gid, 0);     // C, beta
             float confComp = texelFetch(uS3, gid, 0).g; // bhState.g = conf_comp
@@ -928,19 +1136,36 @@ void main() {
             return;
         }
 
-        // subMode == 0: main regression + matte + B_clean_1 (sparse early-out on inactive pixels)
+        // subMode == 0: main regression + matte + B_clean_1 (sparse early-out on inactive tiles + pixels)
         bool isReset = (pc.flags & 1) != 0;
+        uint tileIdx = gl_WorkGroupID.y * uint((pc.outW + 15) >> 4) + gl_WorkGroupID.x;
+        if (!isReset && tileIdx < 65536u) {
+            uint tw = uBhMeta.tileMask[tileIdx >> 5u] | uBhMeta.tilePrev[tileIdx >> 5u];
+            if (((tw >> (tileIdx & 31u)) & 1u) == 0u) {
+#if BH_STATE_SAMP
+                imageStore(uU0, gid, bhLoadState(gid));
+#endif
+                return;
+            }
+        }
         vec2 maskIn = texelFetch(uS3, gid, 0).rg;  // (mask_cur, mask_excl)
         float maskCur = maskIn.r;
         bool activePx = (maskCur > 0.25);
-        vec4 stU = isReset ? vec4(0.0) : imageLoad(uU0, gid); // (n_obs/16, conf_comp, conf_raw, grad/sync/vanish)
+        vec4 stU = isReset ? vec4(0.0) : bhLoadState(gid); // (n_obs/16, conf_comp, conf_raw, grad/sync/vanish)
         if (!activePx) {
             bool syncPrev = (!isReset) && (stU.g > 0.75);
             if (isReset) {
-                float m0A = imageLoad(uU0, gid).a;
+                float m0A = bhLoadState(gid).a;
                 float gf = (m0A > 0.10 && m0A < 0.75) ? (64.0 / 255.0) : 0.0;
+#if !BH_F_HALF
                 imageStore(uF0, gid, vec4(0.0));
                 imageStore(uF1, gid, vec4(0.0));
+#else
+                if (((gid.x | gid.y) & 1) == 0) {
+                    imageStore(uF0, gid >> 1, vec4(0.0));
+                    imageStore(uF1, gid >> 1, vec4(0.0));
+                }
+#endif
                 imageStore(uU0, gid, vec4(0.0, 0.0, 0.0, gf));
                 imageStore(uMatteOut, gid, vec4(0.0, 0.0, 0.0, 1.0));
             } else if (syncPrev || stU.r != 0.0 || stU.g != 0.0 || stU.b != 0.0 || stU.a >= 0.75) {
@@ -949,6 +1174,12 @@ void main() {
                                          : (syncPrev ? (16.0 / 255.0) : 0.0);
                 imageStore(uU0, gid, vec4(0.0, 0.0, 0.0, outA));
             }
+#if BH_STATE_SAMP
+            else {
+                imageStore(uU0, gid, stU);
+            }
+#endif
+            if (syncPrev) atomicOr(uBhMeta.flags, 1u);
             if (maskIn.g >= 0.20) {
                 imageStore(uU1, gid, vec4(texelFetch(uS1, gid, 0).rgb, 1.0));
             }
@@ -976,15 +1207,23 @@ void main() {
         if (hasPan && (!isReset || hasBgPrev) && wNear < 0.70) {
             vec2 uPrev = uv - vBgUv;
             if (uPrev.x >= 0.0 && uPrev.x <= 1.0 && uPrev.y >= 0.0 && uPrev.y <= 1.0) {
+#if BH_SKIP_DEHUD
+                bool prevSeeded = (pc.flags & 64) != 0;
+                ivec2 gpPrev = clamp(ivec2(uPrev * texSz), ivec2(0), maxXy);
+                uint ptIdx = uint(gpPrev.y >> 3) * uint((pc.outW + 15) >> 4) + uint(gpPrev.x >> 4);
+                bool hasDeHudPrev = (ptIdx < 65536u) && ((((prevSeeded ? uBhMeta.tileMask[ptIdx >> 5u] : uBhMeta.tileMaskPrev[ptIdx >> 5u]) >> (ptIdx & 31u)) & 1u) != 0u);
+                vec3 bgTmp = hasDeHudPrev ? textureLod(uS5, uPrev, 0.0).rgb : textureLod(uS0, uPrev, 0.0).rgb;
+#else
                 vec3 bgTmp = textureLod(uS5, uPrev, 0.0).rgb;
+#endif
                 if (max3(abs(bgTmp - bHat)) < 0.45 || wNear < 0.25) {
                     bHat = bgTmp;
                 }
             }
         }
 
-        vec4 stA = isReset ? vec4(0.0) : imageLoad(uF0, gid); // (mean_b.rgb, var_b)
-        vec4 stB = isReset ? vec4(0.0) : imageLoad(uF1, gid); // (mean_i.rgb, cov_ib)
+        vec4 stA = isReset ? vec4(0.0) : bhLoadStatsA(gid); // (mean_b.rgb, var_b)
+        vec4 stB = isReset ? vec4(0.0) : bhLoadStatsB(gid); // (mean_i.rgb, cov_ib)
         float nObs = stU.r * 16.0;
 
         // Reconstruct previous (C_prev, beta_prev) cleanly from stA, stB for 1-frame stale detection:
@@ -1014,7 +1253,13 @@ void main() {
         float varB = vbOld, covIB = ciOld;
         bool didReset = !(isReset && hasBgPrev) && resetPx;
         if (isReset && hasBgPrev) {
+#if BH_SKIP_DEHUD
+            uint curTIdx = uint(gid.y >> 3) * uint((pc.outW + 15) >> 4) + uint(gid.x >> 4);
+            bool hasCurDe = (curTIdx < 65536u) && (((uBhMeta.tileMask[curTIdx >> 5u] >> (curTIdx & 31u)) & 1u) != 0u);
+            vec3 bHat0 = hasCurDe ? texelFetch(uS5, gid, 0).rgb : i0;
+#else
             vec3 bHat0 = texelFetch(uS5, gid, 0).rgb;
+#endif
             nObs = 2.0;
             meanB = 0.5 * (bHat0 + bHat);
             meanI = 0.5 * (i0 + i1);
@@ -1116,10 +1361,23 @@ void main() {
             bClean = mix(i1, mix(bHat, bInv, wInv), deHudW);
         }
 
-        imageStore(uF0, gid, vec4(meanB, varB));
-        imageStore(uF1, gid, vec4(meanI, covIB));
+#if BH_F_RGBA8
+        vec4 outA_enc = bhEncStatsA(vec4(meanB, varB));
+        vec4 outB_enc = bhEncStatsB(vec4(meanI, covIB));
+#else
+        vec4 outA_enc = vec4(meanB, varB);
+        vec4 outB_enc = vec4(meanI, covIB);
+#endif
+#if BH_F_HALF
+        imageStore(uF0, gid >> 1, outA_enc);
+        imageStore(uF1, gid >> 1, outB_enc);
+#else
+        imageStore(uF0, gid, outA_enc);
+        imageStore(uF1, gid, outB_enc);
+#endif
         bool hasGrad = (gConf > 0.0 || statCnt > 0.0);
         bool syncPrev = (!isReset) && (stU.g > 0.75) && (deHudW < 0.90);
+        if (syncPrev) atomicOr(uBhMeta.flags, 1u);
         float outA = hasGrad ? (syncPrev ? (96.0 / 255.0) : (64.0 / 255.0))
                              : (syncPrev ? (16.0 / 255.0) : 0.0);
         imageStore(uU0, gid, vec4(clamp(nObs / 16.0, 0.0, 1.0), confComp, confRaw, outA));

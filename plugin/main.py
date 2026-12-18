@@ -600,6 +600,14 @@ class Plugin:
                 out["npu_has_update"] = bool(nu.cached_has_update())
             except Exception:
                 out["npu_has_update"] = False
+            try:
+                out["npu_can_migrate"] = bool(npu_updater.can_migrate_from_sysext(
+                    ext_raw_path=nu._ext_raw_path,
+                    ext_release_path=nu._ext_release_path,
+                    rootless=nu.is_rootless_ready(),
+                ))
+            except Exception:
+                out["npu_can_migrate"] = False
         return out
 
     # ---- UI settings (language, NPU power mode, global pause: py_modules/ui_settings.py) ----
@@ -1456,8 +1464,9 @@ class Plugin:
     async def set_fsr4_gpu_fallback(self, appid, gpu_only):
         return await self._run(self._set_fsr4_gpu_fallback, str(appid), bool(gpu_only))
 
-    async def set_npu_selfcheck_mode(self, mode):
-        return await self._run(self.npu.set_selfcheck_mode, str(mode))
+    async def set_npu_selfcheck_mode(self, mode, password=None):
+        pw = None if password in (None, "") else str(password)
+        return await self._run(self.npu.set_selfcheck_mode, str(mode), pw)
 
     def _reset_game(self, appid, launch_options):
         """1-click Reset This Game: disables OptiScaler kit, Universal SR, FrameGen, live keys, target override, and latency."""

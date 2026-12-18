@@ -245,4 +245,49 @@ with tempfile.TemporaryDirectory(prefix="vela_user_npu_") as utmp:
     usr_calls.clear()
     sv_s = nu.service(fresh=True)
     assert sv_s["install_mode"] == "sysext" and sys_calls == [npu.UNIT] and not usr_calls, (sv_s, sys_calls, usr_calls)
+
+    # sysext non-root set_selfcheck_mode: needs_password prompt, wrong password error, sudo -S success
+    import types
+    fg_proc = os.path.join(utmp, "unix_fg")
+    open(fg_proc, "w").write(
+        "Num       RefCount Protocol Flags    Type St Inode Path\n"
+        "00000000: 00000002 00000000 00010000 0001 01 12345 @fsr4npud_rife425_lite_320_pyr_gs16\n"
+    )
+    ns_sudo = npu.Npu(utmp, uhome, utmp, log=lambda *_: None, proc_net_unix=fg_proc,
+                       systemctl=lambda u: "active", graph_dir=sys_gdir)
+    orig_sub_run = npu.subprocess.run
+    had_geteuid = hasattr(npu.os, "geteuid")
+    orig_geteuid = getattr(npu.os, "geteuid", None)
+    seen_cmds = []
+    try:
+        npu.os.geteuid = lambda: 1000
+        def _fake_run(cmd, **kw):
+            seen_cmds.append((list(cmd), kw.get("input")))
+            if cmd[:2] == ["sudo", "-n"]:
+                return types.SimpleNamespace(returncode=1, stdout="", stderr="sudo: a password is required\n")
+            if cmd[:2] == ["sudo", "-S"]:
+                if kw.get("input") == "wrong\n":
+                    return types.SimpleNamespace(returncode=1, stdout="", stderr="Sorry, try again.\n")
+                if kw.get("input") == "secret\n":
+                    return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+        npu.subprocess.run = _fake_run
+        res_np = ns_sudo.set_selfcheck_mode("fg_only")
+        assert res_np.get("needs_password") is True, res_np
+        try:
+            ns_sudo.set_selfcheck_mode("fg_only", password="wrong")
+            raise AssertionError("expected RuntimeError on bad sudo password")
+        except RuntimeError as exc:
+            assert "Incorrect sudo password" in str(exc), exc
+        res_ok = ns_sudo.set_selfcheck_mode("fg_only", password="secret")
+        assert res_ok.get("selfcheck_mode") == "fg_only" and res_ok["service"]["fg_running"] is True, res_ok
+        res_auto = ns_sudo.set_selfcheck_mode("auto", password="secret")
+        assert res_auto.get("selfcheck_mode") == "auto", res_auto
+        assert seen_cmds[-1][0][:2] == ["sudo", "-S"] and "rm -f" in seen_cmds[-1][0][-1], seen_cmds[-1]
+    finally:
+        npu.subprocess.run = orig_sub_run
+        if had_geteuid:
+            npu.os.geteuid = orig_geteuid
+        elif hasattr(npu.os, "geteuid"):
+            delattr(npu.os, "geteuid")
 print("rootless user-space NPU OK")

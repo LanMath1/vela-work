@@ -171,6 +171,7 @@ type GameState = {
   auto_eco_battery?: boolean;
   paused_all?: boolean;
   npu_has_update?: boolean;
+  npu_can_migrate?: boolean;
   os_warning?: OsWarning | null;
 };
 type Pending = { key: string; appid: string; why: string[] };
@@ -223,7 +224,7 @@ const api = {
   setFastGrid: wrap<[appid: string, grid: number], { fastgrid: number }>("set_fast_grid"),
   setNpuExact: wrap<[appid: string, exact: boolean], { npuexact: number }>("set_npu_exact"),
   setFsr4GpuFallback: wrap<[appid: string, gpuOnly: boolean], { npu: number }>("set_fsr4_gpu_fallback"),
-  setNpuSelfcheckMode: wrap<[mode: "auto" | "fg_only"], { selfcheck_mode: string; service: any }>("set_npu_selfcheck_mode"),
+  setNpuSelfcheckMode: wrap<[mode: "auto" | "fg_only", password?: string | null], { selfcheck_mode: string; needs_password?: boolean; service: any }>("set_npu_selfcheck_mode"),
   resetGame: wrap<[appid: string, launch: string | null], Switched>("reset_game"),
   setTargetOverride: wrap<[appid: string, exe: string | null, proxyDll: string | null, launch: string | null, resolution: string | null], { launch_options: string | null; resolution?: string | null; changed: boolean; reapplied: boolean }>("set_target_override"),
   setNvidiaSpoof: wrap<[appid: string, mode: "auto" | "on" | "off"], { nvidia_spoof: "auto" | "on" | "off"; reapplied: boolean }>("set_nvidia_spoof"),
@@ -1078,6 +1079,10 @@ function Content() {
   const [dismissedAdv, setDismissedAdv] = useState<string | null>(null);
   const [osWarn, setOsWarn] = useState<OsWarning | null>(null);
   const [dismissedOsWarn, setDismissedOsWarn] = useState<boolean>(false);
+  const [selfcheckErr, setSelfcheckErr] = useState<string | null>(null);
+  const [selfcheckNeedPw, setSelfcheckNeedPw] = useState<boolean>(false);
+  const [selfcheckPendingAction, setSelfcheckPendingAction] = useState<"fg_only" | "auto" | "migrate">("fg_only");
+  const [selfcheckPw, setSelfcheckPw] = useState<string>("");
   const pollGenRef = useRef(0);
   const lastGsJsonRef = useRef("");
 
@@ -1250,8 +1255,40 @@ function Content() {
     if (!game) return;
     await api.setFsr4GpuFallback(game.appid, gpuOnly);
   });
-  const toggleNpuFgMode = (useFgMode: boolean) => run(async () => {
-    await api.setNpuSelfcheckMode(useFgMode ? "fg_only" : "auto");
+  const toggleNpuFgMode = (useFgMode: boolean, password?: string) => run(async () => {
+    const nextMode: "fg_only" | "auto" = useFgMode ? "fg_only" : "auto";
+    setSelfcheckErr(null);
+    try {
+      const r = await api.setNpuSelfcheckMode(nextMode, password ?? null);
+      if (r?.needs_password) {
+        setSelfcheckPendingAction(nextMode);
+        setSelfcheckNeedPw(true);
+        return;
+      }
+      setSelfcheckNeedPw(false);
+      setSelfcheckPw("");
+    } catch (e: any) {
+      setSelfcheckErr(String(e?.message ?? e));
+    }
+  });
+  const startSysNpuMigrate = (password?: string) => run(async () => {
+    setSelfcheckErr(null);
+    try {
+      const r = await api.npuMigrateUser(password ?? "");
+      if (r?.need_password) {
+        setSelfcheckPendingAction("migrate");
+        setSelfcheckNeedPw(true);
+        return;
+      }
+      if (!r?.ok) {
+        setSelfcheckErr(r?.error === "game_running" ? t("npu_upd.errGame") : String(r?.error ?? "?"));
+        return;
+      }
+      setSelfcheckNeedPw(false);
+      setSelfcheckPw("");
+    } catch (e: any) {
+      setSelfcheckErr(String(e?.message ?? e));
+    }
   });
   const doResetGame = () => run(async () => {
     if (!game) return;
@@ -1522,10 +1559,11 @@ function Content() {
     const gsRefresh = nx?.gs_refresh ?? 0;
     const fgMultNow: FgMultId = nx?.fg_mult === "auto" ? "auto" : (nx?.fg_mult ?? 2) >= 4 ? 4 : (nx?.fg_mult ?? 2) >= 3 ? 3 : 2;
     const fgMultNum = fgMultNow === "auto" ? (fgTel?.mult && fgTel.mult >= 2 ? fgTel.mult : 2) : fgMultNow;
+    const effMultDiv = (nx?.fg_target_fps ?? 0) > 0 ? 3 : Math.max(2, fgMultNum);
     const fgTelShown = fgTel?.state === "active" ? (fgTel.shownFps ?? 0) : 0;
     const fgTelBase = fgTel?.state === "active" ? (fgTel.baseFps ?? 0) : 0;
     const exceedingAtom = (fgTelShown > gsLim + 3) || (fgTelBase > (gsLim / Math.max(2, fgMultNum)) + 3);
-    const pinnedToCap = (fgTel?.state === "active") && (fgTelShown >= gsLim - 4) && (fgTelShown <= gsLim + 3) && (fgTelBase >= (gsLim / Math.max(2, fgMultNum)) - 3);
+    const pinnedToCap = (fgTel?.state === "active") && (fgTelShown >= gsLim - 4) && (fgTelShown <= gsLim + 3) && (fgTelBase >= (gsLim / effMultDiv) - 3);
     const staleHighHz = (fgTel?.state === "active") && (gsRefresh > gsLim) && !pinnedToCap;
     // Suppress stale GAMESCOPE_FPS_LIMIT X11 atom when live telemetry exceeds it or display is at >gsLim Hz without active cap pinning
     const fgSteamCap = !!(ready && gs?.running && nx && nx.fg && gsLim > 0 && gsLim <= 60
@@ -2868,6 +2906,47 @@ function Content() {
                 busy={busy}
                 onChange={(v: boolean) => toggleNpuFgMode(v)}
               />
+              {selfcheckNeedPw && (
+                <Focusable
+                  onCancelButton={() => { if (!busy) { setSelfcheckNeedPw(false); setSelfcheckPw(""); setSelfcheckErr(null); } }}
+                  style={{ display: "flex", flexDirection: "column", gap: 6 }}
+                  flow-children="column"
+                >
+                  <TextField
+                    label={t("npu_upd.pwLabel")}
+                    bIsPassword
+                    value={selfcheckPw}
+                    disabled={busy}
+                    onChange={(e: any) => setSelfcheckPw(String(e?.target?.value ?? "").slice(0, 128))}
+                  />
+                  <div style={{ ...SMALL, color: "#94a3b8" }}>{t("npu_upd.pwHint")}</div>
+                  <Focusable style={{ display: "flex", gap: 6 }} flow-children="row">
+                    <VelaBtn
+                      variant="primary"
+                      busy={busy}
+                      onClick={() => selfcheckPendingAction === "migrate" ? startSysNpuMigrate(selfcheckPw) : toggleNpuFgMode(selfcheckPendingAction === "fg_only", selfcheckPw)}
+                      style={{ flex: 1 }}
+                    >
+                      {t("npu_upd.confirm")}
+                    </VelaBtn>
+                    <VelaBtn
+                      disabled={busy}
+                      onClick={() => { setSelfcheckNeedPw(false); setSelfcheckPw(""); setSelfcheckErr(null); }}
+                      style={{ flex: 1 }}
+                    >
+                      {t("npu_upd.cancel")}
+                    </VelaBtn>
+                  </Focusable>
+                </Focusable>
+              )}
+              {svc?.install_mode === "sysext" && gs?.npu_can_migrate && !selfcheckNeedPw && (
+                <VelaBtn busy={busy} onClick={() => startSysNpuMigrate()} style={{ fontSize: 11.5, padding: "6px 10px" }}>
+                  {t("npu_upd.switchUser")}
+                </VelaBtn>
+              )}
+              {selfcheckErr && (
+                <div style={{ ...SMALL, color: "#fcd34d", wordBreak: "break-word" }}>{selfcheckErr}</div>
+              )}
             </div>
           )}
           {osWarn && (

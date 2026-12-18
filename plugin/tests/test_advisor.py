@@ -268,4 +268,15 @@ with tempfile.TemporaryDirectory() as tmp:
     assert gs_json["advisor_metrics"]["gpu_busy"] == 64.0
     assert gs_json["advisor_metrics"]["cpu_max"] == 91.0
 
+# ---- 8. Fractional target FPS (fg_target_fps=60) 20->60 FPS pinnedToCap suppression on 120Hz display with 60 FPS Steam cap
+adv_tfps = advisor.Advisor(sampler=_FakeSampler(gpu_busy=95.0, cpu_max=30.0, clk=1.0), confirm_polls=1)
+gs_tfps = _base_gs()
+gs_tfps["npu_extra"]["fg"] = True
+gs_tfps["npu_extra"]["fg_mult"] = 2
+gs_tfps["npu_extra"]["fg_target_fps"] = 60
+gs_tfps["npu_extra"]["gs_fps_limit"] = 60
+gs_tfps["npu_extra"]["gs_refresh"] = 120
+gs_tfps["npu_extra"]["fg_telemetry"] = {"state": "active", "mult": 3, "baseFps": 20.0, "shownFps": 59.5, "npuMs": 3.0}
+assert adv_tfps.evaluate("1091500", gs_tfps) is None
+
 print("test_advisor: OK")

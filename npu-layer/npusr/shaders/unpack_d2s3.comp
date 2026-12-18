@@ -10,6 +10,7 @@
 #else
 #error No FP16 extension
 #endif
+#extension GL_EXT_control_flow_attributes : require
 
 layout(local_size_x = 16, local_size_y = 8) in;
 
@@ -290,68 +291,27 @@ void main() {
     float16_t minLobe = (pc.rcas == 1) ? float16_t(-0.12) : ((pc.rcas >= 3) ? float16_t(-0.24) : float16_t(-0.18));
     float16_t thinMul = (pc.rcas == 1) ? float16_t(0.14)  : ((pc.rcas >= 3) ? float16_t(0.36)  : float16_t(0.25));
     float16_t normMul = (pc.rcas == 1) ? float16_t(0.28)  : ((pc.rcas >= 3) ? float16_t(0.82)  : float16_t(0.55));
-
-    int syU2 = max(sy - 2, 0), syD2 = min(sy + 4, 25);
-    int sxL2 = max(sx - 2, 0), sxR2 = min(sx + 4, 49);
-
-    // Row-by-row sliding window from sTile (zero p0..p8 live across barrier!)
-    f16vec3 rPrev0 = unpackRgb(sTile[sy - 1][sx + 0]), rPrev1 = unpackRgb(sTile[sy - 1][sx + 1]), rPrev2 = unpackRgb(sTile[sy - 1][sx + 2]);
-    float16_t lPrev0 = unpackLuma(sTile[sy - 1][sx + 0]), lPrev1 = unpackLuma(sTile[sy - 1][sx + 1]), lPrev2 = unpackLuma(sTile[sy - 1][sx + 2]);
-    float16_t lt0 = lPrev0, lt1 = lPrev1, lt2 = lPrev2;
-
-    f16vec3 rCur0 = unpackRgb(sTile[sy + 0][sx + 0]), rCur1 = unpackRgb(sTile[sy + 0][sx + 1]), rCur2 = unpackRgb(sTile[sy + 0][sx + 2]);
-    float16_t lCur0 = unpackLuma(sTile[sy + 0][sx + 0]), lCur1 = unpackLuma(sTile[sy + 0][sx + 1]), lCur2 = unpackLuma(sTile[sy + 0][sx + 2]);
-    float16_t lc00 = lCur0, lc01 = lCur1, lc02 = lCur2;
-
-    f16vec3 rNext0 = unpackRgb(sTile[sy + 1][sx + 0]), rNext1 = unpackRgb(sTile[sy + 1][sx + 1]), rNext2 = unpackRgb(sTile[sy + 1][sx + 2]);
-    float16_t lNext0 = unpackLuma(sTile[sy + 1][sx + 0]), lNext1 = unpackLuma(sTile[sy + 1][sx + 1]), lNext2 = unpackLuma(sTile[sy + 1][sx + 2]);
-
-    // Row 0 (oy + 0)
-    {
-        f16vec3 l0 = unpackRgb(sTile[sy + 0][sx - 1]);
-        f16vec3 r0 = unpackRgb(sTile[sy + 0][sx + 3]);
-        float16_t ll0 = unpackLuma(sTile[sy + 0][sx - 1]), lr0 = unpackLuma(sTile[sy + 0][sx + 3]);
-        float16_t u2_0 = unpackLuma(sTile[syU2][sx + 0]), u2_1 = unpackLuma(sTile[syU2][sx + 1]), u2_2 = unpackLuma(sTile[syU2][sx + 2]);
-        float16_t d2_0 = unpackLuma(sTile[sy + 2][sx + 0]), d2_1 = unpackLuma(sTile[sy + 2][sx + 1]), d2_2 = unpackLuma(sTile[sy + 2][sx + 2]);
-        float16_t l2_0 = unpackLuma(sTile[sy + 0][sxL2]), r2_0 = unpackLuma(sTile[sy + 0][sxR2]);
-        storeRgb(ivec2(ox + 0, oy + 0), (topOk && lftOk) ? applyRcas(rCur0, rPrev0, l0,    rCur1, rNext0, lCur0, lPrev0, ll0,   lCur1, lNext0, u2_0, l2_0, lCur2, d2_0, minLobe, thinMul, normMul) : rCur0, dstSz);
-        storeRgb(ivec2(ox + 1, oy + 0), (topOk)          ? applyRcas(rCur1, rPrev1, rCur0, rCur2, rNext1, lCur1, lPrev1, lCur0, lCur2, lNext1, u2_1, ll0,  lr0,   d2_1, minLobe, thinMul, normMul) : rCur1, dstSz);
-        storeRgb(ivec2(ox + 2, oy + 0), (topOk && rgtOk) ? applyRcas(rCur2, rPrev2, rCur1, r0,    rNext2, lCur2, lPrev2, lCur1, lr0,   lNext2, u2_2, lCur0, r2_0, d2_2, minLobe, thinMul, normMul) : rCur2, dstSz);
-    }
-
-    // Shift to Row 1 (oy + 1)
-    rPrev0 = rCur0;  rPrev1 = rCur1;  rPrev2 = rCur2;
-    lPrev0 = lCur0;  lPrev1 = lCur1;  lPrev2 = lCur2;
-    rCur0  = rNext0; rCur1  = rNext1; rCur2  = rNext2;
-    lCur0  = lNext0; lCur1  = lNext1; lCur2  = lNext2;
-    rNext0 = unpackRgb(sTile[sy + 2][sx + 0]); rNext1 = unpackRgb(sTile[sy + 2][sx + 1]); rNext2 = unpackRgb(sTile[sy + 2][sx + 2]);
-    lNext0 = unpackLuma(sTile[sy + 2][sx + 0]); lNext1 = unpackLuma(sTile[sy + 2][sx + 1]); lNext2 = unpackLuma(sTile[sy + 2][sx + 2]);
-    {
-        f16vec3 l1 = unpackRgb(sTile[sy + 1][sx - 1]);
-        f16vec3 r1 = unpackRgb(sTile[sy + 1][sx + 3]);
-        float16_t ll1 = unpackLuma(sTile[sy + 1][sx - 1]), lr1 = unpackLuma(sTile[sy + 1][sx + 3]);
-        float16_t lb0 = unpackLuma(sTile[sy + 3][sx + 0]), lb1 = unpackLuma(sTile[sy + 3][sx + 1]), lb2 = unpackLuma(sTile[sy + 3][sx + 2]);
-        float16_t l2_1 = unpackLuma(sTile[sy + 1][sxL2]), r2_1 = unpackLuma(sTile[sy + 1][sxR2]);
-        storeRgb(ivec2(ox + 0, oy + 1), (lftOk) ? applyRcas(rCur0, rPrev0, l1,    rCur1, rNext0, lCur0, lPrev0, ll1,   lCur1, lNext0, lt0, l2_1, lCur2, lb0, minLobe, thinMul, normMul) : rCur0, dstSz);
-        storeRgb(ivec2(ox + 1, oy + 1),           applyRcas(rCur1, rPrev1, rCur0, rCur2, rNext1, lCur1, lPrev1, lCur0, lCur2, lNext1, lt1, ll1,  lr1,   lb1, minLobe, thinMul, normMul),       dstSz);
-        storeRgb(ivec2(ox + 2, oy + 1), (rgtOk) ? applyRcas(rCur2, rPrev2, rCur1, r1,    rNext2, lCur2, lPrev2, lCur1, lr1,   lNext2, lt2, lCur0, r2_1, lb2, minLobe, thinMul, normMul) : rCur2, dstSz);
-    }
-
-    // Shift to Row 2 (oy + 2)
-    rPrev0 = rCur0;  rPrev1 = rCur1;  rPrev2 = rCur2;
-    lPrev0 = lCur0;  lPrev1 = lCur1;  lPrev2 = lCur2;
-    rCur0  = rNext0; rCur1  = rNext1; rCur2  = rNext2;
-    lCur0  = lNext0; lCur1  = lNext1; lCur2  = lNext2;
-    rNext0 = unpackRgb(sTile[sy + 3][sx + 0]); rNext1 = unpackRgb(sTile[sy + 3][sx + 1]); rNext2 = unpackRgb(sTile[sy + 3][sx + 2]);
-    lNext0 = unpackLuma(sTile[sy + 3][sx + 0]); lNext1 = unpackLuma(sTile[sy + 3][sx + 1]); lNext2 = unpackLuma(sTile[sy + 3][sx + 2]);
-    {
-        f16vec3 l2 = unpackRgb(sTile[sy + 2][sx - 1]);
-        f16vec3 r2 = unpackRgb(sTile[sy + 2][sx + 3]);
-        float16_t ll2 = unpackLuma(sTile[sy + 2][sx - 1]), lr2 = unpackLuma(sTile[sy + 2][sx + 3]);
-        float16_t d2_0 = unpackLuma(sTile[syD2][sx + 0]), d2_1 = unpackLuma(sTile[syD2][sx + 1]), d2_2 = unpackLuma(sTile[syD2][sx + 2]);
-        float16_t l2_2 = unpackLuma(sTile[sy + 2][sxL2]), r2_2 = unpackLuma(sTile[sy + 2][sxR2]);
-        storeRgb(ivec2(ox + 0, oy + 2), (botOk && lftOk) ? applyRcas(rCur0, rPrev0, l2,    rCur1, rNext0, lCur0, lPrev0, ll2,   lCur1, lNext0, lc00, l2_2, lCur2, d2_0, minLobe, thinMul, normMul) : rCur0, dstSz);
-        storeRgb(ivec2(ox + 1, oy + 2), (botOk)          ? applyRcas(rCur1, rPrev1, rCur0, rCur2, rNext1, lCur1, lPrev1, lCur0, lCur2, lNext1, lc01, ll2,  lr2,   d2_1, minLobe, thinMul, normMul) : rCur1, dstSz);
-        storeRgb(ivec2(ox + 2, oy + 2), (botOk && rgtOk) ? applyRcas(rCur2, rPrev2, rCur1, r2,    rNext2, lCur2, lPrev2, lCur1, lr2,   lNext2, lc02, lCur0, r2_2, d2_2, minLobe, thinMul, normMul) : rCur2, dstSz);
+    [[dont_unroll]] for (int ry = 0; ry < 3; ++ry) {
+        int py = oy + ry;
+        int ty = sy + ry;
+        bool yOk = (py > 0 && py < outH - 1);
+        int tyU2 = max(ty - 2, 0), tyD2 = min(ty + 2, 25);
+        [[dont_unroll]] for (int rx = 0; rx < 3; ++rx) {
+            int px = ox + rx;
+            int tx = sx + rx;
+            uint pe = sTile[ty][tx];
+            f16vec3 ce = unpackRgb(pe);
+            if (yOk && px > 0 && px < outW - 1) {
+                uint pb = sTile[ty - 1][tx], pd = sTile[ty][tx - 1], pf = sTile[ty][tx + 1], ph = sTile[ty + 1][tx];
+                int txL2 = max(tx - 2, 0), txR2 = min(tx + 2, 49);
+                ce = applyRcas(
+                    ce, unpackRgb(pb), unpackRgb(pd), unpackRgb(pf), unpackRgb(ph),
+                    unpackLuma(pe), unpackLuma(pb), unpackLuma(pd), unpackLuma(pf), unpackLuma(ph),
+                    unpackLuma(sTile[tyU2][tx]), unpackLuma(sTile[ty][txL2]), unpackLuma(sTile[ty][txR2]), unpackLuma(sTile[tyD2][tx]),
+                    minLobe, thinMul, normMul
+                );
+            }
+            storeRgb(ivec2(px, py), ce, dstSz);
+        }
     }
 }

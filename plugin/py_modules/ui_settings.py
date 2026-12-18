@@ -87,6 +87,10 @@ def write_power_mode_file(effective_mode, paths=None):
                 if path.startswith("/run/vela-npu/"):
                     continue  # created by vela-npu-setup.service; never mkdir /run root dirs as UID 1000
                 os.makedirs(parent, exist_ok=True)
+            if os.path.isfile(path):
+                with open(path, "r", encoding="utf-8") as f:
+                    if f.read().strip() == mode:
+                        continue
             tmp = path + ".tmp"
             with open(tmp, "w", encoding="utf-8", newline="\n") as f:
                 f.write(mode + "\n")

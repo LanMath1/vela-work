@@ -1,14 +1,15 @@
 #!/bin/sh
-# Builds the Vela NPU system part, package 42: the systemd system extension vela-npu-sysext-42.raw (Vela v0.28.0).
-# Changes vs package 41:
-#   - Updated fsr4npud with FG-only NPU fallback mode (--selfcheck fg_only) when FSR 4 self-check fails.
+# Builds the Vela NPU system part, package 43: the systemd system extension vela-npu-sysext-43.raw (Vela v0.31.0).
+# Changes vs package 42:
+#   - Updated fsr4npud (100% CPU/timeout-loop fixes, LOW_SVS ladder step, Tier -1 150us HMX sleep, sysfs thermal brake).
+#   - Updated fg.wpack with wide-calibrated Practical-RIFE v4.15-lite (288x160, 256x160, 224x128) models (hvx=2).
 # Changes vs package 38:
 #   - Universal VWP2 packs (packs/*.wpack) + on-device HTP Prepare compilation (vela-npu-compile + libQnnHtpPrepare.so)
 #     into persistent /var/cache/vela-npu across all 4 HTP targets (v73/low4/v79/v81), shrinking the extension >4x.
 # Reproducible: fixed SOURCE_DATE_EPOCH, all-root, no xattrs, 1 thread (two builds give the same sha256).
 set -e
 umask 022
-VER=42
+VER=43
 EPOCH=1761955200   # 2025-11-01 00:00 UTC
 SYSLIB=/usr/lib64/vela-npu
 dnf -y -q install squashfs-tools patchelf binutils >/dev/null 2>&1 || true

@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.31.0 (2026-12-18)
+
+- **Cleaner, faster Frame Generation (2x and 4x):**
+  - Updated the motion models with wider movement tracking so fast camera turns and pans no longer smear or freeze distant details such as trees, rocks, and sky objects.
+  - Added edge cleanup around moving objects to reduce leftover double-vision and halos on characters, thin lines, water, ice, and on-screen HUD borders.
+  - Fixed a preset mix-up in **4x** Frame Generation when paired with upscaling: choosing **Quality** now uses the full-detail model instead of the lighter one, and switching between **Quality** and **Fast** works cleanly mid-game.
+  - Made Frame Generation lighter on both the GPU and memory while keeping HUD and text protection crisp.
+- **Lower input lag and fixed Frame Generation dropouts:**
+  - Reduced extra frame-queue buildup in **2x** and **4x** Frame Generation for noticeably more responsive controls without adding warping artifacts.
+  - Fixed a background timeout loop that could push CPU usage to 100% or cause Frame Generation to repeatedly switch on and off during heavy scenes.
+- **Better battery life, cooling, and static-screen savings:**
+  - Added lower power states and faster sleep between frames on the NPU for quieter, longer battery play in light and balanced modes.
+  - Added automatic thermal protection while playing: as the handheld warms up, Vela gently limits peak NPU speeds first, and only steps **4x** down to **2x** when needed to stay cool and avoid sudden slowdowns.
+  - Skips unnecessary Frame Generation work on completely still screens such as pause menus and static title cards.
+- **Smoother Universal Upscaling and fixed Split Compare line:**
+  - Reduced GPU load in Universal Upscaling and improved stability when switching modes.
+  - Fixed flickering on the live **Split Compare Wipe** divider line during gameplay.
+- **Easier NPU switching and cleaner warnings:**
+  - The **Try FrameGen on NPU (FG-only)** switch and the **Switch to User-Space NPU** button in the System tab now prompt for your administrator password directly on system-wide NPU installs instead of failing until you switch over SSH.
+  - Fixed a false Steam FPS limit warning when using a custom Frame Generation target frame rate (such as 60 or 90 FPS) on a 120 Hz screen.
+- *Includes NPU Package 43 (recommended for the updated motion models, the 100% CPU and disconnect fixes, and lower power draw; Package 42 continues to work without the new motion models). Available via the in-panel NPU updater or `install-vela-npu.sh`.*
+
 ## 0.30.0 (2026-12-17)
 
 - **Major Frame Generation quality upgrade (30 to 60 FPS):**

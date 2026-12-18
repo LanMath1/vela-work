@@ -59,8 +59,8 @@ inline std::string parsePower(const std::string& txt, const PowerSet& defaults, 
     if (ki < 0) return "unknown key '" + k.substr(0, 40) + "'";
     if (seen[ki]) return "key '" + k + "' given twice"; seen[ki] = true;
     if (ki == 17) {
-      if (v == "auto") { s.core = s.coreMin = s.bus = s.busMin = DCVS_VOLTAGE_VCORNER_TURBO; s.sleep = 1; s.sleepLat = 1000; s.dcvs = 0; s.gov = 1; s.govAuto = 1; s.govMin = DCVS_VOLTAGE_VCORNER_SVS; s.govRails = 1; }
-      else if (v == "eco") { s.core = s.coreMin = s.bus = s.busMin = DCVS_VOLTAGE_VCORNER_TURBO; s.sleep = 1; s.sleepLat = 1000; s.dcvs = 0; s.gov = 1; s.govAuto = 0; s.govMin = DCVS_VOLTAGE_VCORNER_SVS; s.govRails = 1; s.govDown = 300; }
+      if (v == "auto") { s.core = s.coreMin = s.bus = s.busMin = DCVS_VOLTAGE_VCORNER_TURBO; s.sleep = 1; s.sleepLat = 1000; s.dcvs = 0; s.gov = 1; s.govAuto = 1; s.govMin = DCVS_VOLTAGE_VCORNER_SVS2; s.govRails = 1; }
+      else if (v == "eco") { s.core = s.coreMin = s.bus = s.busMin = DCVS_VOLTAGE_VCORNER_TURBO; s.sleep = 1; s.sleepLat = 1000; s.dcvs = 0; s.gov = 1; s.govAuto = 0; s.govMin = DCVS_VOLTAGE_VCORNER_SVS2; s.govRails = 1; s.govDown = 300; }
       else if (v == "perf") { s.core = s.coreMin = DCVS_VOLTAGE_VCORNER_TURBO; s.bus = s.busMin = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER; s.sleep = 0; s.dcvs = 0; s.gov = 0; s.govAuto = 0; }
       else if (v == "max" || v == "burst") { s.core = s.coreMin = s.bus = s.busMin = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER; s.sleep = 0; s.dcvs = 0; s.gov = 0; s.govAuto = 0; }
       else return "preset=" + v.substr(0, 40) + ": must be auto, eco, perf or max";
@@ -75,8 +75,8 @@ inline std::string parsePower(const std::string& txt, const PowerSet& defaults, 
       else { bool ok = false; for (auto& t : kExpCorner) if (v == t.n) { ok = true; s.hmx = (int)t.v; } if (!ok) return "hmx=" + v.substr(0, 40) + ": not a corner name, default or off"; } }
     else if (ki == 9) { if (v != "high" && v != "low") return "hmxperf=" + v.substr(0, 40) + ": must be high or low"; s.hmxLow = v == "low"; }
     else if (ki == 10) { if (v != "0" && v != "1") return "gov=" + v.substr(0, 40) + ": must be 0 or 1"; s.gov = v[0] - '0'; }
-    else if (ki == 11) { bool ok = false; for (auto& t : kCorner) if (v == t.n && t.v >= DCVS_VOLTAGE_VCORNER_SVS && t.v != DCVS_VOLTAGE_CORNER_DISABLE) { ok = true; s.govMin = t.v; }
-      if (!ok) return "govmin=" + v.substr(0, 40) + ": must be svs, svs_plus, nom, nom_plus, turbo, turbo_plus or max (never below svs)"; }
+    else if (ki == 11) { bool ok = false; for (auto& t : kCorner) if (v == t.n && t.v >= DCVS_VOLTAGE_VCORNER_SVS2 && t.v != DCVS_VOLTAGE_CORNER_DISABLE) { ok = true; s.govMin = t.v; }
+      if (!ok) return "govmin=" + v.substr(0, 40) + ": must be svs2, svs, svs_plus, nom, nom_plus, turbo, turbo_plus or max (never below svs2)"; }
     else if (ki == 15) { if (v != "core" && v != "both") return "govrails=" + v.substr(0, 40) + ": must be core or both"; s.govRails = v == "both"; }
     else { if (v.empty() || v.size() > 5 || v.find_first_not_of("0123456789") != std::string::npos) return k + "=" + v.substr(0, 40) + ": must be a number";
       const int u = atoi(v.c_str()); if (ki == 14) { if (u < 1 || u > 50) return "govq=" + v + ": must be 1..50"; s.govQ = u; }

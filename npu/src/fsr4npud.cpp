@@ -98,6 +98,7 @@ extern "C" {
 #include <execinfo.h>
 #include <sys/wait.h>
 #endif
+#include <dirent.h>
 #include <fcntl.h>
 #include <linux/dma-buf.h>
 #include <linux/futex.h>
@@ -270,8 +271,86 @@ static string optPowerLive = ""; static int optPowerStatsJobs = -1;   // package
 static const char* eName(int v) { if (v == HMX_OFF) return "off"; if (v == HMX_DEFAULT) return "default"; for (auto& t : kExpCorner) if ((int)t.v == v) return t.n; return "?"; }
 static const char* mName(uint32_t v) { for (auto& t : kMode) if (t.v == v) return t.n; return "?"; }
 // R4/v19 governor start values (env FSR4NPUD_POWER_GOV, _GOV_DOWN_US, _GOV_UP_US, _GOV_Q, _GOV_RAILS, _GOV_FLOOR_US, _GOV_MIN, _POWER_SLEEP, _POWER_SLEEPLAT)
-static int optGov = 1, optGovDownUs = 500, optGovUpUs = 150, optGovQ = 25, optGovRails = 1, optGovFloorUs = 0; static uint32_t optGovMin = DCVS_VOLTAGE_VCORNER_SVS;
+static int optGov = 1, optGovDownUs = 500, optGovUpUs = 150, optGovQ = 25, optGovRails = 1, optGovFloorUs = 0; static uint32_t optGovMin = DCVS_VOLTAGE_VCORNER_SVS2;
 static int optPowerSleep = 1; static uint32_t optPowerSleepLat = 1000; static int optHmxSleepUs = 0;
+static int optThermalBrake = 1;
+static std::atomic<int> gThermStage{0};
+static string thermalHintPath() {
+  if (!optDiagDir.empty()) return optDiagDir + "/thermal_hint";
+  if (const char* xdg = getenv("XDG_RUNTIME_DIR"); xdg && *xdg == '/') return string(xdg) + "/vela-npu/diag/thermal_hint";
+  return "";
+}
+struct ThermZones { vector<string> gpu, nsp, skin; bool inited = false; };
+static ThermZones gThermZones;
+static void thermInit() {
+  if (gThermZones.inited) return;
+  gThermZones.inited = true;
+  if (const char* tb = getenv("FSR4NPUD_THERMAL_BRAKE")) optThermalBrake = (atoi(tb) != 0) ? 1 : 0;
+  if (!optThermalBrake) { logf("thermal_brake: disabled by FSR4NPUD_THERMAL_BRAKE=0"); return; }
+  DIR* d = opendir("/sys/class/thermal");
+  if (!d) return;
+  while (dirent* de = readdir(d)) {
+    if (strncmp(de->d_name, "thermal_zone", 12) != 0) continue;
+    string base = string("/sys/class/thermal/") + de->d_name;
+    FILE* tf = fopen((base + "/type").c_str(), "r");
+    if (!tf) continue;
+    char tb[64]{};
+    bool got = (fgets(tb, sizeof tb, tf) != nullptr);
+    fclose(tf);
+    if (!got) continue;
+    size_t tl = strlen(tb);
+    while (tl > 0 && (tb[tl - 1] == '\n' || tb[tl - 1] == '\r')) tb[--tl] = '\0';
+    string tpath = base + "/temp";
+    if (strncmp(tb, "gpuss", 5) == 0) gThermZones.gpu.push_back(tpath);
+    else if (strncmp(tb, "nsp", 3) == 0 || strncmp(tb, "cdsp", 4) == 0) gThermZones.nsp.push_back(tpath);
+    else if (strstr(tb, "skin") != nullptr || strncmp(tb, "quiet-therm", 11) == 0) gThermZones.skin.push_back(tpath);
+  }
+  closedir(d);
+  logf("thermal_brake: watching %zu gpu, %zu nsp, %zu skin zones", gThermZones.gpu.size(), gThermZones.nsp.size(), gThermZones.skin.size());
+  string hp = thermalHintPath();
+  if (!hp.empty()) diagWriteAtomic(hp, "0\n", 2);
+}
+static double thermMaxC(const vector<string>& paths) {
+  double mx = -1.0;
+  for (const string& p : paths) {
+    FILE* f = fopen(p.c_str(), "r");
+    if (!f) continue;
+    long v = -1;
+    bool ok = (fscanf(f, "%ld", &v) == 1);
+    fclose(f);
+    if (ok && v > 0 && v <= 150000) mx = max(mx, (double)v / 1000.0);
+  }
+  return mx;
+}
+static void thermPoll() {
+  if (!optThermalBrake || !gThermZones.inited) return;
+  const double gpu = thermMaxC(gThermZones.gpu);
+  const double nsp = thermMaxC(gThermZones.nsp);
+  const double skin = thermMaxC(gThermZones.skin);
+  const int cur = gThermStage.load(std::memory_order_relaxed);
+  int nxt = cur;
+  const bool hitS2 = (gpu >= 78.0) || (nsp >= 84.0) || (skin >= 46.0);
+  const bool hitS1 = (gpu >= 72.0) || (nsp >= 78.0) || (skin >= 43.0);
+  const bool coolS1 = (gpu < 0.0 || gpu < 68.0) && (nsp < 0.0 || nsp < 74.0) && (skin < 0.0 || skin < 39.0);
+  const bool coolS2 = (gpu < 0.0 || gpu < 73.0) && (nsp < 0.0 || nsp < 79.0) && (skin < 0.0 || skin < 41.0);
+  if (cur == 0) {
+    nxt = hitS2 ? 2 : (hitS1 ? 1 : 0);
+  } else if (cur == 1) {
+    nxt = hitS2 ? 2 : (coolS1 ? 0 : 1);
+  } else {
+    nxt = coolS1 ? 0 : (coolS2 ? 1 : 2);
+  }
+  if (nxt != cur) {
+    gThermStage.store(nxt, std::memory_order_relaxed);
+    logf("thermal_brake: stage %d -> %d (gpu=%.1fC nsp=%.1fC skin=%.1fC)", cur, nxt, gpu, nsp, skin);
+    string hp = thermalHintPath();
+    if (!hp.empty()) {
+      char buf[8];
+      int bn = snprintf(buf, sizeof buf, "%d\n", nxt);
+      if (bn > 0) diagWriteAtomic(hp, buf, (size_t)bn);
+    }
+  }
+}
 static PowerSet powerDefaults() {   // package-19 defaults: --power-corner (turbo), DSP sleep allowed (1000 us), governor core+bus down to svs
   PowerSet s; s.core = s.bus = s.coreMin = s.busMin = gCornerVal; s.sleep = optPowerSleep; s.sleepLat = optPowerSleepLat; s.dcvs = gCornerDcvs ? 1 : 0;
   s.mode = gCornerDcvs ? QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_ADJUST_UP_DOWN : QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_PERFORMANCE_MODE; s.modePinned = false; s.hmx = HMX_OFF; s.hmxLow = 0;
@@ -306,14 +385,14 @@ static string psDesc(const PowerSet& s) {
 // Limits: never below svs_plus (govmin=), never above the start corner (--power-corner, the package default) or the file's core=.
 // One client only (two clients, a pause > 2 s or a new client: top corner, start again). One "power_gov STEP" line per step.
 static int optGovLog = 0, optGovFloorPct = 40, optGovWinJobs = 20, optGovWinMs = 500, optGovDownWins = 4;   // the other governor options are defined above powerDefaults()
-static const uint32_t kGovLadder[] = {DCVS_VOLTAGE_VCORNER_SVS, DCVS_VOLTAGE_VCORNER_SVS_PLUS, DCVS_VOLTAGE_VCORNER_NOM, DCVS_VOLTAGE_VCORNER_NOM_PLUS, DCVS_VOLTAGE_VCORNER_TURBO,
+static const uint32_t kGovLadder[] = {DCVS_VOLTAGE_VCORNER_SVS2, DCVS_VOLTAGE_VCORNER_SVS, DCVS_VOLTAGE_VCORNER_SVS_PLUS, DCVS_VOLTAGE_VCORNER_NOM, DCVS_VOLTAGE_VCORNER_NOM_PLUS, DCVS_VOLTAGE_VCORNER_TURBO,
   DCVS_VOLTAGE_VCORNER_TURBO_PLUS, DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER};
-static constexpr int GOV_SVS = 0, GOV_SVS_PLUS = 1, GOV_NOM = 2, GOV_NOM_PLUS = 3, GOV_TURBO = 4, GOV_TURBO_PLUS = 5, GOV_MAX = 6;
-enum { GOV_NL = 7, GOV_RING = 20 };
+static constexpr int GOV_SVS2 = 0, GOV_SVS = 1, GOV_SVS_PLUS = 2, GOV_NOM = 3, GOV_NOM_PLUS = 4, GOV_TURBO = 5, GOV_TURBO_PLUS = 6, GOV_MAX = 7;
+enum { GOV_NL = 8, GOV_RING = 20 };
 // exec time at ladder[i-1] / exec time at ladder[i]: measured on RP6 SM8550 (v73) and calibrated for v79/v81 with core = bus.
 static int effectiveHtpArch();
-static const double kGovRatioV73[GOV_NL] = {0, 1.18, 1.15, 1.08, 1.08, 1.04, 1.04};
-static const double kGovRatioV79[GOV_NL] = {0, 1.25, 1.20, 1.12, 1.10, 1.05, 1.04};
+static const double kGovRatioV73[GOV_NL] = {0, 1.25, 1.18, 1.15, 1.08, 1.08, 1.04, 1.04};
+static const double kGovRatioV79[GOV_NL] = {0, 1.30, 1.25, 1.20, 1.12, 1.10, 1.05, 1.04};
 static inline double govRatio(int k) {
   if (k <= 0 || k >= GOV_NL) return 1.0;
   return (effectiveHtpArch() >= 79) ? kGovRatioV79[k] : kGovRatioV73[k];
@@ -334,8 +413,8 @@ struct Gov {
   bool lowFpsCap = false; int workloadLo = 0;                                   // V36 cadence-cap state & per-workload floor
   int emFloor = 0; double emFloorUntil = 0;                                     // avoid re-entering a corner that triggered >14.5 ms spike
   bool thermProbe = false; int thermJobs = 0; double thermPreEx = 0.0, thermSumEx = 0.0, thermCapUntil = 0.0;  // thermal-cap guard (don't fight thermal governor at MAX)
-  int hmxSleepTier = 2, hmxMinTier = 0; double hmxMinTierUntil = 0.0, hmxTierHoldUntil = 0.0;                  // 3-tier cadence/multi-client inter-frame HMX sleep (0=500us, 1=4000us, 2=50000us)
-  bool hmxWakeProbe = false; int hmxProbeJobs = 0, hmxProbeK = -1; double hmxProbePreEx = 0.0, hmxProbeSumEx = 0.0; // closed-loop wake-penalty guard for tier 0
+  int hmxSleepTier = 2, hmxMinTier = -1; double hmxMinTierUntil = 0.0, hmxTierHoldUntil = 0.0;                  // 4-tier cadence/multi-client inter-frame HMX sleep (-1=150us, 0=500us, 1=4000us, 2=50000us)
+  bool hmxWakeProbe = false; int hmxProbeJobs = 0, hmxProbeK = -1, hmxProbeTier = 0; double hmxProbePreEx = 0.0, hmxProbeSumEx = 0.0; // closed-loop wake-penalty guard for tiers <= 0
   int thermClientId = -1; double interFrameIdleMs = 20.0;
   unsigned nStep = 0, nWin = 0; };
 static Gov gGov;
@@ -396,7 +475,7 @@ static PowerSet psEff() {
   // Switch DCVS_V3 powerMode to POWER_SAVER_MODE on Tier 0 or on Tier 1 when inter-frame idle >= 10 ms.
   if (!e.modePinned && !e.dcvs) {
     const bool allowPwrSaver = e.sleep && gGov.k <= gGov.hi
-      && (gGov.hmxSleepTier == 0 || (gGov.hmxSleepTier == 1 && gGov.interFrameIdleMs >= 10.0));
+      && (gGov.hmxSleepTier <= 0 || (gGov.hmxSleepTier == 1 && gGov.interFrameIdleMs >= 10.0));
     e.mode = allowPwrSaver
       ? QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_POWER_SAVER_MODE
       : QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_PERFORMANCE_MODE;
@@ -405,10 +484,9 @@ static PowerSet psEff() {
 static void govLogCfg(const char* src);
 // stub backend only: the stub's execute delay scales with the effective core corner, so the governor can be tested off-device.
 // FSR4NPUD_STUB_CORNER_PCT="turbo=100,nom_plus=106,..." replaces entries of the table (percent of --stub-delay-us).
-static constexpr std::array<int, GOV_NL + 1> kStubPct = {160, 135, 112, 106, 100, 96, 92, 200};
-static auto gStubPct = kStubPct;   // ladder order (svs..max), then svs2
-static int stubCornerPct() { const uint32_t c = psEff().core; const int i = govIdx(c); if (i >= 0) return gStubPct[i];
-  return c == DCVS_VOLTAGE_VCORNER_SVS2 ? gStubPct[GOV_NL] : 100; }
+static constexpr std::array<int, GOV_NL> kStubPct = {200, 160, 135, 112, 106, 100, 96, 92};
+static auto gStubPct = kStubPct;   // ladder order (svs2..max)
+static int stubCornerPct() { const uint32_t c = psEff().core; const int i = govIdx(c); return (i >= 0) ? gStubPct[i] : 100; }
 // ---------------- NPUPWR: per-window execute statistics with the settings they ran under
 static vector<double> gWinEx, gWinSvc; static double gWinT0 = 0; static unsigned gWinN = 0;
 static double wall_s() { timespec t; clock_gettime(CLOCK_REALTIME, &t); return t.tv_sec + t.tv_nsec / 1e9; }
@@ -693,8 +771,10 @@ static void parsedFree(Parsed& o) { if (o.sc) S.systemContextFree(o.sc); o.sc = 
 static uint32_t wantHmxTimeoutUs(bool active, const PowerSet& E) {
   if (!active) return 1000u;
   if (optHmxSleepUs > 0) return (uint32_t)optHmxSleepUs;
+  if (gThermStage.load(std::memory_order_relaxed) >= 1) return 150u;
   if (!E.gov || !E.sleep || gGov.sleepForcedOff || !gGov.active || gGov.k > gGov.hi) return 50000u;
-  if (gGov.hmxSleepTier <= 0) return 500u;
+  if (gGov.hmxSleepTier <= -1) return 150u;
+  if (gGov.hmxSleepTier == 0) return 500u;
   if (gGov.hmxSleepTier == 1) return 4000u;
   return 50000u;
 }
@@ -942,7 +1022,7 @@ static void powerVote(bool on, const char* why) {
       Qnn_ErrorHandle_t e2 = gPerf->destroyPowerConfigId(gPcid); uint32_t np = 0; Qnn_ErrorHandle_t e3 = gPerf->createPowerConfigId(0, 0, &np);
       gPcidValid = (e3 == QNN_SUCCESS); if (gPcidValid) gPcid = np;
       logf("power_vote release rc 0x%lx -> destroyPowerConfigId rc 0x%lx, new id rc 0x%lx", (unsigned long)e, (unsigned long)e2, (unsigned long)e3); e = e2; gHmxVoted = false; gHmxV2ProbedOk = false; gLastRpcLat = gLastAdaptPoll = gLastHmxTmo = UINT32_MAX; } }
-  if (e == QNN_SUCCESS) { gVoted = on; if (on) gLastJobDoneMs = now_ms(); else { gGovLastSleep = -1; gGovLastBus = 0; gGovLastMode = UINT32_MAX; gGovSleepRetryAt = 0.0; gPowerVoteRetryAfterMs = 0.0; } }
+  if (e == QNN_SUCCESS || !on) { gVoted = on; if (on) gLastJobDoneMs = now_ms(); else { gGovLastSleep = -1; gGovLastBus = 0; gGovLastMode = UINT32_MAX; gGovSleepRetryAt = 0.0; gPowerVoteRetryAfterMs = 0.0; } }
   char hx[64] = ""; if (hs) snprintf(hx, sizeof hx, ", hmx %s rc 0x%lx", hmxNm.empty() ? (on ? eName(gPS.hmx) : "default") : hmxNm.c_str(), (unsigned long)eh);
   if (on && !gPSFile && psEq(gPS, gPS0)) {   // start values
     char onTxt[160], slTxt[48];
@@ -1119,7 +1199,9 @@ static void govWindow(double now) {
   if (optGovLog) logf("power_gov win %u core %s jobs %zu | period p50 %.2f mean %.2f exec p50 %.2f gap p50 %.2f p%d %.2f p10 %.2f low %.2f ms | floor %.2f (%s) slack %.2f next step +%.2f ms | ok %d",
                       g.nWin, cName(kGovLadder[g.k]), n, P50, Pm, H50, G50, gPS.govQ, Gq, G10, lowG, fl, src, S, dHp, g.okWins);
   // 3. up
-  if (g.k < g.hi) {
+  const int wThSt = gThermStage.load(std::memory_order_relaxed);
+  const int wEffHi = (wThSt >= 2) ? min(g.hi, GOV_SVS_PLUS) : ((wThSt == 1) ? min(g.hi, GOV_NOM) : g.hi);
+  if (g.k < wEffHi) {
     if (learned && S < up) { snprintf(why, sizeof why, "slack %.2f ms < %.2f (gap p%d %.2f - floor %.2f %s); period p50 %.2f exec p50 %.2f ms", S, up, gPS.govQ, Gq, fl, src, P50, H50);
       govApply(g.k + 1, why); return; }
     const bool seenFree = g.verT[g.k] > 0 && now - g.verT[g.k] < 30000 && Gq >= g.verG[g.k] - 0.2;   // this gap level was free of a stall not long ago
@@ -1127,7 +1209,7 @@ static void govWindow(double now) {
       snprintf(why, sizeof why, "up probe: gap p%d %.2f ms at its low %.2f, floor not known; period p50 %.2f exec p50 %.2f ms", gPS.govQ, Gq, lowG, P50, H50);
       g.pP = P50; g.pPm = Pm; g.pH = H50; g.pG = G50; g.pGlo = G10; if (govApply(g.k + 1, why)) g.probe = 1; return; } }
   // 4. down (respect emergency spike floor & V36 workload floor, and never step down into predicted > 11.5 ms exec)
-  const int effLo = min(g.hi, max({g.lo, g.workloadLo, (now < g.emFloorUntil) ? g.emFloor : 0}));
+  const int effLo = min(wEffHi, max({g.lo, g.workloadLo, (now < g.emFloorUntil) ? g.emFloor : 0}));
   if (g.k > effLo && now >= g.holdUntil && S - dHp >= down && (H50 + dHp) <= 11.5) {
     if (++g.okWins >= optGovDownWins) {
       snprintf(why, sizeof why, "slack %.2f ms (gap p%d %.2f - floor %.2f %s) - step %.2f >= %.2f in %d windows; period p50 %.2f exec p50 %.2f ms", S, gPS.govQ, Gq, fl, src, dHp, down, optGovDownWins, P50, H50);
@@ -1147,9 +1229,9 @@ struct GovCtx {
 // Steps up (warmer) immediately with zero delay; steps down (deeper sleep) with 2 s hysteresis.
 static void govUpdateHmxSleep(const GovCtx& ctx) {
   Gov& g = gGov;
-  if (g.hmxMinTier > 0 && ctx.tDone >= g.hmxMinTierUntil) g.hmxMinTier = 0;
+  if (g.hmxMinTier > -1 && ctx.tDone >= g.hmxMinTierUntil) g.hmxMinTier = -1;
   if (g.hmxWakeProbe) {
-    if (g.hmxSleepTier != 0 || ctx.activeClients >= 2 || g.k != g.hmxProbeK) {
+    if (g.hmxSleepTier != g.hmxProbeTier || ctx.activeClients >= 2 || g.k != g.hmxProbeK) {
       g.hmxWakeProbe = false;
     } else {
       g.hmxProbeSumEx += ctx.exMs;
@@ -1157,29 +1239,32 @@ static void govUpdateHmxSleep(const GovCtx& ctx) {
         g.hmxWakeProbe = false;
         const double meanEx = g.hmxProbeSumEx / 20.0;
         if (g.hmxProbePreEx > 1.0 && meanEx > g.hmxProbePreEx + max(0.45, 0.12 * g.hmxProbePreEx)) {
-          g.hmxMinTier = 1;
+          const int nextTier = min(1, g.hmxProbeTier + 1);
+          g.hmxMinTier = nextTier;
           g.hmxMinTierUntil = ctx.tDone + 120000.0;
-          g.hmxSleepTier = 1;
+          g.hmxSleepTier = nextTier;
           g.hmxTierHoldUntil = ctx.tDone + 2000.0;
-          logf("power_gov HMX wake-penalty guard: tier 0 exec %.2f -> %.2f ms at %s -> hold tier 1 (4000 us) for 120s",
-               g.hmxProbePreEx, meanEx, cName(kGovLadder[g.k]));
+          logf("power_gov HMX wake-penalty guard: tier %d exec %.2f -> %.2f ms at %s -> hold tier %d for 120s",
+               g.hmxProbeTier, g.hmxProbePreEx, meanEx, cName(kGovLadder[g.k]), nextTier);
         }
       }
     }
   }
-  const bool isEco = gPS.gov && !gPS.govAuto && gPS.govDown <= 350;
+  const int thSt = gThermStage.load(std::memory_order_relaxed);
   const double refDt = (ctx.minDtMs > 1.0) ? ctx.minDtMs : ctx.dtEma;
   const double idleGap = (refDt > 1.0) ? max(0.0, refDt - ctx.critMs) : 0.0;
   g.interFrameIdleMs = idleGap;
   int wantTier = 1;
-  if (!gPS.sleep || g.sleepForcedOff || g.k > g.hi) {
+  if (thSt >= 1) {
+    wantTier = -1;
+  } else if (!gPS.sleep || g.sleepForcedOff || g.k > g.hi) {
     wantTier = 2;
-  } else if (ctx.activeClients >= 2) {
-    wantTier = (idleGap < 5.5 || ctx.totalDuty > 0.62) ? 2 : 1;
-  } else if (ctx.totalDuty > 0.58 || (ctx.dtEma > 1.0 && ctx.dtEma < 10.5)) {
+  } else if (ctx.totalDuty > 0.62 || (ctx.dtEma > 1.0 && ctx.dtEma < 10.5 && ctx.totalDuty > 0.45) ||
+             (ctx.activeClients >= 2 && idleGap < 2.0)) {
     wantTier = 2;
-  } else if (isEco ? (ctx.totalDuty < 0.50 && (ctx.dtEma <= 1.0 || (ctx.dtEma - ctx.exMs) >= 3.5))
-                   : (ctx.totalDuty < 0.45 && (ctx.dtEma - ctx.exMs) >= 5.0)) {
+  } else if (ctx.totalDuty < 0.55 && idleGap >= 8.0 && (ctx.activeClients <= 1 || ctx.allSrLowFpsCap)) {
+    wantTier = -1;
+  } else if (ctx.totalDuty < 0.55 && idleGap >= (ctx.activeClients >= 2 ? 5.0 : 2.0)) {
     wantTier = 0;
   }
   if (wantTier < g.hmxMinTier) wantTier = g.hmxMinTier;
@@ -1189,8 +1274,9 @@ static void govUpdateHmxSleep(const GovCtx& ctx) {
     g.hmxTierHoldUntil = ctx.tDone + 2000.0;
     diagWriteStatus(true);
   } else if (wantTier < g.hmxSleepTier && ctx.tDone >= g.hmxTierHoldUntil) {
-    if (wantTier == 0) {
+    if (wantTier <= 0) {
       g.hmxWakeProbe = true;
+      g.hmxProbeTier = wantTier;
       g.hmxProbeJobs = 0;
       g.hmxProbeK = g.k;
       g.hmxProbePreEx = (g.H[g.k] > 0.0) ? g.H[g.k] : ctx.exMs;
@@ -1236,14 +1322,22 @@ static void govJob(const GovCtx& ctx) {
       }
     }
   }
-  const bool thermCapped = tDone < g.thermCapUntil;
+  const int thSt = gThermStage.load(std::memory_order_relaxed);
+  const int effHi = (thSt >= 2) ? min(g.hi, (dtEma >= 22.0) ? GOV_SVS : GOV_SVS_PLUS)
+                                : ((thSt == 1) ? min(g.hi, GOV_NOM) : g.hi);
+  if (thSt >= 1 && g.k > effHi) {
+    g.spikeCnt = 0; g.scDownCnt = 0; g.mcDownCnt = 0; g.sleepForcedOff = false; g.sleepHoldUntil = tDone + 2000.0;
+    char why[160]; snprintf(why, sizeof why, "thermal brake stage %d -> cap %s", thSt, cName(kGovLadder[effHi]));
+    govApply(effHi, why); return;
+  }
+  const bool thermCapped = (tDone < g.thermCapUntil) || (thSt >= 1);
   const double emHoldDur = thermCapped ? 30000.0 : 120000.0;
   // 1. Instant emergency / high-occupancy step-up (zero-window delay): never approach VELA_NPU_SLOW_MS or starve concurrent clients!
   if (gPS.govAuto && activeClients <= 1) {
     const int kBoostMax = GOV_MAX; // max (0xA0)
     const bool budgetTight = dtEma > 4.0 && exMs > 0.62 * dtEma;
     const bool budgetWarn = dtEma > 4.0 && exMs > 0.50 * dtEma;
-    if (budgetTight || (g.k < g.hi && budgetWarn)) g.spikeCnt++;
+    if (budgetTight || (g.k < effHi && budgetWarn)) g.spikeCnt++;
     else if (exMs <= 14.5) g.spikeCnt = 0;
     // Boost immediately to MAX if 250ms sliding-window occupancy > 60% or exec approaches budget at >= TURBO (unless thermal-capped).
     if (!thermCapped && g.k < kBoostMax && (totalDuty > 0.60 || (g.k >= g.hi && (exMs > 14.5 || (budgetTight && g.spikeCnt >= 2))))) {
@@ -1253,31 +1347,31 @@ static void govJob(const GovCtx& ctx) {
       char why[160]; snprintf(why, sizeof why, "auto boost to max: occ %.0f%% exec %.2f ms (dt %.1f ms)", totalDuty * 100.0, exMs, dtEma);
       govApply(kBoostMax, why); return;
     }
-    // Jump immediately back to TURBO if stepped down and occupancy > 42% or exec spikes toward frame budget.
-    if (g.k < g.hi && (exMs > 14.5 || totalDuty > 0.42 || (budgetWarn && g.spikeCnt >= 2))) {
+    // Jump immediately back to effHi if stepped down and occupancy > 42% or exec spikes toward frame budget.
+    if (g.k < effHi && (exMs > 14.5 || totalDuty > 0.42 || (budgetWarn && g.spikeCnt >= 2))) {
       const int badK = g.k;
       g.spikeCnt = 0; g.scDownCnt = 0; g.mcDownCnt = 0; g.scLastT = tDone;
       g.scHoldMs = (tDone - g.scLastDownT < 20000.0) ? min(g.scHoldMs * 2.0, 30000.0) : 3000.0;
       g.holdUntil = tDone + g.scHoldMs;
-      if (exMs > 14.5 && badK + 1 <= g.hi) {
+      if (exMs > 14.5 && badK + 1 <= effHi) {
         g.emFloor = max(g.emFloor, badK + 1);
         g.emFloorUntil = tDone + emHoldDur;
       }
-      char why[160]; snprintf(why, sizeof why, "auto step-up to turbo: exec %.2f ms (dt %.1f ms occ %.0f%%, hold %.0fs)",
-                              exMs, dtEma, totalDuty * 100.0, g.scHoldMs / 1000.0);
-      govApply(g.hi, why); return;
+      char why[160]; snprintf(why, sizeof why, "auto step-up to %s: exec %.2f ms (dt %.1f ms occ %.0f%%, hold %.0fs)",
+                              cName(kGovLadder[effHi]), exMs, dtEma, totalDuty * 100.0, g.scHoldMs / 1000.0);
+      govApply(effHi, why); return;
     }
   } else {
-    if (g.k < g.hi && (exMs > 14.5 || (dtEma > 4.0 && exMs > 0.62 * dtEma && ++g.spikeCnt >= 2))) {
+    if (g.k < effHi && (exMs > 14.5 || (dtEma > 4.0 && exMs > 0.62 * dtEma && ++g.spikeCnt >= 2))) {
       const int badK = g.k;
       g.spikeCnt = 0; g.mcDownCnt = 0; g.holdUntil = tDone + 4000;
-      if (exMs > 14.5 && badK + 1 <= g.hi) {
+      if (exMs > 14.5 && badK + 1 <= effHi) {
         g.emFloor = max(g.emFloor, badK + 1);
         g.emFloorUntil = tDone + emHoldDur;
       }
       char why[160]; snprintf(why, sizeof why, "emergency step-up: exec %.2f ms (dt %.1f ms duty %.0f%%, floor %s)",
                               exMs, dtEma, totalDuty * 100.0, cName(kGovLadder[max(g.lo, g.emFloor)]));
-      govApply(g.hi, why); return;
+      govApply(effHi, why); return;
     }
     if (exMs <= 14.5 && !(dtEma > 4.0 && exMs > 0.62 * dtEma)) g.spikeCnt = 0;
   }
@@ -1300,23 +1394,24 @@ static void govJob(const GovCtx& ctx) {
       char why[160]; snprintf(why, sizeof why, "multi-client contention boost (%d clients, occ %.0f%%, crit %.2f ms)", activeClients, totalDuty * 100.0, critMs);
       govApply(min(g.k + 1, kBoostMax), why); return;
     }
-    if (totalDuty > 0.38 && g.k < g.hi) {
+    if (totalDuty > 0.38 && g.k < effHi) {
       g.mcDownCnt = 0;
       g.mcHoldMs = (tDone - g.mcLastDownT < 20000.0) ? min(g.mcHoldMs * 2.0, 30000.0) : 4000.0;
       g.holdUntil = tDone + g.mcHoldMs;
       char why[160]; snprintf(why, sizeof why, "multi-client pressure (%d clients, occ %.0f%%, crit %.2f ms, hold %.0fs): top corner", activeClients, totalDuty * 100.0, critMs, g.mcHoldMs / 1000.0);
-      govApply(g.hi, why); return;
+      govApply(effHi, why); return;
     }
     // V36 multi-client floor: never starve an uncapped active upscaler (removes the old critMs <= 3.5 loophole).
-    // Only allow nom/svs_plus when active upscalers are capped (svs_plus only if isLowFpsCap && totalDuty < 0.22).
+    // Only allow nom/svs_plus/svs when active upscalers are capped.
     const int baseLo = (tDone < g.emFloorUntil) ? max(g.lo, g.emFloor) : g.lo;
     int mcLo = baseLo;
     if (ctx.anySrUncapped) {
       mcLo = max(baseLo, GOV_NOM_PLUS);
     } else if (ctx.anySrActive) {
-      mcLo = (ctx.allSrLowFpsCap && totalDuty < 0.22) ? max(baseLo, GOV_SVS_PLUS) : max(baseLo, GOV_NOM);
+      mcLo = (ctx.allSrLowFpsCap && totalDuty < 0.22) ? max(baseLo, GOV_SVS)
+           : ((ctx.allSrLowFpsCap && totalDuty < 0.30) ? max(baseLo, GOV_SVS_PLUS) : max(baseLo, GOV_NOM));
     }
-    mcLo = min(mcLo, g.hi);
+    mcLo = min(mcLo, effHi);
     if (g.k < mcLo) {
       g.mcDownCnt = 0; g.mcLastT = tDone;
       g.holdUntil = max(g.holdUntil, tDone + 8000.0);
@@ -1363,11 +1458,11 @@ static void govJob(const GovCtx& ctx) {
     g.sleepForcedOff = false; g.sleepHoldUntil = tDone + 2000.0;
   }
   // Check client switch BEFORE g.k > g.hi so a new client never inherits a killed client's MAX boost!
-  if (clientId != g.client) {   // new single client: start at TURBO (g.hi), reset adaptive state
+  if (clientId != g.client) {   // new single client: start at effHi, reset adaptive state
     const bool had = g.client >= 0; g.client = clientId; g.lastKick = tKick; g.lastDone = tDone; govClearWin(); g.probe = 0; g.lowN = g.lowI = 0; g.floorExT = -1e18; g.emFloor = 0; g.emFloorUntil = 0; g.workloadLo = 0; g.thermProbe = false; g.hmxSleepTier = 2; g.hmxWakeProbe = false; g.hmxTierHoldUntil = tDone + 2000.0;
     for (int i = 0; i < GOV_NL; i++) { g.H[i] = 0; g.Ht[i] = 0; }
     g.scDownCnt = 0; g.scLastT = tDone; g.scHoldMs = 3000.0;
-    if (g.k != g.hi) govApply(g.hi, had ? "another client: top corner" : "first client: top corner");
+    if (g.k != effHi) govApply(effHi, had ? "another client: top corner" : "first client: top corner");
     else if (gGovLastSleep >= 0 && ((psEff().sleep ? 1 : 0) != gGovLastSleep || (gGovLastBus != 0 && psEff().bus != gGovLastBus) || (gGovLastMode != UINT32_MAX && psEff().mode != gGovLastMode)) && tDone >= gGovSleepRetryAt)
       govApply(g.k, "single active client: restore sleep/bus/mode policy");
     return; }
@@ -1394,7 +1489,7 @@ static void govJob(const GovCtx& ctx) {
                               wantSleep, cName(E.bus), mName(E.mode), g.hmxSleepTier, totalDuty * 100.0, dtEma);
       govApply(g.k, why); } }
   const double P = tKick - g.lastKick, G = tKick - g.lastDone; g.lastKick = tKick; g.lastDone = tDone;
-  if (P > 2000) { govClearWin(); g.probe = 0; g.lowN = g.lowI = 0; g.floorExT = -1e18; g.emFloor = 0; g.emFloorUntil = 0; g.workloadLo = 0; g.scDownCnt = 0; g.scLastT = tDone; if (g.k != g.hi) govApply(g.hi, "first job after a pause > 2 s: top corner"); return; }
+  if (P > 2000) { govClearWin(); g.probe = 0; g.lowN = g.lowI = 0; g.floorExT = -1e18; g.emFloor = 0; g.emFloorUntil = 0; g.workloadLo = 0; g.scDownCnt = 0; g.scLastT = tDone; if (g.k != effHi) govApply(effHi, "first job after a pause > 2 s: top corner"); return; }
 
   // Maintain per-corner exec EMA so exTop is known immediately in V36 govAuto.
   g.H[g.k] = (g.H[g.k] > 0.0) ? (0.85 * g.H[g.k] + 0.15 * exMs) : exMs;
@@ -1418,20 +1513,21 @@ static void govJob(const GovCtx& ctx) {
       // Respect sticky SR floor (6s window) across loading pauses so FG never bounces nom_plus -> svs_plus -> nom_plus.
       if (ctx.anySrUncapped) workloadFloor = GOV_NOM_PLUS;
       else if (ctx.anySrActive && !ctx.allSrLowFpsCap) workloadFloor = GOV_NOM;
+      else if (ctx.isLowFpsCap && exTop < 2.8) workloadFloor = GOV_SVS2;
       else if (ctx.isLowFpsCap && exTop < 3.5) workloadFloor = GOV_SVS;
       else workloadFloor = GOV_SVS_PLUS;
     } else if (!isHeavySr) {
       // Fast critical-path upscaler (e.g. nf4_k1h_270/324/360, anf*, cunny*):
-      // Uncapped -> turbo (exTop < fastTurThresh) or nom_plus; 60 FPS cap -> nom; <=45 FPS cap -> svs (light <3.5ms) or svs_plus.
+      // Uncapped -> turbo (exTop < fastTurThresh) or nom_plus; 60 FPS cap -> nom; <=45 FPS cap -> svs2/svs/svs_plus.
       if (!ctx.isCapped) workloadFloor = (exTop < fastTurThresh) ? GOV_TURBO : GOV_NOM_PLUS;
       else if (!ctx.isLowFpsCap) workloadFloor = GOV_NOM;
-      else workloadFloor = (exTop < 3.5) ? GOV_SVS : GOV_SVS_PLUS;
+      else workloadFloor = (exTop < 2.8) ? GOV_SVS2 : ((exTop < 3.5) ? GOV_SVS : GOV_SVS_PLUS);
     } else {
       // Heavy thermal upscaler (e.g. 1080p nf4_k1h): uncapped/60fps uses R4 slack/stall-verified scaling down to nom; <=45fps allows svs_plus.
       workloadFloor = ctx.isLowFpsCap ? GOV_SVS_PLUS : GOV_NOM;
     }
     const int baseLo = (tDone < g.emFloorUntil) ? max(g.lo, g.emFloor) : g.lo;
-    const int effLo = min(g.hi, max(baseLo, workloadFloor));
+    const int effLo = min(effHi, max(baseLo, workloadFloor));
     g.workloadLo = effLo;
     if (g.k < effLo) {
       g.scDownCnt = 0; g.scLastT = tDone;
@@ -1445,7 +1541,7 @@ static void govJob(const GovCtx& ctx) {
       // Fall through to R4 window below (respecting g.workloadLo = GOV_NOM, while boost >60% occ stays active above).
     } else {
       // Gentle 1-step climb when occupancy rises into 34..42% or exec grows past 42% of frame budget.
-      if (g.k < g.hi && (totalDuty > 0.34 || (dtEma > 4.0 && curEx > 0.42 * dtEma))) {
+      if (g.k < effHi && (totalDuty > 0.34 || (dtEma > 4.0 && curEx > 0.42 * dtEma))) {
         g.scDownCnt = 0; g.scLastT = tDone;
         g.scHoldMs = (tDone - g.scLastDownT < 20000.0) ? min(g.scHoldMs * 2.0, 30000.0) : 3000.0;
         g.holdUntil = tDone + g.scHoldMs;
@@ -1497,10 +1593,10 @@ static string govEnv() {
   { int sl = (int)optPowerSleepLat; if (!(r = num("FSR4NPUD_POWER_SLEEPLAT", 1, 65535, &sl)).empty()) return r; optPowerSleepLat = (uint32_t)sl; }
   if (!(r = num("FSR4NPUD_HMX_SLEEP_US", 0, 50000, &optHmxSleepUs)).empty()) return r;
   if (const char* v = getenv("FSR4NPUD_POWER_GOV_RAILS")) { if (!strcmp(v, "core")) optGovRails = 0; else if (!strcmp(v, "both")) optGovRails = 1; else return "FSR4NPUD_POWER_GOV_RAILS must be core or both"; }
-  if (const char* v = getenv("FSR4NPUD_POWER_GOV_MIN")) { bool ok = false; for (auto& t : kCorner) if (!strcmp(v, t.n) && govIdx(t.v) >= 0) { ok = true; optGovMin = t.v; } if (!ok) return "FSR4NPUD_POWER_GOV_MIN must be svs, svs_plus, nom, nom_plus, turbo, turbo_plus or max"; }
+  if (const char* v = getenv("FSR4NPUD_POWER_GOV_MIN")) { bool ok = false; for (auto& t : kCorner) if (!strcmp(v, t.n) && govIdx(t.v) >= 0) { ok = true; optGovMin = t.v; } if (!ok) return "FSR4NPUD_POWER_GOV_MIN must be svs2, svs, svs_plus, nom, nom_plus, turbo, turbo_plus or max"; }
   if (const char* v = getenv("FSR4NPUD_STUB_CORNER_PCT")) { string s = v; size_t a = 0; while (a < s.size()) { size_t b = s.find(',', a); if (b == string::npos) b = s.size(); string t = s.substr(a, b - a); a = b + 1; size_t q = t.find('=');
       if (q == string::npos) return "FSR4NPUD_STUB_CORNER_PCT: name=percent,..."; int p = atoi(t.c_str() + q + 1); string nm = t.substr(0, q); int ix = -1;
-      for (auto& c : kCorner) if (nm == c.n) ix = govIdx(c.v) >= 0 ? govIdx(c.v) : c.v == DCVS_VOLTAGE_VCORNER_SVS2 ? GOV_NL : -1;
+      for (auto& c : kCorner) if (nm == c.n) ix = govIdx(c.v);
       if (ix < 0 || p < 1 || p > 1000) return "FSR4NPUD_STUB_CORNER_PCT: bad entry " + t; gStubPct[ix] = p; } }
   return ""; }
 static string dmabufExporter(int fd) {   // /proc/self/fdinfo exp_name of a dma-buf: system = kernel dma-heap, else the fastrpc exporter
@@ -2065,7 +2161,10 @@ struct CivacPool {
   void quiesce() {
     if (!started || numHelpers == 0) return;
     gate.fetch_and(~1ull, std::memory_order_acq_rel);
-    while ((gate.load(std::memory_order_acquire) & 0xFEull) != 0) sched_yield();
+    for (int sp = 0; (gate.load(std::memory_order_acquire) & 0xFEull) != 0; ++sp) {
+      if (sp < 16) sched_yield();
+      else usleep(50);
+    }
   }
 
   ~CivacPool() { stop(); }
@@ -3354,10 +3453,12 @@ int main(int argc, char** argv) {
 #endif
   isQnn = optBackend == "qnn";
   if (!isQnn && optBackend != "stub") { fprintf(stderr, "backend must be stub or qnn\n"); return 2; }
-  if (optExecTimeoutMs > 0 || optPowerStatsJobs > 0) resources.watchdog = std::thread([] {
+  thermInit();
+  if (optExecTimeoutMs > 0 || optPowerStatsJobs > 0 || optThermalBrake > 0) resources.watchdog = std::thread([] {
     demoteToSchedOther();   // never run watchdog at RT SCHED_FIFO priority
     uint64_t fired = 0;
     int batTick = 8;
+    int thermTick = 3;
     for (;;) {
       {
         std::unique_lock<std::mutex> wl(gWdMu);
@@ -3376,6 +3477,12 @@ int main(int argc, char** argv) {
           if (!gWdQuit) gWdCv.wait_for(wl, std::chrono::milliseconds(250));
         }
         if (gWdQuit) return;
+      }
+      if (gHasClients.load(std::memory_order_relaxed) > 0) {
+        if (++thermTick >= 4) { thermTick = 0; thermPoll(); }
+      } else {
+        if (gThermStage.load(std::memory_order_relaxed) > 0) thermPoll();
+        thermTick = 3;
       }
       if (optPowerStatsJobs > 0) {
         if (gHasClients.load(std::memory_order_relaxed) > 0) {
@@ -3584,7 +3691,7 @@ int main(int argc, char** argv) {
 #endif
     if (gVoted && clients.empty()) {
       clampTo((int)(gIdleSince + optPowerGraceMs - tn0) + 1);
-    } else if (gVoted && !clients.empty()) {
+    } else if (gVoted && !clients.empty() && gExecStart.load(std::memory_order_relaxed) == 0.0 && gLoadStart.load(std::memory_order_relaxed) == 0.0) {
       clampTo((int)(gLastJobDoneMs + kConnIdleVoteMs - tn0) + 1);
     }
     for (Graph* g : graphs) {
