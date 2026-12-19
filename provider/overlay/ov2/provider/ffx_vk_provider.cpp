@@ -1058,6 +1058,8 @@ static ffxReturnCode_t dispatchImpl(
             const auto bucket=provider->maxUpscaleSize.width>1920 || provider->maxUpscaleSize.height>1080 ? "2160" : "1080";
             const auto bundle=provider->assets/"general"/bucket/model_preset;
             fv::g_u15=u15 ? provider->u15_mode : 0;   // Read by the QualityContext constructor (K2 choice)
+            fv::g_hdr=((provider->flags & FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE)!=0 || color_space==fsr4core::ColorSpace::Pq) ? 1 : 0;
+            struct CtorFlagsGuard { ~CtorFlagsGuard() { fv::g_u15=0; fv::g_hdr=1; } } ctor_flags_guard;
             auto created=std::make_unique<fsr4core::QualityContext>(provider->physicalDevice,provider->device,
                 bundle,bundle/"initializers.bin",bundle/"weights.bin",true,
                 provider->getDeviceProcAddr,
@@ -1070,7 +1072,6 @@ static ffxReturnCode_t dispatchImpl(
                     std::function<void(const std::string&)>{[path=provider->diagnostic_path,id=provider->diagnostic_id](const auto& text){write_diagnostic(path,id,text);}},
                 provider->queue_family_index);
             core=created.get();
-            fv::g_u15=0;
             provider->cores[core_key]=std::move(created);
             if(!provider->diagnostic_path.empty()) {
                 const auto& allocation=core->initializer_allocation();

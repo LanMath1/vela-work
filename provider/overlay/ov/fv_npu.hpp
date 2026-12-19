@@ -135,8 +135,10 @@ inline int u15_setting() { const char* e = std::getenv("VELA_FAST_UP15"); int m 
 // Routes 1080p Fast to shipped graphs nf4_k1h_405 (1440x810), nf4_k1h_360 (1280x720), or nf4_k1h_324 (1152x648) + u15c_v3,
 // and 720p..900p Fast to nf4_k1h_270 (960x540) + u15c_v3!
 inline int fast_grid_setting() {
+    const int lv = live_int("fastgrid=");
+    if (lv == 810 || lv == 720 || lv == 648 || lv == 540 || lv == 0) return lv;
     const char* e = std::getenv("VELA_FAST_GRID");
-    int g = (e && *e) ? std::atoi(e) : live_int("fastgrid=");
+    int g = (e && *e) ? std::atoi(e) : 0;
     return (g == 810 || g == 720 || g == 648 || g == 540) ? g : 0;
 }
 inline float u15_rcas_setting() {
@@ -154,9 +156,14 @@ inline float reactive_strength_setting() {
 // Vela r5: g_fpx = the context's pass-01 is the exact X0-flag prepass (plx / plxw, vela-baked-pre.hpp): then slim (bit 1) is the default
 // of exact mode; VELA_FP set = that value as before (VELA_FP=0: no slim, and the context keeps pl without the flag)
 inline std::atomic<int> g_fpx{0};
-inline bool std_fp16_override() { return env_i("VELA_FSR4_STD_FP16", 1) != 0; }
+inline std::atomic<int> g_hdr{1};   // Set around QualityContext creation (1 = HDR/PQ/unknown -> FP16 default for Exact to protect dark shadows)
+inline bool std_fp16_override() {
+    const char* e = std::getenv("VELA_FSR4_STD_FP16");
+    if (e && *e) return std::atoi(e) != 0;
+    return g_hdr.load() != 0;
+}
 inline int fp_bits() {
-    const int def = (g_fast.load() || g_fpx.load()) ? (std_fp16_override() ? 1 : 7) : 0;
+    const int def = g_fast.load() ? 7 : (g_fpx.load() ? (std_fp16_override() ? 1 : 7) : 0);
     return env_i("VELA_FP", def);   // VELA_FP bits: 1 slim, 2 history 10 bit, 4 reprojected 10 bit
 }
 inline int fx_bits() { const int f = g_fast.load(); return f == 2 ? 2 : f ? 0 : env_i("VELA_FX", 0); }   // VELA_FX bit 2: half-size recurrent (legacy Fast only)
@@ -440,7 +447,7 @@ struct Bridge {
         for (uint32_t j = 1; j < NA; j++) { af[j * kStride] = netg[j][0]; af[j * kStride + 1] = netg[j][1]; af[j * kStride + 2] = 1; if (kStride == 4) af[j * 4 + 3] = 0; }
     }
     // Before pass 2. true: passes 2..24 dispatch indirect from arg_off(pass).
-    bool before_net(VkCommandBuffer cb, VkDeviceAddress sadr) {
+    bool before_net(VkCommandBuffer cb, VkDeviceAddress sadr, bool opt_barriers = false, bool* deferred_bar = nullptr) {
         if (!mode) return false;
         const uint32_t ri = uint32_t(frame % NR);
         if (layer == 0 && sized) { marker(cb, ri, 0, VELA_NPU_OP_PROBE, ++seq, 0); layer = 1; probe_frame = frame; return false; }
@@ -448,13 +455,20 @@ struct Bridge {
         constexpr VkPipelineStageFlags CS = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
         constexpr VkAccessFlags RW = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
         if (pend) marker(cb, ri, 0, VELA_NPU_OP_WAIT, pend_seq, 0);
-        bar(cb, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT | CS, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-            CS | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, RW | VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
+        // With opt_barriers: vkQueueSubmit already makes host writes to af/mk visible, and marker(WAIT) covers HTP + copySlot ack
+        // (TR -> ALL); keep only TR -> CS when pend is true to cover the error path (copySlot < 0) where layer only calls CmdUpdateBuffer.
+        if (opt_barriers) {
+            if (pend) bar(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, CS, VK_ACCESS_SHADER_READ_BIT);
+        } else {
+            bar(cb, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT | CS, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                CS | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, RW | VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
+        }
         struct { VkDeviceAddress ack, full, live; uint32_t have, n; } sp{ma + VkDeviceAddress(ri) * 512, aa, aa + kLive, (pend && !tfb) ? 1u : 0u, (NA * kStride) | (kStride << 16)};   // n = count | stride << 16
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, ps);
         vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 32, &sp);
         vkCmdDispatch(cb, 1, 1, 1);
-        bar(cb, CS, VK_ACCESS_SHADER_WRITE_BIT, CS | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, RW | VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
+        if (deferred_bar && k1h && pf_used) *deferred_bar = true;
+        else bar(cb, CS, VK_ACCESS_SHADER_WRITE_BIT, CS | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, RW | VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
         if (!pf_used) { xfer(cb, sadr, zbase + VkDeviceAddress(qin) * 16, 0); ++packs; bar(cb, CS, RW, CS, RW); }   // Fused prepass already wrote in[pf_slot]; L434 already synced when pf_used
         if (k1h) { k1h_frame = true; k1h_used = true; s720_used = s720; s900_used = s900; sup_used = sup; szi_used = szi; k1_addr = pend ? zbase + VkDeviceAddress(pend_oslot ? qout1 : qout) * 16 : 0; }   // K2a reads k1(N-1) there (only K2a)
         else { xfer(cb, sadr, zbase + VkDeviceAddress(qout) * 16, 1, true);         // unpack OUT(N-1) -> region 0 (0 groups on fallback)
@@ -499,18 +513,25 @@ struct Bridge {
         return pcase;
     }
     // TAIL(N-1) before pass 2: WAIT(HTP(N-1)), select (K2a on k1(N-1), else the GPU network on X0(N-1) + border_12 + K1 + K2b)
-    bool tail_net(VkCommandBuffer cb) {
+    bool tail_net(VkCommandBuffer cb, bool opt_barriers = false, bool* deferred_bar = nullptr) {
         const uint32_t ri = uint32_t(frame % NR);
         constexpr VkPipelineStageFlags CS = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
         constexpr VkAccessFlags RW = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
         marker(cb, ri, 0, VELA_NPU_OP_WAIT, tail_seq, 0);
-        bar(cb, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT | CS, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-            CS | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, RW | VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
+        // With opt_barriers: narrow to TR -> CS (strict subset of layer's TR -> ALL on active copySlot >= 0; still syncs
+        // CmdUpdateBuffer(mk) on the error path copySlot < 0; host writes to af/mk are already visible via vkQueueSubmit).
+        if (opt_barriers) {
+            bar(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, CS, VK_ACCESS_SHADER_READ_BIT);
+        } else {
+            bar(cb, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT | CS, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                CS | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, RW | VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
+        }
         struct { VkDeviceAddress ack, full, live; uint32_t have, n; } sp{ma + VkDeviceAddress(ri) * 512, aa, aa + kLive, tfb ? 0u : 1u, (NA * kStride) | (kStride << 16)};
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, ps);
         vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 32, &sp);
         vkCmdDispatch(cb, 1, 1, 1);
-        bar(cb, CS, VK_ACCESS_SHADER_WRITE_BIT, CS | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, RW | VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
+        if (deferred_bar) *deferred_bar = true;
+        else bar(cb, CS, VK_ACCESS_SHADER_WRITE_BIT, CS | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, RW | VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
         k1h_frame = true; k1h_used = true; s720_used = s720; s900_used = s900; sup_used = sup; szi_used = szi;
         k1_addr = zbase + VkDeviceAddress(tail_oslot ? qout1 : qout) * 16;
         tail_pend = false; ++pipe_tails;

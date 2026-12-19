@@ -167,9 +167,9 @@ class GameCheck:
             self._save()
         return found
 
-    def check(self, scan, static=False, s3_assets=True, ag_assets=True, appid=None, launch_options=None, observed=None):
+    def check(self, scan, static=False, s3_assets=True, ag_assets=True, appid=None, launch_options=None, observed=None, ac_override=False):
         return verdict(scan, self.markers(scan) if scan.get("exe_dir") else set(), static, s3_assets, ag_assets, appid,
-                       launch_options, observed)
+                       launch_options, observed, ac_override=ac_override)
 
 
 def _is_pe(path):
@@ -224,7 +224,7 @@ def runs_vulkan(api, launch_options=None, observed=None):
     return observed == "vulkan"
 
 
-def verdict(scan, markers, static=False, s3_assets=True, ag_assets=True, appid=None, launch_options=None, observed=None):
+def verdict(scan, markers, static=False, s3_assets=True, ag_assets=True, appid=None, launch_options=None, observed=None, ac_override=False):
     """{"kind", "reason", "api": [...], "inputs": [...], "inputs_from": "files" | "exe" | None}; pure (tested).
     launch_options / observed (0.9.0): what the game will run when its binary names Direct3D and Vulkan (runs_vulkan)."""
     api = [a for a in API_ORDER if a in markers]
@@ -239,7 +239,7 @@ def verdict(scan, markers, static=False, s3_assets=True, ag_assets=True, appid=N
             if ei not in inputs:
                 inputs.append(ei)
     out = {"api": api, "inputs": inputs, "inputs_from": inputs_from, "reason": None}
-    if scan.get("anticheat"):
+    if scan.get("anticheat") and not ac_override:
         return {**out, "kind": "none", "reason": "anticheat"}
     if scan.get("pending") in ("start_once", "launcher"):
         # 0.8.26 (GitHub #3): a shortcut that starts a launcher: its game is learned while it runs ("start_once"), or it was

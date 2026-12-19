@@ -1,27 +1,40 @@
 #version 450
-// FrameGen 2.4: Fused 3-stage LDS Jump-Flood Hole-Fill (step 4 -> 2 -> 1) in 5,280 B LM!
-// Shares exact descriptor set layout (bindings 2, 5, 6, 7, 8) and push constant layout with fg10_mv64.comp.
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_shader_atomic_int64 : require
+#extension GL_EXT_control_flow_attributes : enable
+// FrameGen 2.4 + Wave 3.2 + Wave 4.1D: Fused 3-stage LDS Jump-Flood Hole-Fill (step 4 -> 2 -> 1) in 5,280 B LM!
+// Shares exact descriptor set layout (dslFgMv, bindings 0..8) and push constant layout with fg10_mv64.comp.
+//   mode 14: JFA only (writes fB/vB if ab else fA/vA)
+//   mode 15: JFA + fused mode 11 dual 64-bit splat (0->t -> kv1[sl], 1->t -> kv2[sl]) directly from res1 + dmv/ddC
+//            SPEC_MULTI_SPLAT: 1 = 2x (t=pc/0.5 -> sl0), 2 = 3x (1/3, 2/3 -> sl0..1), 3 = 4x (0.5, 0.25, 0.75 -> sl0..2)
 layout(local_size_x = 16, local_size_y = 8) in;
+layout(constant_id = 0) const uint SPEC_MULTI_SPLAT = 1u;
 
-layout(std430, set = 0, binding = 2) readonly buffer DdP { float ddP[]; };
-layout(std430, set = 0, binding = 5) buffer FA           { uint  fA[];  };
-layout(std430, set = 0, binding = 6) buffer FB           { uint  fB[];  };
-layout(std430, set = 0, binding = 7) buffer VA           { uint  vA[];  };
-layout(std430, set = 0, binding = 8) buffer VB           { uint  vB[];  };
+layout(std430, set = 0, binding = 0) readonly buffer Dmv { uint     dmv[]; };
+layout(std430, set = 0, binding = 1) readonly buffer DdC { float    ddC[]; };
+layout(std430, set = 0, binding = 2) readonly buffer DdP { float    ddP[]; };
+layout(std430, set = 0, binding = 3) buffer Kv1          { uint64_t kv1[]; };
+layout(std430, set = 0, binding = 4) buffer Kv2          { uint64_t kv2[]; };
+layout(std430, set = 0, binding = 5) buffer FA           { uint     fA[];  };
+layout(std430, set = 0, binding = 6) buffer FB           { uint     fB[];  };
+layout(std430, set = 0, binding = 7) buffer VA           { uint     vA[];  };
+layout(std430, set = 0, binding = 8) buffer VB           { uint     vB[];  };
 
 layout(push_constant) uniform Pc {
     ivec2 sz;
     ivec2 rsz;
-    int mode;
+    int mode;     // 14: JFA only, 15: JFA + fused mode 11 dual splat
     int which;    // bit0: 0=A->B, 1=B->A
     int rev;
     int hasDepth;
     float scalex;
     float scaley;
     int flip;
-    int pad;
+    int pad;      // bit7 (128): skip writing fA/vA or fB/vB in mode 15 (unsafe if mode 13 reads them!); bits16..31: u16 tFrac (0 -> 0.5)
     ivec2 mvsz;
 } pc;
+
+const uint NOMV = 0x7BFF7BFFu;
 
 // 16x8 WG + 7px halo (4+2+1) = 30x22 x 8B = 5,280 B LM
 // .x = packHalf2x16(f), .y = (keyBits(ddP) & 0xFFFFFFFCu) | (v & 3u)  (smaller depthKey == farther for BOTH rev and std Z!)
@@ -122,7 +135,76 @@ void main() {
     if (q.x < pc.sz.x && q.y < pc.sz.y) {
         int i = q.y * pc.sz.x + q.x;
         uvec2 res1 = jfaStepLds(int(gl_LocalInvocationID.x) + 7, int(gl_LocalInvocationID.y) + 7, 1);
-        if (ab) { fB[i] = res1.x; vB[i] = res1.y & 3u; }
-        else    { fA[i] = res1.x; vA[i] = res1.y & 3u; }
+        bool fuseM11 = (pc.mode == 15);
+        if (!fuseM11 || (pc.pad & 128) == 0) {
+            if (ab) { fB[i] = res1.x; vB[i] = res1.y & 3u; }
+            else    { fA[i] = res1.x; vA[i] = res1.y & 3u; }
+        }
+        if (fuseM11) {
+            int pixCnt = pc.sz.x * pc.sz.y;
+            uint tBits = uint(pc.pad) >> 16u;
+            float tPc = (tBits > 0u) ? clamp(float(tBits) * (1.0 / 65535.0), 0.01, 0.99) : 0.5;
+            bool hasRes1 = ((res1.y & 3u) != 0u);
+            vec2 res1F = hasRes1 ? unpackHalf2x16(res1.x) : vec2(0.0);
+            uint res1Key = max(res1.y & 0xFFFFFFFCu, 1u);
+            uint dp = dmv[i];
+            bool hasDp = (dp != NOMV);
+            vec2 dpF = hasDp ? unpackHalf2x16(dp) : vec2(0.0);
+            uint dcKey = hasDp ? keyBits(ddC[i]) : 0u;
+            [[dont_unroll]] for (uint sl = 0u; sl < SPEC_MULTI_SPLAT; sl++) {
+                float tSplat = (SPEC_MULTI_SPLAT == 1u) ? tPc
+                             : ((SPEC_MULTI_SPLAT == 2u) ? ((sl == 0u) ? (1.0 / 3.0) : (2.0 / 3.0))
+                             : ((sl == 0u) ? 0.5 : ((sl == 1u) ? 0.25 : 0.75)));
+                int slOff = int(sl) * pixCnt;
+                if (hasRes1) {
+                    vec2 mvd0 = res1F * tSplat;
+                    if (!any(isnan(mvd0)) && !any(isinf(mvd0)) && !any(greaterThan(abs(mvd0), vec2(2.0)))) {
+                        uint v0 = packHalf2x16(mvd0);
+                        if (v0 != NOMV) {
+                            uint64_t kv0 = (uint64_t(res1Key) << 32) | uint64_t(v0);
+                            vec2 dst0 = vec2(q) + mvd0 * vec2(pc.sz);
+                            ivec2 t0 = ivec2(floor(dst0));
+                            vec2 fr = dst0 - vec2(t0);
+                            int nx = (fr.x > 0.12) ? 1 : 0;
+                            int ny = (fr.y > 0.12) ? 1 : 0;
+                            if (fr.x > 0.88) { t0.x += 1; nx = 0; }
+                            if (fr.y > 0.88) { t0.y += 1; ny = 0; }
+                            for (int oy = 0; oy <= ny; oy++) {
+                                for (int ox = 0; ox <= nx; ox++) {
+                                    ivec2 t = t0 + ivec2(ox, oy);
+                                    if (t.x < 0 || t.y < 0 || t.x >= pc.sz.x || t.y >= pc.sz.y) continue;
+                                    int j = slOff + t.y * pc.sz.x + t.x;
+                                    if (kv0 > kv1[j]) atomicMax(kv1[j], kv0);
+                                }
+                            }
+                        }
+                    }
+                }
+                if (hasDp) {
+                    vec2 mvd1 = dpF * (1.0 - tSplat);
+                    if (!any(isnan(mvd1)) && !any(isinf(mvd1)) && !any(greaterThan(abs(mvd1), vec2(2.0)))) {
+                        uint v1 = packHalf2x16(mvd1);
+                        if (v1 != NOMV) {
+                            uint64_t kv0 = (uint64_t(dcKey) << 32) | uint64_t(v1);
+                            vec2 dst1 = vec2(q) + mvd1 * vec2(pc.sz);
+                            ivec2 t0 = ivec2(floor(dst1));
+                            vec2 fr = dst1 - vec2(t0);
+                            int nx = (fr.x > 0.12) ? 1 : 0;
+                            int ny = (fr.y > 0.12) ? 1 : 0;
+                            if (fr.x > 0.88) { t0.x += 1; nx = 0; }
+                            if (fr.y > 0.88) { t0.y += 1; ny = 0; }
+                            for (int oy = 0; oy <= ny; oy++) {
+                                for (int ox = 0; ox <= nx; ox++) {
+                                    ivec2 t = t0 + ivec2(ox, oy);
+                                    if (t.x < 0 || t.y < 0 || t.x >= pc.sz.x || t.y >= pc.sz.y) continue;
+                                    int j = slOff + t.y * pc.sz.x + t.x;
+                                    if (kv0 > kv2[j]) atomicMax(kv2[j], kv0);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

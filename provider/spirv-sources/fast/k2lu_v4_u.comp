@@ -282,24 +282,22 @@ float doPixel(
         // Attenuate stale N-1 rec4 feedback on warpInvalid / strong disocclusion so pre(N+1) isn't poisoned
         recScale = warpInvalid ? 0.0 : (1.0 - disocc);
     }
+    float16_t blh = float16_t(blend);
     if (hasReactive)
     {
         float rv = clamp(texelFetch(gTex32[pc.srvBase + 2u], ivec2(lx1, ly1), 0).x, 0.0, 1.0);
-        blend = min(blend, max(1.0 - reactiveStrength * rv, 0.0));
+        blh = min(blh, float16_t(max(1.0 - reactiveStrength * rv, 0.0)));
     }
     else if (kOutlierGuard != 0u && kAsyncWarp == 0u)
     {
-        // 3.0x UP !hasReactive high-threshold log-shock outlier guard (dCol > 0.24 = >7.7x linear mismatch)
+        // 3.0x UP !hasReactive high-threshold log-shock outlier guard (dCol > 0.24 = >7.7x linear mismatch), branchless FP16
         f16vec3 dist = max(f16vec3(0.0), max(repH - max3, min3 - repH));
-        float dLum = dot(vec3(dist), vec3(0.2126, 0.7152, 0.0722));
-        float dCol = max(dLum, 0.75 * max(float(dist.r), max(float(dist.g), float(dist.b))));
-        if (dCol > 0.24)
-        {
-            blend *= (1.0 - smoothstep(0.24, 0.45, dCol));
-        }
+        float16_t dLum = dot(dist, f16vec3(float16_t(0.2126), float16_t(0.7152), float16_t(0.0722)));
+        float16_t dCol = max(dLum, float16_t(0.75) * max(dist.r, max(dist.g, dist.b)));
+        float16_t t = clamp((dCol - float16_t(0.24)) * float16_t(4.76171875), float16_t(0.0), float16_t(1.0));
+        float16_t ss = t * t * (float16_t(3.0) - float16_t(2.0) * t);
+        blh *= (float16_t(1.0) - ss);
     }
-
-    float16_t blh = float16_t(blend);
     f16vec3 histC = fma(repH, f16vec3(blh), filt * (float16_t(1.0) - blh));
     vec3 histSafe = spvNMin(spvNMax(vec3(histC), vec3(0.0)), vec3(2.0));
     vec3 histScaled = histSafe * float(histStoreScale);

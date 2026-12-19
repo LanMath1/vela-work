@@ -551,7 +551,7 @@ class Advisor:
             and ((gs_fps_limit - 4.0) <= (shown_fps or 0.0) <= (gs_fps_limit + 3.0))
             and ((base_fps or 0.0) >= (gs_fps_limit / eff_mult_div) - 3.0)
         )
-        stale_high_hz = bool(fg_state == "active" and gs_refresh > gs_fps_limit and not pinned_to_cap)
+        stale_high_hz = bool(gs_refresh > gs_fps_limit and not pinned_to_cap)
         fg_steam_cap = bool(
             nx.get("fg")
             and 0 < gs_fps_limit <= 60

@@ -548,6 +548,46 @@ with tempfile.TemporaryDirectory() as tmp:
     finally:
         npu_extra.read_gamescope_limits = orig_read_gs
 
+    # Orphaned/stale VELA_FG_* / VELA_NPUFG* / VELA_NPUSR* tokens from stale Steam snapshots or deleted state are stripped on update and off
+    armada_orig = "VELA_NPU=1 DISABLE_VELA_NPUFG=0 /usr/libexec/armada/armada-game-launch %command% -flag"
+    stale_fg = (
+        "VELA_NPUFG=1 VELA_NPUFG_ASYNC=1 VELA_FG_MULT=auto VELA_FG_QUALITY=quality "
+        "VELA_ANTI_LAG=1 VELA_FG_LATENCY=buffered " + armada_orig
+    )
+    # 1. No saved state -> apply(off) strips all orphaned FG/SR tokens while keeping VELA_NPU=1, DISABLE_VELA_NPUFG=0, wrapper & args
+    lo_clean_nostate = nx.apply("1562430", "VELA_FG_MULT=auto VELA_FG_QUALITY=quality " + armada_orig, sr="off", fg=False)
+    assert lo_clean_nostate == armada_orig, lo_clean_nostate
+    # 2. Stale Steam snapshot during rapid toggle (balanced -> 4x/ultra -> update with stale balanced options)
+    lo_bal = nx.apply("1562430", armada_orig, fg=True, fg_mult="auto", fg_quality="quality")
+    lo_u4 = nx.apply("1562430", lo_bal, fg=True, fg_mult=4, fg_quality="ultra")
+    assert "VELA_FG_QUALITY=ultra" in lo_u4 and "VELA_NPUFG_MULT=4" in lo_u4
+    assert "VELA_FG_QUALITY=quality" not in lo_u4 and "VELA_FG_MULT=auto" not in lo_u4
+    lo_recovered = nx.apply("1562430", lo_bal, fg_cap=36)
+    assert "VELA_FG_QUALITY=ultra" in lo_recovered and "VELA_NPUFG_MULT=4" in lo_recovered, lo_recovered
+    assert "VELA_FG_QUALITY=quality" not in lo_recovered and "VELA_FG_MULT=auto" not in lo_recovered, lo_recovered
+    # 3. Turning off with stale snapshot or poisoned launch_prev leaves zero VELA_FG_* / VELA_NPUFG* / VELA_ANTI_LAG tokens
+    lo_off_stale = nx.apply("1562430", stale_fg, sr="off", fg=False)
+    assert lo_off_stale == armada_orig, lo_off_stale
+    lo_from_poison = nx.apply("1562430", "VELA_FG_MULT=auto VELA_FG_QUALITY=quality " + armada_orig, sr="cunny", fg=False)
+    assert "VELA_FG_MULT" not in lo_from_poison and "VELA_FG_QUALITY" not in lo_from_poison, lo_from_poison
+    assert nx.apply("1562430", lo_from_poison, sr="off", fg=False) == armada_orig
+    # 4. Bare %command% with only orphaned tokens collapses cleanly to ""
+    assert nx.clean_orphaned_fg("VELA_FG_MULT=auto VELA_FG_QUALITY=quality %command%") == ""
+    assert nx.clean_orphaned_fg("%command% VELA_FG_MULT=auto") == "%command% VELA_FG_MULT=auto"
+    assert nx.clean_orphaned_fg("VELA_NPU=1 MY_VELA_FG_X=1 %command%") == "VELA_NPU=1 MY_VELA_FG_X=1 %command%"
+    # 5. clean_orphaned_sr leaves FG tokens untouched (e.g. when switching SR to FSR 4 while keeping FG on)
+    assert "VELA_FG_QUALITY=ultra" in nx.clean_orphaned_sr("VELA_NPUSR=1 VELA_FG_QUALITY=ultra %command%")
+    assert "VELA_NPUSR" not in nx.clean_orphaned_sr("VELA_NPUSR=1 VELA_FG_QUALITY=ultra %command%")
+    # 6. Every token emitted by tokens_for is stripped by clean_orphaned_fg + clean_orphaned_sr
+    nx_all = npu_extra.NpuExtra(assets, home, settings, log=lambda *_: None, chip={"npu": True, "soc": "SM8750"}, live_dir=live_dir)
+    all_toks = nx_all.tokens_for(
+        "cunny_hq", True, appid="1562430", fg_mult="auto", sr_res="720p", sr_sharp=2,
+        fg_quality="ultra", sr_in_res="540p", fg_target_fps=120, sr_edge_aa=1, fg_anti_lag=True,
+        fg_overlay=2, fg_latency="zerolag", fg_reflex=False, fg_crt_beam=True, fg_hud_auto=True,
+        fg_hud_offset=2, fg_hud_debug=True, fg_crop_4x3="on", fg_hw_pacing="off", compare=50, sr_deblock=2,
+    ) + ["VELA_NPUFG_MULT=4"]
+    assert nx_all.clean_orphaned_fg(nx_all.clean_orphaned_sr(" ".join(all_toks) + " " + armada_orig)) == armada_orig
+
     # Uninstall cleanup removes active manifests
     assert nx.manifest_out() is True
     assert not os.path.exists(sr_man_path)

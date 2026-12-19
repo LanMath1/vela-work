@@ -189,12 +189,41 @@ void main() {
         return;
     }
 
-    if (gid.x < pc.cropX || gid.x >= pc.cropR || gid.y < pc.cropY || gid.y >= pc.cropB) return;
+    if (pc.mode == 3) {
+        vec4 fin = texelFetch(uFinal, gid, 0);
+        bool inCrop = (gid.x >= pc.cropX && gid.x < pc.cropR && gid.y >= pc.cropY && gid.y < pc.cropB);
+        float hm = inCrop ? textureLod(uHudless, uv, 0.0).r : 0.0;
+        if (hm < 0.15) {
+            if (pc.debugTint == 2) {
+                vec3 baseCol = (pc.swapRB != 0) ? fin.bgr : fin.rgb;
+                imageStore(uOut, gid, vec4(baseCol, fin.a));
+            }
+            return;
+        }
+        vec3 outRgb = mix(fin.rgb, vec3(1.0, 0.08, 0.85), 0.72 * clamp(hm, 0.0, 1.0));
+        vec4 outCol = (pc.swapRB != 0) ? vec4(outRgb.bgr, fin.a) : vec4(outRgb, fin.a);
+        imageStore(uOut, gid, outCol);
+        return;
+    }
 
     vec4 fin = texelFetch(uFinal, gid, 0);
+    if (gid.x < pc.cropX || gid.x >= pc.cropR || gid.y < pc.cropY || gid.y >= pc.cropB) {
+        if (pc.debugTint == 2) {
+            vec3 baseCol = (pc.swapRB != 0) ? fin.bgr : fin.rgb;
+            imageStore(uOut, gid, vec4(baseCol, fin.a));
+        }
+        return;
+    }
+
     vec3 hl  = textureLod(uHudless, uv, 0.0).rgb;
     float md = maxAbsDiffPercept(fin.rgb, hl);
-    if (md < thr || rejectBloomDrift(gid, uv, invSize, md, thr)) return;
+    if (md < thr || rejectBloomDrift(gid, uv, invSize, md, thr)) {
+        if (pc.debugTint == 2) {
+            vec3 baseCol = (pc.swapRB != 0) ? fin.bgr : fin.rgb;
+            imageStore(uOut, gid, vec4(baseCol, fin.a));
+        }
+        return;
+    }
 
     vec3 outRgb = (pc.debugTint != 0) ? mix(fin.rgb, vec3(1.0, 0.08, 0.85), 0.72) : fin.rgb;
     vec4 outCol = (pc.swapRB != 0) ? vec4(outRgb.bgr, fin.a) : vec4(outRgb, fin.a);

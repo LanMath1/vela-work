@@ -5,6 +5,7 @@
 #extension GL_EXT_shader_explicit_arithmetic_types : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_control_flow_attributes : enable
 
 layout(local_size_x = 16, local_size_y = 16) in;
 layout(constant_id = 0) const uint SPEC_FUSE_SPLAT1 = 0u;
@@ -326,7 +327,7 @@ void main() {
         // B) Edge-gated 2x2 corner snapping (crisp silhouettes without 1080p speckle)
         if (spread > float16_t(1.8)) {
             f16vec4 corners[4] = f16vec4[4](fa, fb, fc, fd);
-            for (int k = 0; k < 4; k++) {
+            [[dont_unroll]] for (int k = 0; k < 4; k++) {
                 float16_t ec = patchSad4(uv, corners[k], tapStep);
                 if (ec < bestE * float16_t(0.88) && (bestE - ec) > float16_t(0.003)) { bestFl = corners[k]; bestE = ec; }
             }
@@ -359,7 +360,7 @@ void main() {
                     vec2 vBestPx = vec2(bestFl.zw - bestFl.xy) * outSz;
                     float minV2 = dot(vBestPx, vBestPx);
                     ivec2 ci0 = clamp(ivec2(round(cPos)) - medOrig, ivec2(2), ivec2(15));
-                    for (int dy = -1; dy <= 1; dy++) {
+                    [[dont_unroll]] for (int dy = -1; dy <= 1; dy++) {
                         for (int dx = -1; dx <= 1; dx++) {
                             f16vec4 nf = unpackV4h(sMed[ci0.y + dy][ci0.x + dx]);
                             vec2 nv = vec2(nf.zw - nf.xy) * outSz;
@@ -368,8 +369,8 @@ void main() {
                     }
                     if (minV2 < 64.0) {
                         float16_t maxDiff5 = abs(zc0 - zc1);
-                        for (int dy = -2; dy <= 2 && maxDiff5 < float16_t(0.012); dy++) {
-                            for (int dx = -2; dx <= 2; dx++) {
+                        [[dont_unroll]] for (int dy = -2; dy <= 2 && maxDiff5 < float16_t(0.012); dy++) {
+                            [[dont_unroll]] for (int dx = -2; dx <= 2; dx++) {
                                 if (dx == 0 && dy == 0) continue;
                                 ivec2 np = clamp(pgid + ivec2(dx, dy), ivec2(0), ivec2(479, 269));
                                 float16_t d = abs(float16_t(texelFetch(uImg0, np, 0).r) - float16_t(texelFetch(uImg1, np, 0).r));
@@ -431,7 +432,7 @@ void main() {
                 unpackV4h(sMed[ci.y - 2][ci.x]),
                 unpackV4h(sMed[ci.y + 2][ci.x])
             );
-            for (int k = 0; k < 4; k++) {
+            [[dont_unroll]] for (int k = 0; k < 4; k++) {
                 float16_t en = patchSad4(uv, nbrs[k], tapStep);
                 if (en < float16_t(0.035) && en < bestE * float16_t(0.60) && (bestE - en) > float16_t(0.015)) { bestFl = nbrs[k]; bestE = en; }
             }
@@ -450,7 +451,7 @@ void main() {
         if (allowRefine && mvPx2 > float16_t(6.25) && bestE > float16_t(0.032)) {
             f16vec2 step1 = invOut * float16_t(2.0);
             f16vec4 baseFl = bestFl;
-            for (int k = 0; k < 4; k++) {
+            [[dont_unroll]] for (int k = 0; k < 4; k++) {
                 f16vec2 d = dirs[k] * step1;
                 f16vec4 cand = baseFl + f16vec4(d * k0, -d * k1);
                 float16_t e = patchSad4(uv, cand, tapStep);
@@ -460,7 +461,7 @@ void main() {
         if (allowRefine && mvPx2 > float16_t(6.25) && bestE > float16_t(0.020)) {
             f16vec2 step2 = invOut * float16_t(1.0);
             f16vec4 baseFl = bestFl;
-            for (int k = 0; k < 4; k++) {
+            [[dont_unroll]] for (int k = 0; k < 4; k++) {
                 f16vec2 d = dirs[k] * step2;
                 f16vec4 cand = baseFl + f16vec4(d * k0, -d * k1);
                 float16_t e = patchSad4(uv, cand, tapStep);
@@ -554,7 +555,7 @@ void main() {
         }
         if (wg.x == 0 && wg.y == 0 && ulid == 0u) {
             vec2 sc240 = vec2(120.0 / float(s1W), 68.0 / float(s1H));
-            for (int r = 0; r < 4; r++) {
+            [[dont_unroll]] for (int r = 0; r < 4; r++) {
                 f16vec2 c0 = sampleCoarseVel240(vec2(0.15,          0.15 + 0.233333 * float(r)), s1W, s1H, sc240);
                 f16vec2 c1 = sampleCoarseVel240(vec2(0.15 + 0.233333, 0.15 + 0.233333 * float(r)), s1W, s1H, sc240);
                 f16vec2 c2 = sampleCoarseVel240(vec2(0.15 + 0.466666, 0.15 + 0.233333 * float(r)), s1W, s1H, sc240);
@@ -573,7 +574,7 @@ void main() {
             float16_t thr = max(float16_t(1.1), float16_t(0.32) * length(med));
             float16_t thr2 = thr * thr;
             uint inl = 0u;
-            for (int i = 0; i < 16; i++) {
+            [[dont_unroll]] for (int i = 0; i < 16; i++) {
                 f16vec2 d = f16vec2(unpackHalf2x16(sRaw[0][i].x)) - med;
                 if (dot(d, d) <= thr2) inl++;
             }

@@ -2770,14 +2770,14 @@ class Sgsr3:
                  + (f"; {proxy} updated to {self.version.get('dll', '')}" if proxy in fixed else ""))
         return True
 
-    def status(self, appid, run_since=None):
+    def status(self, appid, run_since=None, ac_override=False):
         """run_since (V03, audit 2026-11-09): when the game's current run started; a log older than it is the previous run's and
         is not shown (a run that started without Vela showed "Works" from the last good run's log)."""
         sc = self.scan(appid)
         d = self.where(appid, sc)
         st = self.read_state(d) if d else None
         other = bool(sc["exe_dir"]) and os.path.isfile(os.path.join(sc["exe_dir"], OTHER_OPTISCALER))
-        out = {"scan": sc, "available": bool(sc["exe_dir"]) and not sc["anticheat"], "installed": st is not None,
+        out = {"scan": sc, "available": bool(sc["exe_dir"]) and (ac_override or not sc["anticheat"]), "installed": st is not None,
                "opts": dict(DEFAULT_OPTS), "version": self.version.get("dll", ""), "intact": None, "log": None,
                "fsr4_available": self.fsr4_available(), "fsr3_available": self.fsr3_available(),
                "dittosr_available": self.dittosr_available(), "anf_available": self.anf_available(), "other_optiscaler": other, "menu_hint": menu_hint(sc),
@@ -2872,10 +2872,10 @@ class Sgsr3:
         clean["latency"] = bool(clean["latency"])
         return clean
 
-    def enable(self, appid, opts, launch_options, resolution=None, mode=None):
+    def enable(self, appid, opts, launch_options, resolution=None, mode=None, ac_override=False):
         """Install (or update the options of) SGSR 3 for the game. Returns the launch options to set."""
         sc = self.scan(appid, fresh=True)
-        if sc["anticheat"]:
+        if sc["anticheat"] and not ac_override:
             raise RuntimeError(f"anti-cheat in the game ({', '.join(sc['anticheat'])}), SGSR 3 is not installed")
         if not sc["exe_dir"]:
             raise RuntimeError("the game's Windows exe was not found" if sc["install_dir"] else "the game is not installed")

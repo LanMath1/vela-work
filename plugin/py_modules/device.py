@@ -24,21 +24,23 @@ import os
 import re
 import subprocess
 
-SM8550, SM8650, SM8750, SM8850 = "SM8550", "SM8650", "SM8750", "SM8850"
+Q7790, SM8550, SM8650, SM8750, SM8850 = "Q7790", "SM8550", "SM8650", "SM8750", "SM8850"
 NO_FSR4 = "FSR 4 needs the Snapdragon 8 Gen 2 or newer NPU; use FSR 3, DittoSR or SGSR 2"  # = en.json model.why.chip_no_fsr4
 SOC_IDS = {
+    732: Q7790,
     519: SM8550, 536: SM8550, 603: SM8550,
     557: SM8650, 577: SM8650, 657: SM8650, 658: SM8650, 682: SM8650,
     618: SM8750, 639: SM8750, 706: SM8750,
     660: SM8850, 661: SM8850,
-}  # SM8550/P/QCS8550 (519/536/603); SM8650/P/G3 Gen 3 (557/577/657/658); SM8750/P (618/639/706); SM8850/P CANOEP (660/661)
-COMPATIBLE = {"qcom,sm8550": SM8550, "qcom,qcs8550": SM8550, "qcom,sm8650": SM8650, "qcom,qcs8650": SM8650,
+}  # Q-7790 (732, Retroid Pocket Duo); SM8550/P/QCS8550 (519/536/603); SM8650/P/G3 Gen 3 (557/577/657/658); SM8750/P (618/639/706); SM8850/P CANOEP (660/661)
+COMPATIBLE = {"qcom,eliza": Q7790, "retroidpocket,duo": Q7790,
+              "qcom,sm8550": SM8550, "qcom,qcs8550": SM8550, "qcom,sm8650": SM8650, "qcom,qcs8650": SM8650,
               "qcom,sm8650p": SM8650, "qcom,sm8650q": SM8650, "qcom,sm8650-q": SM8650, "qcom,sm8750": SM8750,
               "qcom,kaanapali": SM8850, "qcom,sm8850": SM8850, "qcom,canoe": SM8850, "qcom,canoep": SM8850}
-GPUS = {"43050a01": "Adreno 740", "43051401": "Adreno 750", "44050000": "Adreno 830", "44050001": "Adreno 830",
+GPUS = {"43020100": "Adreno 722", "43050a01": "Adreno 740", "43051401": "Adreno 750", "44050000": "Adreno 830", "44050001": "Adreno 830",
         "44050a01": "Adreno 840", "650.2": "Adreno 650"}  # SM8250 (sm8250.dtsi "qcom,adreno-650.2"), SM8850 (kaanapali.dtsi "qcom,adreno-44050a01")
-NPU_ARCH = {SM8550: "v73", SM8650: "v75", SM8750: "v79", SM8850: "v81"}
-GPU_OF = {SM8550: "Adreno 740", SM8650: "Adreno 750", SM8750: "Adreno 830", SM8850: "Adreno 840"}
+NPU_ARCH = {Q7790: "v73", SM8550: "v73", SM8650: "v75", SM8750: "v79", SM8850: "v81"}
+GPU_OF = {Q7790: "Adreno 722", SM8550: "Adreno 740", SM8650: "Adreno 750", SM8750: "Adreno 830", SM8850: "Adreno 840"}
 # where a Hexagon v79 / v81 graph set may live: the user-space install, the system component's graph dir, or the plugin's assets
 V75_DIRS = ("/usr/lib64/vela-npu/v75",)
 V79_DIRS = ("/usr/lib64/vela-npu/v79",)
@@ -118,6 +120,9 @@ def policy(dev, v79_dirs=V79_DIRS, v81_dirs=None, v75_dirs=None):
     if v75_dirs is None:
         v75_dirs = V75_DIRS if v79_dirs is V79_DIRS else ()
     soc = dev.get("soc")
+    if soc == Q7790:
+        return {"npu": True, "npu_graphs": "v73", "fsr4": True, "fsr4fast": True, "anf": False, "anf_check": False,
+                "unavailable": [], "note": "Retroid Pocket Duo (Dragonwing Q-7790): experimental HTP v73 support"}
     if soc == SM8550:
         return {"npu": True, "npu_graphs": "v73", "fsr4": True, "fsr4fast": True, "anf": True, "anf_check": False,
                 "unavailable": [], "note": None}

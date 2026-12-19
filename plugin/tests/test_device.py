@@ -33,6 +33,8 @@ def tree(name, compatible, soc_id, machine, gpu):
 
 
 rp6 = tree("rp6", ["retroidpocket,rp6", "qcom,qcs8550", "qcom,sm8550"], 603, "QCS8550", "43050a01")
+rp_duo = tree("rp_duo", ["retroidpocket,duo", "qcom,eliza"], 732, "ELIZA", "43020100")
+rp_duo_sid = tree("rp_duo_sid", ["vendor,board"], 732, "ELIZA", None)
 odin3 = tree("odin3", ["ayntec,odin3", "qcom,sm8750"], 618, "SM8750", "44050001")
 sid_only = tree("sid", ["vendor,board"], 618, "SM8750", None)  # no gpu node, no qcom compatible: soc_id decides
 tb321fu = tree("tb321fu", ["lenovo,tb321fu", "qcom,sm8650"], 577, "Lenovo Legion Y700 (2025) / TB321FU", "43051401")
@@ -46,6 +48,10 @@ os.makedirs(empty)
 
 d = device.detect(rp6)
 assert d["soc"] == "SM8550" and d["gpu"] == "Adreno 740" and d["npu_arch"] == "v73" and d["soc_id"] == 603, d
+dd = device.detect(rp_duo)
+assert dd["soc"] == "Q7790" and dd["gpu"] == "Adreno 722" and dd["npu_arch"] == "v73" and dd["soc_id"] == 732 and dd["gpu_chip"] == "43020100", dd
+dds = device.detect(rp_duo_sid)
+assert dds["soc"] == "Q7790" and dds["gpu"] == "Adreno 722" and dds["npu_arch"] == "v73" and dds["gpu_chip"] is None, dds
 d8 = device.detect(odin3)
 assert d8["soc"] == "SM8750" and d8["gpu"] == "Adreno 830" and d8["npu_arch"] == "v79" and d8["gpu_chip"] == "44050001", d8
 ds = device.detect(sid_only)
@@ -69,6 +75,8 @@ assert de["soc"] is None and de["gpu"] is None and de["npu_arch"] is None, de
 v79 = os.path.join(tmp, "v79")
 p = device.policy(d, (v79,))
 assert p["npu"] and p["fsr4fast"] and p["npu_graphs"] == "v73" and p["note"] is None and p["unavailable"] == [], p
+p_duo = device.policy(dd, (v79,))
+assert p_duo["npu"] and p_duo["fsr4"] and p_duo["fsr4fast"] and p_duo["npu_graphs"] == "v73" and not p_duo.get("anf"), p_duo
 p8 = device.policy(d8, (v79,))
 assert not p8["npu"] and not p8["fsr4fast"] and p8["npu_graphs"] is None and "v79" in p8["note"], p8
 os.makedirs(v79)

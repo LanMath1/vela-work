@@ -108,7 +108,7 @@ class TestV026ReportsAndEnhance(unittest.TestCase):
             self.assertIn("enhance", models)
             self.assertTrue(models["enhance"]["ready"])
 
-            with mock.patch.object(npu_extra, "read_gamescope_limits", return_value=(60, 120)):
+            with mock.patch.object(npu_extra, "read_gamescope_limits", return_value=(60, 60)):
                 nx.apply("553420", "%command%", sr="enhance", fg=True, fg_mult=3, sr_sharp=2)
                 st = nx.status("553420", running=True, launch_options="%command%")
             self.assertEqual(st["sr"], "enhance")

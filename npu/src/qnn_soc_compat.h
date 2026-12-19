@@ -72,7 +72,10 @@ inline const char* compatCanonicalFromCompatible() {
         !strcmp(s, "qcom,qcs8650")) {
       return "557";
     }
-    if (!strcmp(s, "qcom,sm8550") || !strcmp(s, "qcom,qcs8550")) return "519";
+    if (!strcmp(s, "qcom,sm8550") || !strcmp(s, "qcom,qcs8550") ||
+        !strcmp(s, "qcom,eliza") || !strcmp(s, "retroidpocket,duo")) {
+      return "519";
+    }
     if (!strcmp(s, "qcom,sm8750") || !strcmp(s, "qcom,sun") || !strcmp(s, "qcom,sunp")) return "618";
     if (!strcmp(s, "qcom,sm8850") || !strcmp(s, "qcom,kaanapali") ||
         !strcmp(s, "qcom,canoe") || !strcmp(s, "qcom,canoep")) {
@@ -165,6 +168,9 @@ inline const char* velaSocCompatInit(int* outRealSid = nullptr, const char** out
   if (realSid == 682 || realSid == 657 || realSid == 658) {
     mapped = "557";
     reason = (realSid == 682) ? "Snapdragon G3 Gen 3 (682 -> SM8650)" : "SM8650 derivative";
+  } else if (realSid == 732) {
+    mapped = "519";
+    reason = "Retroid Pocket Duo / Dragonwing Q-7790 (732 -> SM8550/v73)";
   } else if (realSid == 706) {
     mapped = "618";
     reason = "SM8750 derivative (706 -> 618)";

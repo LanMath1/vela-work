@@ -6,6 +6,7 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : enable
 
 layout(local_size_x = 16, local_size_y = 8) in;
 layout(constant_id = 0) const uint SPEC_HDR_MODE = 3u;       // 0: SDR, 1: scRGB, 2: PQ, 3: dynamic pc.isHdrFloat
@@ -14,7 +15,7 @@ layout(constant_id = 1) const uint SPEC_USE_SMALL_PREV = 0u; // 1: read histSmal
 layout(set = 0, binding = 0) uniform mediump sampler2D uImg0;
 layout(set = 0, binding = 1) uniform mediump sampler2D uImg1;
 layout(set = 0, binding = 2, std430) writeonly buffer RifeInBuf {
-    uint data[];
+    uvec4 data[];
 } uOut;
 layout(set = 0, binding = 3, std430) buffer CutBuf {
     uint sumDy;       // word 0: sum(dyEff * 255)
@@ -27,11 +28,14 @@ layout(set = 0, binding = 5, rgba8) writeonly uniform image2D uSmallCur;
 
 layout(push_constant) uniform PC {
     int isHdrFloat; // 0: SDR, 1: linear scRGB FP16, 2: HDR10 PQ ST.2084
-    int inW;
+    int inW;        // must be a multiple of 16 (all RIFE models: 224/256/288/320/448/576)
     int inH;
     float t;
     int flags;      // bit0: writeSmallCur (store c1 into uSmallCur for next frame's histSmall[prev])
 } pc;
+
+// 1024 B LDS: 16 pixels * (p0, p1) per row -> subgroup-layout-independent 7x16 B coalesced uvec4 stores (0 atomics, 1 barrier!)
+shared uvec2 sPx[8][16];
 
 float16_t smoothsteph(float16_t e0, float16_t e1, float16_t x) {
     float16_t u = clamp((x - e0) / (e1 - e0), float16_t(0.0), float16_t(1.0));
@@ -85,6 +89,9 @@ f16vec3 samplePreserveThin(mediump sampler2D tex, vec2 uv, vec2 invDims, f16vec3
 }
 
 uvec2 accumCutPacked(f16vec3 c0, f16vec3 c1, f16vec3 lw, float16_t pqGain) {
+    if (SPEC_USE_SMALL_PREV != 0u) {
+        c1 = f16vec3(floor(clamp(vec3(c1), vec3(0.0), vec3(1.0)) * 255.0 + 0.5) * (1.0 / 255.0));
+    }
     float16_t y0 = dot(c0, lw);
     float16_t y1 = dot(c1, lw);
     f16vec3 cd = abs(c0 - c1);
@@ -99,67 +106,64 @@ uvec2 accumCutPacked(f16vec3 c0, f16vec3 c1, f16vec3 lw, float16_t pqGain) {
     return uvec2(dyU | (wbU << 16u), ymU | (hi << 16u));
 }
 
+uint packWord7(uint ly, uint w) {
+    uint b = w * 4u;
+    uint pIdx = (b * 2341u) >> 14u; // exact floor(b / 7) for b in 0..108
+    uint bo = b - pIdx * 7u;
+    uvec2 a = sPx[ly][pIdx];
+    bool hiHalf = (bo >= 4u);
+    uint lo = hiHalf ? a.y : a.x;
+    uint hi = hiHalf ? sPx[ly][min(pIdx + 1u, 15u)].x : a.y;
+    uint sh = (bo & 3u) * 8u;
+    uint hiSh = hiHalf ? (24u - sh) : (32u - sh);
+    return (bo == 0u) ? lo : ((lo >> sh) | (hi << hiSh));
+}
+
 void main() {
     int hdrMode = (SPEC_HDR_MODE < 3u) ? int(SPEC_HDR_MODE) : pc.isHdrFloat;
     ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
-    int quadW = pc.inW >> 2;
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
     uvec2 packedStats = uvec2(0u);
+    uint p0 = 0u;
+    uint p1 = 0u;
 
-    if (gid.x < quadW && gid.y < pc.inH) {
+    // 1 px/thread (16x8 WG, dispatch ((inW+15)/16, (inH+7)/8, 1)): minimal live regs -> 16 waves/SP THREAD128 on A740!
+    if (gid.x < pc.inW && gid.y < pc.inH) {
         vec2 invDims = vec2(1.0 / float(pc.inW), 1.0 / float(pc.inH));
         float tNorm = clamp(pc.t, 0.0, 1.0);
         f16vec3 lw = (hdrMode == 2) ? f16vec3(float16_t(0.2627), float16_t(0.6780), float16_t(0.0593))
                                     : f16vec3(float16_t(0.299),  float16_t(0.587),  float16_t(0.114));
         float16_t pqGain = (hdrMode == 2) ? float16_t(1.45) : float16_t(1.0);
-
-        uint base = (uint(gid.y) * uint(quadW) + uint(gid.x)) * 7u;
-        int x0 = gid.x * 4;
-        vec2 uv = vec2((float(x0) + 0.5) * invDims.x, (float(gid.y) + 0.5) * invDims.y);
+        vec2 uv = (vec2(gid) + 0.5) * invDims;
         bool writeSmall = ((pc.flags & 1) != 0);
 
-        // Stream 1 pixel pair at a time -> minimal live registers (<=12r = 8 waves/SP on Adreno 740 THREAD128!)
-        // When SPEC_USE_SMALL_PREV != 0u, uImg0 is read from L2-resident histSmall[prev] (-50% 1080p BW & ALU!)
-        f16vec3 c0 = (SPEC_USE_SMALL_PREV != 0u) ? f16vec3(texelFetch(uSmallPrev, ivec2(x0 + 0, gid.y), 0).rgb)
+        f16vec3 c0 = (SPEC_USE_SMALL_PREV != 0u) ? f16vec3(texelFetch(uSmallPrev, gid, 0).rgb)
                                                  : samplePreserveThin(uImg0, uv, invDims, lw, hdrMode);
         f16vec3 c1 = samplePreserveThin(uImg1, uv, invDims, lw, hdrMode);
-        if (writeSmall) imageStore(uSmallCur, ivec2(x0 + 0, gid.y), vec4(vec3(c1), 1.0));
-        uOut.data[base + 0u] = packUnorm4x8(vec4(float(c0.r), float(c0.g), float(c0.b), float(c1.r)));
-        f16vec2 carryA = c1.gb;
-        packedStats += accumCutPacked(c0, c1, lw, pqGain);
+        if (writeSmall) imageStore(uSmallCur, gid, vec4(vec3(c1), 1.0));
+        p0 = packUnorm4x8(vec4(float(c0.r), float(c0.g), float(c0.b), float(c1.r)));
+        p1 = packUnorm4x8(vec4(float(c1.g), float(c1.b), tNorm, 0.0));
+        packedStats = accumCutPacked(c0, c1, lw, pqGain);
+    }
 
-        uv.x += invDims.x;
-        c0 = (SPEC_USE_SMALL_PREV != 0u) ? f16vec3(texelFetch(uSmallPrev, ivec2(x0 + 1, gid.y), 0).rgb)
-                                         : samplePreserveThin(uImg0, uv, invDims, lw, hdrMode);
-        c1 = samplePreserveThin(uImg1, uv, invDims, lw, hdrMode);
-        if (writeSmall) imageStore(uSmallCur, ivec2(x0 + 1, gid.y), vec4(vec3(c1), 1.0));
-        uOut.data[base + 1u] = packUnorm4x8(vec4(float(carryA.x), float(carryA.y), tNorm, float(c0.r)));
-        uOut.data[base + 2u] = packUnorm4x8(vec4(float(c0.g), float(c0.b), float(c1.r), float(c1.g)));
-        float16_t carryB = c1.b;
-        packedStats += accumCutPacked(c0, c1, lw, pqGain);
+    sPx[ly][lx] = uvec2(p0, p1);
+    barrier();
 
-        uv.x += invDims.x;
-        c0 = (SPEC_USE_SMALL_PREV != 0u) ? f16vec3(texelFetch(uSmallPrev, ivec2(x0 + 2, gid.y), 0).rgb)
-                                         : samplePreserveThin(uImg0, uv, invDims, lw, hdrMode);
-        c1 = samplePreserveThin(uImg1, uv, invDims, lw, hdrMode);
-        if (writeSmall) imageStore(uSmallCur, ivec2(x0 + 2, gid.y), vec4(vec3(c1), 1.0));
-        uOut.data[base + 3u] = packUnorm4x8(vec4(float(carryB), tNorm, float(c0.r), float(c0.g)));
-        uOut.data[base + 4u] = packUnorm4x8(vec4(float(c0.b), float(c1.r), float(c1.g), float(c1.b)));
-        packedStats += accumCutPacked(c0, c1, lw, pqGain);
-
-        uv.x += invDims.x;
-        c0 = (SPEC_USE_SMALL_PREV != 0u) ? f16vec3(texelFetch(uSmallPrev, ivec2(x0 + 3, gid.y), 0).rgb)
-                                         : samplePreserveThin(uImg0, uv, invDims, lw, hdrMode);
-        c1 = samplePreserveThin(uImg1, uv, invDims, lw, hdrMode);
-        if (writeSmall) imageStore(uSmallCur, ivec2(x0 + 3, gid.y), vec4(vec3(c1), 1.0));
-        uOut.data[base + 5u] = packUnorm4x8(vec4(tNorm, float(c0.r), float(c0.g), float(c0.b)));
-        uOut.data[base + 6u] = packUnorm4x8(vec4(float(c1.r), float(c1.g), float(c1.b), tNorm));
-        packedStats += accumCutPacked(c0, c1, lw, pqGain);
+    // First 7 lanes per row emit 7 coalesced 16 B uvec4 stores (112 B = 16 px * 7 B).
+    if (lx < 7u && gid.y < pc.inH && (gl_WorkGroupID.x * 16u + 15u) < uint(pc.inW)) {
+        uint rowV4 = (uint(gid.y) * (uint(pc.inW) >> 4u) + gl_WorkGroupID.x) * 7u;
+        uint w0 = lx * 4u;
+        uint outW[4];
+        [[dont_unroll]] for (uint k = 0u; k < 4u; k++) {
+            outW[k] = packWord7(ly, w0 + k);
+        }
+        uOut.data[rowV4 + lx] = uvec4(outW[0], outW[1], outW[2], outW[3]);
     }
 
     uvec4 localStats = uvec4(packedStats.x & 0xFFFFu, packedStats.x >> 16u,
                              packedStats.y & 0xFFFFu, packedStats.y >> 16u);
     uvec4 sgSum = subgroupAdd(localStats);
-    // Zero-LM, zero-barrier direct subgroup leader atomicAdd (removes 2x barrier() Wave64 trap on Adreno 830/840!)
     if (subgroupElect()) {
         if (sgSum.x != 0u) atomicAdd(uCut.sumDy, sgSum.x);
         if (sgSum.y != 0u) atomicAdd(uCut.sumWeber, sgSum.y);

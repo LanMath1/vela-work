@@ -108,6 +108,28 @@ def is_anticheat(args=None, env=None, game_dir=None):
     return False
 
 
+def is_anticheat_overridden(aid, kits=None):
+    """True iff the user explicitly opted into offline anti-cheat override for `aid`."""
+    if not aid:
+        return False
+    try:
+        settings_dir = os.path.dirname(os.path.normpath(kits or KITS))
+        nx_path = os.path.join(settings_dir, "npu_extra", f"{aid}.json")
+        with open(nx_path, encoding="utf-8") as f:
+            st = json.load(f)
+        return bool(isinstance(st, dict) and st.get("anticheat_override") is True)
+    except (OSError, ValueError):
+        return False
+
+
+def anticheat_blocked(args=None, env=None, game_dir=None, kits=None):
+    """True when anti-cheat should block Vela (respects explicit per-game offline override)."""
+    if not is_anticheat(args, env, game_dir=game_dir):
+        return False
+    aid = app_id(env or {}, kits)
+    return not is_anticheat_overridden(aid, kits)
+
+
 def is_vela_active(aid, env, kits=None):
     """True iff Vela is explicitly configured ON for `aid` (active kit, active npu_extra state, or VELA_* env)."""
     if env:
@@ -338,7 +360,7 @@ def plan(args, env, kits=None, run=subprocess.run):
     game, layer, work = kit["game_dir"], kit["layer"], kit["work_dir"]
     if not os.path.isdir(game):
         raise RuntimeError(f"game folder {game} not found")
-    if is_anticheat(args, env, game_dir=game):
+    if anticheat_blocked(args, env, game_dir=game, kits=kits):
         raise RuntimeError("anti-cheat detected: Vela left out of this launch")
     if not os.path.isdir(layer):
         raise RuntimeError("kit folder not found")
@@ -372,6 +394,24 @@ def plan(args, env, kits=None, run=subprocess.run):
     extra = [a for a in extra if a not in args and not (cmd_api and a.lower() in API_DX12)]
     log(f"kit on: {game} ({(len(argv) - 11) // 3} entries), env {sorted(ours)}, args {extra}", appid)
     return [*argv, *args, *extra], out
+
+
+# ---- MetalFX: macOS games through Machlator (metalfx.py) -------------------------------------------------------------
+
+def metalfx_env(appid, kits=None):
+    """The environment of the game's MetalFX kit (<kits>/<appid>/metalfx.json, written by the panel: VK_LAYER_VELA_mtlfx and
+    its FSR 4), or {}: no kit, or the kit is off. Only VELA_* and FSR4_VK_* names are taken."""
+    if not appid:
+        return {}
+    try:
+        with open(os.path.join(kits or KITS, appid, "metalfx.json"), encoding="utf-8") as f:
+            kit = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(kit, dict) or not kit.get("on") or not isinstance(kit.get("env"), dict):
+        return {}
+    return {str(k): str(v) for k, v in kit["env"].items()
+            if re.match(r"^(VELA_[A-Z0-9_]+|FSR4_VK_[A-Z0-9_]+)$", str(k))}
 
 
 # ---- CRASHREP: the game's stderr, kept per run ------------------------------------------------------------------------
@@ -602,7 +642,7 @@ def apply_anti_lag_env(env, appid=None, kits=None, args=None, game_dir=None):
     Never modifies anti-cheat games, never injects when DISABLE_VELA_NPUFG=1, and preserves user overrides."""
     if env.get("DISABLE_VELA_NPUFG") == "1":
         return env
-    if is_anticheat(args, env, game_dir=game_dir):
+    if anticheat_blocked(args, env, game_dir=game_dir, kits=kits):
         return env
     aid = appid or app_id(env, kits)
     enabled = env.get("VELA_ANTI_LAG") == "1"
@@ -635,7 +675,7 @@ def inject_npufg_standby(env, home=None, live_dir=NPUFG_LIVE_DIR, args=None, gam
     Never injects into anti-cheat games or games where Vela is completely OFF (zero footprint)."""
     if env.get("DISABLE_VELA_NPUFG") == "1":
         return env
-    if is_anticheat(args, env, game_dir=game_dir):
+    if anticheat_blocked(args, env, game_dir=game_dir, kits=kits):
         return env
     base = home or env.get("HOME") or os.path.expanduser("~")
     if not base or not any(os.path.isfile(os.path.join(base, m)) for m in NPUFG_MANIFESTS):
@@ -702,7 +742,18 @@ def main(argv=None):
     except Exception:
         pass
     planned = None
-    if not os.environ.get(DONE):
+    # MetalFX (a macOS game through Machlator): its layer's variables; the player's own values win. A Windows kit the game
+    # may still have from a Windows install (OptiScaler, launch.json) is left out: nothing of it applies to a macOS build.
+    mfx = {}
+    try:
+        mfx = metalfx_env(app_id(os.environ, KITS))
+        if mfx:
+            for k, v in mfx.items():
+                os.environ.setdefault(k, v)
+            log(f"MetalFX kit on: {sorted(mfx)}", app_id(os.environ, KITS))
+    except Exception as e:  # never in the way of the game
+        log(f"MetalFX kit left out: {e}", app_id(os.environ))
+    if not os.environ.get(DONE) and not mfx:
         try:
             planned = plan(args, dict(os.environ))
         except Exception as e:  # never in the way of the game: it starts without Vela
@@ -721,7 +772,7 @@ def main(argv=None):
     extra = inject_npufg_standby(base_env, args=args, game_dir=gdir, kits=KITS)
     aid = app_id(extra, kits=KITS)
     extra = apply_anti_lag_env(extra, appid=aid, kits=KITS, args=args, game_dir=gdir)
-    if not is_anticheat(args, extra, game_dir=gdir) and (
+    if not anticheat_blocked(args, extra, game_dir=gdir, kits=KITS) and (
         extra.get("VELA_NPU") == "1"
         or any(k.startswith("OPTI_SGSR3_") for k in extra)
         or is_vela_active(aid, extra, kits=KITS)

@@ -1828,12 +1828,8 @@ public:
             dispatch.cmd_pipeline_barrier2(command_buffer,&dep);
         }
         if (vela_opt_barriers && initialized) {
-            // Single batched barrier: history/recurrent/reprojected + exposure image (only when written) + dl_log + HOST->COMPUTE!
-            VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
-            mb.srcStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
-            mb.srcAccessMask = VK_ACCESS_2_HOST_WRITE_BIT;
-            mb.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-            mb.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT;
+            // Single batched barrier: history/recurrent/reprojected + exposure image (only when written) + dl_log.
+            // Prior HOST_COHERENT writes to frame.descriptors/frame.constants are already made visible by vkQueueSubmit.
             VkImageMemoryBarrier2 ib[5]{}; uint32_t ic = 0;
             auto addI = [&](VkImage im, VkImageLayout ol, VkImageLayout nl, VkAccessFlags2 sa, VkAccessFlags2 da) {
                 auto& b = ib[ic++]; b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
@@ -1859,7 +1855,6 @@ public:
                 dl_log_layout = VK_IMAGE_LAYOUT_GENERAL;
             }
             VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-            dep.memoryBarrierCount = need_any_fill ? 0u : 1u; dep.pMemoryBarriers = need_any_fill ? nullptr : &mb;
             dep.imageMemoryBarrierCount = ic; dep.pImageMemoryBarriers = ib;
             dispatch.cmd_pipeline_barrier2(command_buffer, &dep);
         } else if (use_dl_log_head && dl_log.image) {
@@ -1999,7 +1994,9 @@ public:
                 const uint32_t ui[]{0,1,2}; const VkDeviceSize uo[]{0,0,0};
                 set_descriptor_offsets(command_buffer,VK_PIPELINE_BIND_POINT_COMPUTE,pipeline_layout,0,3,ui,uo);
                 bind_embedded_samplers(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout, 3);
-                const uint32_t u15_use_lm = (main_constants.width * 8u <= u15_game.width * 7u &&
+                static const bool u15_lm_disable = (fv::env_i("VELA_U15_LM", 1) == 0);
+                const uint32_t u15_use_lm = (!u15_lm_disable &&
+                                             main_constants.width * 8u <= u15_game.width * 7u &&
                                              main_constants.height * 8u <= u15_game.height * 7u) ? 1u : 0u;
                 const uint32_t u15_use_rcas = (u15_rcas > 1e-4f) ? 1u : 0u;
                 const VkPipeline u15_pipe = get_u15_v3_pipe(cur_cs, u15_use_lm, u15_use_rcas);

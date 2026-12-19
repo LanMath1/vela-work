@@ -31,6 +31,7 @@ import launchopts  # noqa: E402
 import latency  # noqa: E402
 import learn  # noqa: E402
 import live  # noqa: E402
+import metalfx  # noqa: E402
 import nofg  # noqa: E402
 import npu  # noqa: E402
 import npu_extra  # noqa: E402
@@ -46,9 +47,9 @@ import upscale  # noqa: E402
 ASSETS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
 
 
-def suggest(scan, s3_status, ag_status):
+def suggest(scan, s3_status, ag_status, ac_override=False):
     """Which branch fits the game: "ingame" (its DLSS / FSR / XeSS -> SGSR 3), "anygame" (our layer) or None."""
-    if scan.get("anticheat") or not scan.get("install_dir"):
+    if (scan.get("anticheat") and not ac_override) or not scan.get("install_dir"):
         return None
     if profiles.static_fsr2(scan.get("appid", "")) and s3_status["available"]:
         return "ingame"  # FSR 2 inside the exe: no input library to find, our interceptor takes it
@@ -136,6 +137,12 @@ class Plugin:
             self.npu_extra.ensure_live()
         except (OSError, ValueError) as e:
             decky.logger.error(f"npu_extra: layer manifests: {e}")
+        # MetalFX: FSR 4 for macOS games through Machlator (VK_LAYER_VELA_mtlfx, py_modules/metalfx.py)
+        self.mfx = metalfx.MetalFX(os.path.join(ASSETS, "mtlfx"), home, settings, self.s3.kits_dir, log=decky.logger.info)
+        try:
+            self.mfx.sync_manifest()
+        except (OSError, ValueError) as e:
+            decky.logger.error(f"metalfx: layer manifest: {e}")
         # NOFG (owner 2026-11-15): frame generation is out of Vela (the lp0 layer, anyfsr4.py, moved to _removed). Once, for a game
         # an older build left with the layer: its live file back, the layer manifest moved aside; Steam's launch options back when the
         # panel shows the game (launch_pending -> launch_fix). Its upscaler settings (Vela's kit, the NPU layer) stay.
@@ -306,7 +313,7 @@ class Plugin:
     def _uninstall_sync(self):
         s3 = getattr(self, "s3", None)
         kits = s3.kits_uninstall() if s3 else []
-        gone = [n for n in ("npu", "npu_extra") if getattr(self, n, None) is not None and getattr(self, n).manifest_out()]
+        gone = [n for n in ("npu", "npu_extra", "mfx") if getattr(self, n, None) is not None and getattr(self, n).manifest_out()]
         copy = []
         for appid in list(getattr(getattr(self, "up", None), "cfg", {}).get("sgsr3", [])) if s3 else []:
             try:
@@ -496,7 +503,9 @@ class Plugin:
         else:
             rs_cache.pop(appid, None)
             started = None
-        s3 = self.s3.status(appid, run_since=started)
+        ac_ov = self._ac_override(appid)
+        ac_kw = {"ac_override": True} if ac_ov else {}
+        s3 = self.s3.status(appid, run_since=started, **ac_kw)
         s3["game_cfg"] = self.cfg.status(appid)
         s3["live"] = self.live.get(appid)
         s3["npu"] = self.npu.status(appid)
@@ -512,7 +521,7 @@ class Plugin:
             self.cpu.reconcile(running)
         s3["cpu_boost"] = self.cpu.status(appid)
         scan = s3["scan"]
-        ag = self.ag.status(appid, scan, appid in running)
+        ag = self.ag.status(appid, scan, appid in running, **ac_kw)
         lat = self.lat.status(appid, scan, appid in running)
         # the game folder is the truth (the game may have been reinstalled or verified); keep Gamescope in step
         nx = getattr(self, "npu_extra", None)
@@ -552,9 +561,10 @@ class Plugin:
             home=getattr(self.s3, "home", None), s3_status=s3,
         )
         out = {"appid": appid, "running": appid in running, "scan": scan, "sgsr3": s3, "anygame": ag,
-               "latency": lat, "suggest": suggest(scan, s3, ag), "npu_extra": nx_st,
+               "latency": lat, "suggest": suggest(scan, s3, ag, ac_override=ac_ov), "npu_extra": nx_st,
                "power_state": pwr,
                "launch_warnings": launch_warnings,
+               "metalfx": self._metalfx_state(appid, appid in running, started),
                # PANELWHY: how long this run has been going (None: not running / unknown); the panel's waiting card uses it
                "run_secs": max(0, int(time.time() - started)) if started else None}
         self._cur_running = running
@@ -609,6 +619,25 @@ class Plugin:
             except Exception:
                 out["npu_can_migrate"] = False
         return out
+
+    # ---- MetalFX: macOS games through Machlator (py_modules/metalfx.py) ----
+
+    def _metalfx_state(self, appid, running, started):
+        mfx = getattr(self, "mfx", None)
+        if mfx is None:
+            return None
+        try:
+            return mfx.status(appid, running=running, run_since=started)
+        except Exception:  # never in the way of the panel
+            decky.logger.exception("metalfx: status")
+            return None
+
+    def _metalfx_set(self, appid, mode):
+        running, _ = gameutil.proc_snapshot()
+        return self.mfx.set_mode(appid, mode, running=appid in running, npu=True)
+
+    async def metalfx_set(self, appid, mode):
+        return await self._run(self._metalfx_set, str(appid), str(mode))
 
     # ---- UI settings (language, NPU power mode, global pause: py_modules/ui_settings.py) ----
 
@@ -810,13 +839,21 @@ class Plugin:
 
     # ---- 0.8.13: the model by hand ----
 
+    def _ac_override(self, appid):
+        nx = getattr(self, "npu_extra", None)
+        fn = getattr(nx, "has_anticheat_override", None)
+        return bool(callable(fn) and fn(appid))
+
     def _check(self, appid, scan, s3, ag, launch_options=None):
         # 0.8.13: no any-game layer (ag_assets=False): a game without DLSS / FSR / XeSS is "Not supported"
         # NOFG (owner 2026-11-15): again so -- kind "any" (0.8.22's layer for a game without an upscaler input) is gone with frame
         # generation; Vela replaces a game's own upscaler only
+        ac_ov = self._ac_override(appid)
+        ac_kw = {"ac_override": True} if ac_ov else {}
         v = self.check.check(scan, static=bool(profiles.static_fsr2(appid)),
                              s3_assets=os.path.isfile(os.path.join(ASSETS, "sgsr3", "OptiScaler.dll")),
-                             ag_assets=False, appid=appid, launch_options=launch_options, observed=(s3 or {}).get("api"))
+                             ag_assets=False, appid=appid, launch_options=launch_options, observed=(s3 or {}).get("api"),
+                             **ac_kw)
         if v.get("kind") == "sgsr2":  # DX11FSR: a 0.8.22 verdict of a DirectX 11 game; its models are FSR 4's now
             v = {**v, "kind": "fsr4", "dx11_only": True}
         if s3.get("installed") and v["kind"] not in presets.KINDS and v["reason"] != "anticheat":
@@ -1170,18 +1207,20 @@ class Plugin:
         res = self.s3.disable(appid, launch)
         launch = res["launch_options"]
         mode = self.s3.setup_mode(appid, launch)
+        ac_ov = self._ac_override(appid)
+        ac_kw = {"ac_override": True} if ac_ov else {}
         if mode == "copy":  # the overlay stopped working in the meantime: set up as before
-            r = self.s3.enable(appid, st.get("opts"), launch, res.get("resolution"), mode="copy")
+            r = self.s3.enable(appid, st.get("opts"), launch, res.get("resolution"), mode="copy", **ac_kw)
             return self.npu.enable(appid, r["launch_options"]) if npu_on else r["launch_options"]
         try:
-            r = self.s3.enable(appid, st.get("opts"), self.s3.kit_options(appid), res.get("resolution"), mode=mode)
+            r = self.s3.enable(appid, st.get("opts"), self.s3.kit_options(appid), res.get("resolution"), mode=mode, **ac_kw)
         except Exception as e:
             # V09 (audit 2026-11-09): the copy setup is already gone (s3.disable above). Raising here left the game Off with
             # Vela's copy-mode tokens in Steam's options for ever (the panel writes nothing after an error). The copy setup
             # goes back as it was; when that fails too the answer is the options without Vela's tokens (the truth: Off).
             decky.logger.exception(f"move to the overlay failed for {appid}: {e}")
             try:
-                r = self.s3.enable(appid, st.get("opts"), launch, res.get("resolution"), mode="copy")
+                r = self.s3.enable(appid, st.get("opts"), launch, res.get("resolution"), mode="copy", **ac_kw)
                 return self.npu.enable(appid, r["launch_options"]) if npu_on else r["launch_options"]
             except Exception:
                 decky.logger.exception(f"the copy setup of {appid} could not be put back either: Vela is off for it")
@@ -1205,8 +1244,9 @@ class Plugin:
         kit = self.npu.disable(appid, kit) if npu_on else kit
         res = self.s3.disable(appid, kit)
         launch = self._kit_out(appid, launch_options, res["launch_options"], mode)
+        ac_kw = {"ac_override": True} if self._ac_override(appid) else {}
         try:
-            r = self.s3.enable(appid, st.get("opts"), launch, res.get("resolution"), mode="copy")
+            r = self.s3.enable(appid, st.get("opts"), launch, res.get("resolution"), mode="copy", **ac_kw)
         except Exception as e:
             decky.logger.exception(f"move to the game folder failed for {appid}: {e}")
             return launch
@@ -1252,8 +1292,10 @@ class Plugin:
             # (0.8.16 then wrote its own options over the player's, and Off put back "")
             raise RuntimeError(sgsr3.NOT_READ)
         scan = self.s3.scan(appid, fresh=True)
-        s3 = self.s3.status(appid)
-        ag = self.ag.status(appid, scan, appid in gameutil.running_appids())
+        ac_ov = self._ac_override(appid)
+        ac_kw = {"ac_override": True} if ac_ov else {}
+        s3 = self.s3.status(appid, **ac_kw)
+        ag = self.ag.status(appid, scan, appid in gameutil.running_appids(), **ac_kw)
         model = presets.RETIRED_MODELS.get(model, model)  # 0.8.15: a stale panel's fsr4lite is fsr4; fsr4lite is never written
         has_steam = isinstance(steam_options, str)
         steam_out = steam_options if has_steam else None
@@ -1518,7 +1560,7 @@ class Plugin:
         scan = self.s3.scan(appid)
         enabling_sr = sr is not None and str(sr).strip().lower() != "off"
         enabling_fg = fg is True
-        if (enabling_sr or enabling_fg) and scan.get("anticheat"):
+        if (enabling_sr or enabling_fg) and scan.get("anticheat") and not self._ac_override(appid):
             raise RuntimeError(f"anti-cheat in the game ({', '.join(scan['anticheat'])}), Vela is not enabled")
         s3_st = self.s3.status(appid)
         s3_on = bool(s3_st.get("installed"))
@@ -1605,13 +1647,15 @@ class Plugin:
         if nx is None:
             raise RuntimeError("npu_extra is not initialized")
         scan = self.s3.scan(appid)
-        if scan.get("anticheat"):
+        ac_ov = self._ac_override(appid)
+        ac_kw = {"ac_override": True} if ac_ov else {}
+        if scan.get("anticheat") and not ac_ov:
             raise RuntimeError(f"anti-cheat in the game ({', '.join(scan['anticheat'])}), Vela is not enabled")
         key = str(preset or "").strip().lower()
-        s3 = self.s3.status(appid)
+        s3 = self.s3.status(appid, **ac_kw)
         if getattr(self, "npu", None):
             s3["npu"] = self.npu.status(appid)
-        ag = self.ag.status(appid, scan, appid in gameutil.running_appids())
+        ag = self.ag.status(appid, scan, appid in gameutil.running_appids(), **ac_kw)
         v = self._check(appid, scan, s3, ag, launch_options)
         is_builtin = v["kind"] in presets.KINDS
         m_res = None
@@ -1664,12 +1708,14 @@ class Plugin:
             raise RuntimeError("npu_extra is not initialized")
         key = str(preset or "").strip().lower()
         scan = self.s3.scan(appid)
-        if key not in ("off", "custom") and scan.get("anticheat"):
+        ac_ov = self._ac_override(appid)
+        ac_kw = {"ac_override": True} if ac_ov else {}
+        if key not in ("off", "custom") and scan.get("anticheat") and not ac_ov:
             raise RuntimeError(f"anti-cheat in the game ({', '.join(scan['anticheat'])}), Vela is not enabled")
-        s3 = self.s3.status(appid)
+        s3 = self.s3.status(appid, **ac_kw)
         if getattr(self, "npu", None):
             s3["npu"] = self.npu.status(appid)
-        ag = self.ag.status(appid, scan, appid in gameutil.running_appids())
+        ag = self.ag.status(appid, scan, appid in gameutil.running_appids(), **ac_kw)
         v = self._check(appid, scan, s3, ag, launch_options)
         is_builtin = v["kind"] in presets.KINDS
         m_res = None
@@ -1724,7 +1770,7 @@ class Plugin:
             raise RuntimeError("npu_extra is not initialized")
         key = str(preset or "").strip().lower()
         scan = self.s3.scan(appid)
-        if key not in ("off", "custom") and scan.get("anticheat"):
+        if key not in ("off", "custom") and scan.get("anticheat") and not self._ac_override(appid):
             raise RuntimeError(f"anti-cheat in the game ({', '.join(scan['anticheat'])}), Vela is not enabled")
         new_launch = nx.apply_fg_preset(appid, launch_options, key)
         if isinstance(new_launch, str):
@@ -1792,8 +1838,19 @@ class Plugin:
     async def window_fix(self, appid):
         return await self._run(self._window_fix, str(appid))
 
+    async def set_anticheat_override(self, appid, enabled):
+        def _do():
+            nx = getattr(self, "npu_extra", None)
+            if nx is None:
+                raise RuntimeError("npu_extra is not initialized")
+            val = nx.set_anticheat_override(str(appid), bool(enabled))
+            return {"anticheat_override": val}
+        return await self._run(_do)
+
     def _s3_enable(self, appid, opts, launch_options, resolution, mode=None):
-        if self.ag.status(appid, self.s3.scan(appid)).get("installed"):
+        ac_ov = self._ac_override(appid)
+        ac_kw = {"ac_override": True} if ac_ov else {}
+        if self.ag.status(appid, self.s3.scan(appid), **ac_kw).get("installed"):
             raise RuntimeError("the layer upscale is on for this game: switch it off first")
         # the NPU layer's tokens sit on top of SGSR 3's: off before, on again after, so each restores exactly
         # (0.8.17: Steam's options not read: neither changes them, sgsr3 keeps its record)
@@ -1801,7 +1858,7 @@ class Plugin:
         if npu_on:
             launch_options = self.npu.disable(appid, launch_options)
         res = self.s3.enable(appid, {**(opts or {}), "latency": False, "fps": "off"}, launch_options,
-                             resolution, mode)
+                             resolution, mode, **ac_kw)
         if npu_on:
             res["launch_options"] = self.npu.enable(appid, res["launch_options"])
         self._sync_gamescope(appid, True, False)

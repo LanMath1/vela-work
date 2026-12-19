@@ -117,9 +117,9 @@ class AnyGame:
 
     # -- status
 
-    def status(self, appid, scan, running=False):
+    def status(self, appid, scan, running=False, ac_override=False):
         st = self.read(appid)
-        out = {"available": self.available() and bool(scan.get("install_dir")) and not scan.get("anticheat"),
+        out = {"available": self.available() and bool(scan.get("install_dir")) and (ac_override or not scan.get("anticheat")),
                "layer_found": self.available(), "installed": bool(st and st.get("on")),
                "opts": dict(DEFAULT_OPTS), "log": None, "unity": scan.get("engine") == "Unity",
                "pending_restore": bool(st and not st.get("on") and st.get("unity_saved") is not None)}
@@ -130,7 +130,7 @@ class AnyGame:
 
     # -- on / off
 
-    def enable(self, appid, opts, launch_options, resolution, scan):
+    def enable(self, appid, opts, launch_options, resolution, scan, ac_override=False):
         """Returns the launch options and the resolution override to set (None: leave the override)."""
         clean = dict(DEFAULT_OPTS)
         st = self.read(appid) or {}
@@ -142,7 +142,7 @@ class AnyGame:
             raise ValueError(f"unknown filter {clean['filter']}")
         if clean["mode"] not in MODES:
             raise ValueError(f"unknown mode {clean['mode']}")
-        if scan.get("anticheat"):
+        if scan.get("anticheat") and not ac_override:
             raise RuntimeError(f"anti-cheat in the game ({', '.join(scan['anticheat'])}), the layer is not used")
         if not self.available():
             raise RuntimeError("plugin files assets/layer are missing")

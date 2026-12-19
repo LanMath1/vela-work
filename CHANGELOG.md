@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.32.0 (2026-12-19)
+
+- **Fixed Universal Upscaling freezes and crashes:**
+  - Fixed a startup freeze and crash when using Universal Upscaling on 720p to 1080p games, both with and without Frame Generation turned on.
+- **Faster, cleaner FSR 4 Fast and SDR upscaling:**
+  - Made FSR 4 Fast and standard SDR upscaling lighter and cleaner in motion for better performance and sharpness.
+- **Smoother, faster Frame Generation and fixed Target FPS pacing:**
+  - Improved frame pacing, responsiveness, and smoothness in 2x, 3x, and 4x Frame Generation.
+  - Fixed an issue where using **Target FPS** on a game with in-game VSync turned on could cut real frame rate in half, and added an on-panel tip when in-game VSync is limiting pacing.
+- **New high-resolution Universal Upscaling modes:**
+  - Added **1080p to 1440p** and **900p to 1800p** modes in both Balanced and Quality for sharper image quality on high-resolution handhelds and external displays.
+- **Clearer warnings and OLED / HUD preview fixes:**
+  - Fixed a false "Steam Game Mode set to 60fps" warning in the FrameGen tab on high-refresh displays.
+  - Added flicker protection for **OLED CRT Rolling Scan** so it automatically falls back to standard Frame Generation below 100 Hz or 50 base FPS, with a clear note in the menu.
+  - Fixed **HUD Mask Preview** flashing the entire screen magenta so it only highlights detected HUD and sharp UI edges.
+- **New controls and device support:**
+  - Added an optional per-game **Override Anti-Cheat Block (Offline Only)** switch for offline single-player play with anti-cheat disabled, including a clear warning.
+  - Added experimental NPU support for the **Retroid Pocket Duo**.
+  - Added **MetalFX** upscaling support for supported games.
+- *Includes NPU Package 44 (needed for the new 1440p and 1800p Universal Upscaling modes and experimental Retroid Pocket Duo support; Package 43 continues to work otherwise). Available via the in-panel NPU updater or `install-vela-npu.sh`.*
+
 ## 0.31.0 (2026-12-18)
 
 - **Cleaner, faster Frame Generation (2x and 4x):**

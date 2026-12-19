@@ -1,0 +1,243 @@
+#version 450
+// GameMV 0-ms sparse tile classifier: splits 16x8 full-res warp tiles into
+// cleanList (no HUD, runs lean warp_mlfi_gm0_clean) and hudList (runs full h1 warp_mlfi_hud_ind),
+// and clears stale uOutHudMask pixels on tiles that transitioned from HUD -> clean.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_quad : require
+#extension GL_EXT_control_flow_attributes : enable
+
+layout(local_size_x = 16, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform mediump sampler2D uImg0;
+layout(set = 0, binding = 1) uniform mediump sampler2D uImg1;
+layout(set = 0, binding = 2) uniform sampler2D uFlowTex;
+layout(set = 0, binding = 3) uniform mediump sampler2D uPrevHudMask;
+layout(set = 0, binding = 4, rg8) writeonly uniform image2D uOutHudMask;
+
+layout(set = 0, binding = 5, std430) buffer Gm0TileBuf {
+    uvec4 panPad[16];      //     0..255 (zeroed PanUbo dummy for binding 8)
+    uvec4 indClean;        //   256..271
+    uvec4 indHud;          //   272..287
+    uvec4 indGhost;        //   288..303
+    uvec4 _pad[13];        //   304..511
+    uint tileDirty0[2048]; //   512..8703
+    uint tileDirty1[2048]; //  8704..16895
+    uint cleanList[65536]; // 16896..279039
+    uint hudList[65536];   // 279040..541183
+    uint ghostList[65536]; // 541184..803327
+} uGm0;
+
+layout(push_constant) uniform PC {
+    int hmW;
+    int hmH;
+    int outW;
+    int outH;
+    int flags; // bit0: FORCE_CLEAR_ALL, bit1: CUR_SLOT_1, bit2: IS_MULTI_T
+} pc;
+
+shared uint sSubPacked;
+shared uint sSubGhost;
+shared uint sBaseC;
+shared uint sBaseH;
+shared uint sBaseG;
+
+float max3(vec3 v) {
+    return max(v.r, max(v.g, v.b));
+}
+
+void main() {
+    uint lidx = gl_LocalInvocationIndex;
+    ivec2 lid = ivec2(gl_LocalInvocationID.xy);
+    uvec2 wgXY = gl_WorkGroupID.xy;
+    ivec2 gid = ivec2(wgXY) * ivec2(16, 8) + lid;
+    bool inBounds = (gid.x < pc.outW && gid.y < pc.outH && gid.x < pc.hmW && gid.y < pc.hmH);
+    ivec2 maxHm = ivec2(max(pc.hmW - 1, 0), max(pc.hmH - 1, 0));
+    vec2 fullSz = vec2(max(pc.outW, 1), max(pc.outH, 1));
+
+    if (lidx == 0u && wgXY.x == 0u && wgXY.y == 0u) {
+        uGm0.indClean.y = 1u;
+        uGm0.indClean.z = 1u;
+        uGm0.indHud.y = 1u;
+        uGm0.indHud.z = 1u;
+        uGm0.indGhost.y = 1u;
+        uGm0.indGhost.z = 1u;
+    }
+
+    vec2 uv = (2.0 * vec2(gid) + 1.0) / fullSz;
+    mediump vec3 c0 = vec3(0.0);
+    mediump vec3 c1 = vec3(0.0);
+    if (inBounds) {
+        c0 = textureLod(uImg0, uv, 0.0).rgb;
+        c1 = textureLod(uImg1, uv, 0.0).rgb;
+    }
+
+    // Quad-lane packed uint finite differences (uniform across 2x2 quad, zero LDS, zero border loads, zero barrier!)
+    uint p0 = packUnorm4x8(vec4(c0, 0.0));
+    uint p1 = packUnorm4x8(vec4(c1, 0.0));
+    uint p0H = subgroupQuadSwapHorizontal(p0);
+    uint p0V = subgroupQuadSwapVertical(p0);
+    uint p1H = subgroupQuadSwapHorizontal(p1);
+    uint p1V = subgroupQuadSwapVertical(p1);
+
+    mediump vec2 hmSelf = texelFetch(uPrevHudMask, clamp(gid, ivec2(0), maxHm), 0).rg;
+
+    uint subIdx = (uint(lid.y >> 2) << 1u) | uint(lid.x >> 3);
+    bool isMultiT = (pc.flags & 4) != 0;
+    uint wVote = 0u;
+    uint gBit = 0u;
+    if (inBounds) {
+        float d2 = max3(abs(vec3(c1 - c0)));
+        bool hmPin = (hmSelf.r > 0.05) || (hmSelf.g > 0.28);
+        if (hmPin) {
+            wVote = 4u;
+        } else {
+            vec3 gx0 = vec3(unpackUnorm4x8(p0H).rgb - c0);
+            vec3 gy0 = vec3(unpackUnorm4x8(p0V).rgb - c0);
+            vec3 gx1 = vec3(unpackUnorm4x8(p1H).rgb - c1);
+            vec3 gy1 = vec3(unpackUnorm4x8(p1V).rgb - c1);
+            vec3 gcx = mix(vec3(0.0), min(abs(gx0), abs(gx1)), greaterThan(gx0 * gx1, vec3(0.0)));
+            vec3 gcy = mix(vec3(0.0), min(abs(gy0), abs(gy1)), greaterThan(gy0 * gy1, vec3(0.0)));
+            float gcom = max(max3(gcx), max3(gcy));
+            bool isStrong = (d2 < 0.022) && (gcom > 0.12);
+            bool isWeak = !isStrong && (d2 < 0.036) && (gcom > 0.075);
+            bool edgeCand = (isStrong || isWeak);
+            bool evenPx = (((lid.x + lid.y) & 1) == 0);
+            if (edgeCand || evenPx) {
+                vec4 fl = textureLod(uFlowTex, uv, 0.0);
+                vec2 v = fl.zw - fl.xy;
+                float v2 = dot(v, v);
+                if (edgeCand && v2 > 1.2e-6) {
+                    wVote = isStrong ? 2u : 1u;
+                } else if (evenPx && v2 > 2.0e-6) {
+                    vec2 h0 = textureLod(uPrevHudMask, clamp(uv + fl.xy, vec2(0.0), vec2(1.0)), 0.0).rg;
+                    vec2 h1 = textureLod(uPrevHudMask, clamp(uv + fl.zw, vec2(0.0), vec2(1.0)), 0.0).rg;
+                    float jMax = max(max(h0.x, h0.y * 0.2), max(h1.x, h1.y * 0.2));
+                    if (isMultiT && v2 > 1.0e-5) {
+                        vec2 h2 = textureLod(uPrevHudMask, clamp(uv - 0.75 * v, vec2(0.0), vec2(1.0)), 0.0).rg;
+                        vec2 h3 = textureLod(uPrevHudMask, clamp(uv + 0.75 * v, vec2(0.0), vec2(1.0)), 0.0).rg;
+                        jMax = max(jMax, max(max(h2.x, h2.y * 0.2), max(h3.x, h3.y * 0.2)));
+                    }
+                    if (jMax > 0.05) {
+                        gBit = 1u << subIdx;
+                    }
+                }
+            }
+        }
+    }
+
+    uint tot = subgroupAdd(wVote << (subIdx * 8u));
+    uint gMask = subgroupOr(gBit);
+    if (gl_NumSubgroups > 1u) {
+        if (lidx == 0u) {
+            sSubPacked = 0u;
+            sSubGhost = 0u;
+        }
+        barrier();
+        if (subgroupElect()) {
+            if (tot != 0u) atomicAdd(sSubPacked, tot);
+            if (gMask != 0u) atomicOr(sSubGhost, gMask);
+        }
+        barrier();
+        tot = sSubPacked;
+        gMask = sSubGhost;
+    }
+    uint subHud = (((tot & 0xFFu) >= 3u) ? 1u : 0u)
+                | ((((tot >> 8u) & 0xFFu) >= 3u) ? 2u : 0u)
+                | ((((tot >> 16u) & 0xFFu) >= 3u) ? 4u : 0u)
+                | (((tot >> 24u) >= 3u) ? 8u : 0u);
+    uint fullTilesX = uint((pc.outW + 15) >> 4);
+    uint fullTilesY = uint((pc.outH + 7) >> 3);
+    uint tx0 = wgXY.x << 1u;
+    uint ty0 = wgXY.y << 1u;
+    bool forceClearAll = (pc.flags & 1) != 0;
+    bool curSlot1 = (pc.flags & 2) != 0;
+
+    if (inBounds && ((subHud >> subIdx) & 1u) == 0u) {
+        uint tx = tx0 + (subIdx & 1u);
+        uint ty = ty0 + (subIdx >> 1u);
+        if (tx < fullTilesX && ty < fullTilesY) {
+            uint tIdx = ty * fullTilesX + tx;
+            if (tIdx < 65536u) {
+                uint w = tIdx >> 5u;
+                uint b = tIdx & 31u;
+                bool wasDirty = forceClearAll || ((((uGm0.tileDirty0[w] | uGm0.tileDirty1[w]) >> b) & 1u) != 0u);
+                if (wasDirty) {
+                    imageStore(uOutHudMask, gid, vec4(0.0));
+                }
+            }
+        }
+    }
+    // Read dirty status before lidx < 4u mutates tileDirtyCur.
+    bool mySubDirty = false;
+    if (lidx < 4u) {
+        uint tx = tx0 + (lidx & 1u);
+        uint ty = ty0 + (lidx >> 1u);
+        if (tx < fullTilesX && ty < fullTilesY) {
+            uint tIdx = ty * fullTilesX + tx;
+            if (tIdx < 65536u) {
+                uint w = tIdx >> 5u;
+                uint b = tIdx & 31u;
+                uint curWord = curSlot1 ? uGm0.tileDirty1[w] : uGm0.tileDirty0[w];
+                mySubDirty = (((curWord >> b) & 1u) != 0u);
+            }
+        }
+    }
+    barrier();
+
+    uint validMask = ((tx0 < fullTilesX && ty0 < fullTilesY) ? 1u : 0u)
+                   | ((tx0 + 1u < fullTilesX && ty0 < fullTilesY) ? 2u : 0u)
+                   | ((tx0 < fullTilesX && ty0 + 1u < fullTilesY) ? 4u : 0u)
+                   | ((tx0 + 1u < fullTilesX && ty0 + 1u < fullTilesY) ? 8u : 0u);
+    uint hudBits = subHud & validMask;
+    uint ghostBits = (gMask & validMask) & ~hudBits;
+    uint cleanBits = validMask & ~hudBits & ~ghostBits;
+    if (lidx == 0u) {
+        uint nH = uint(bitCount(hudBits));
+        uint nG = uint(bitCount(ghostBits));
+        uint nC = uint(bitCount(cleanBits));
+        sBaseH = (nH > 0u) ? atomicAdd(uGm0.indHud.x, nH) : 0u;
+        sBaseG = (nG > 0u) ? atomicAdd(uGm0.indGhost.x, nG) : 0u;
+        sBaseC = (nC > 0u) ? atomicAdd(uGm0.indClean.x, nC) : 0u;
+    }
+    barrier();
+    uint baseH = sBaseH;
+    uint baseG = sBaseG;
+    uint baseC = sBaseC;
+
+    if (lidx < 4u) {
+        uint bitL = 1u << lidx;
+        if ((validMask & bitL) != 0u) {
+            uint tx = tx0 + (lidx & 1u);
+            uint ty = ty0 + (lidx >> 1u);
+            uint tIdx = ty * fullTilesX + tx;
+            if (tIdx < 65536u) {
+                uint w = tIdx >> 5u;
+                uint b = tIdx & 31u;
+                uint prefixMask = bitL - 1u;
+                if ((hudBits & bitL) != 0u) {
+                    if (!mySubDirty) {
+                        if (curSlot1) atomicOr(uGm0.tileDirty1[w], 1u << b);
+                        else          atomicOr(uGm0.tileDirty0[w], 1u << b);
+                    }
+                    uint dst = baseH + uint(bitCount(hudBits & prefixMask));
+                    if (dst < 65536u) uGm0.hudList[dst] = tIdx;
+                } else {
+                    if (mySubDirty) {
+                        if (curSlot1) atomicAnd(uGm0.tileDirty1[w], ~(1u << b));
+                        else          atomicAnd(uGm0.tileDirty0[w], ~(1u << b));
+                    }
+                    if ((ghostBits & bitL) != 0u) {
+                        uint dst = baseG + uint(bitCount(ghostBits & prefixMask));
+                        if (dst < 65536u) uGm0.ghostList[dst] = tIdx;
+                    } else {
+                        uint dst = baseC + uint(bitCount(cleanBits & prefixMask));
+                        if (dst < 65536u) uGm0.cleanList[dst] = tIdx;
+                    }
+                }
+            }
+        }
+    }
+}

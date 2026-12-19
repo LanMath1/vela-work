@@ -49,6 +49,7 @@ layout(set = 0, binding = 18, std430) buffer CutBuf {
     uint sumWeber;
     uint brokenCnt;
 } uCut;
+layout(std430, set = 0, binding = 19) buffer KvFwd { uint64_t kvFwd[]; };
 
 layout(push_constant) uniform Pc {
     ivec2 sz;
@@ -60,7 +61,7 @@ layout(push_constant) uniform Pc {
     float scalex;
     float scaley;
     int flip;
-    int pad;      // bit0: write splCpu, bit1: fused S3 bridge (+ zero uCut in mode 9), bit2: isHdrFloat, bit3: clear kv1/kv2 in mode 13, bits16..31: u16 tFrac (0 -> 0.5)
+    int pad;      // bit0: write splCpu, bit1: fused S3 bridge (+ zero uCut in mode 9/93), bit2: isHdrFloat, bit3: clear kv1/kv2 in mode 13, bit4: isPq, bit5: gm0Ms (skip uS3In + 1-in-16 WG uCut subsample), bit6: skip kv1/kv2 clear in mode 9 (warm frame), bit8: clear kvFwd in mode 13, bits16..31: u16 tFrac (0 -> 0.5)
     ivec2 mvsz;   // active MV extent (displayW x displayH when VELA_FG_F_DISPLAY_RES_MV, else rsz)
 } pc;
 
@@ -200,6 +201,79 @@ void dilate(int m, ivec2 q) {
     ddC[i] = best;
 }
 
+void dilate0Ret(ivec2 q, out uint outMvPack, out float outBestDep) {
+    ivec2 rp = clamp(ivec2((vec2(q) + 0.5) * vec2(pc.rsz) / vec2(pc.sz)), ivec2(0), pc.rsz - 1);
+    if (pc.flip != 0) rp.y = pc.rsz.y - 1 - rp.y;
+    int i = idx(q);
+    if (pc.hasDepth == 0) {
+        bool ok = true;
+        vec2 mv = sanitizeMv(mvUvAtRaw(rp), ok);
+        outMvPack = ok ? packHalf2x16(mv) : NOMV;
+        outBestDep = 0.5;
+        dmv[i] = outMvPack;
+        ddC[i] = outBestDep;
+        return;
+    }
+    vec2 texDepSz = vec2(textureSize(texDepC, 0));
+    vec2 invDep = 1.0 / texDepSz;
+    vec2 maxUv = (vec2(pc.rsz) - vec2(0.5)) * invDep;
+    vec2 p0 = min((vec2(rp) + vec2(0.01, 0.01)) * invDep, maxUv);
+    vec2 p1 = min((vec2(rp) + vec2(1.01, 0.01)) * invDep, maxUv);
+    vec2 p2 = min((vec2(rp) + vec2(0.01, 1.01)) * invDep, maxUv);
+    vec2 p3 = min((vec2(rp) + vec2(1.01, 1.01)) * invDep, maxUv);
+    vec4 g00 = textureGather(texDepC, p0, 0);
+    vec4 g10 = textureGather(texDepC, p1, 0);
+    vec4 g01 = textureGather(texDepC, p2, 0);
+    vec4 g11 = textureGather(texDepC, p3, 0);
+    float best = g00.y;
+    ivec2 bestOff = ivec2(0, 0);
+    bool rev = (pc.rev != 0);
+    #define CHECK_TAP_R(val, ox, oy) \
+        if (rev ? ((val) > best) : ((val) < best)) { best = (val); bestOff = ivec2((ox), (oy)); }
+    CHECK_TAP_R(g00.w, -1, -1)
+    CHECK_TAP_R(g00.z,  0, -1)
+    CHECK_TAP_R(g10.z,  1, -1)
+    CHECK_TAP_R(g00.x, -1,  0)
+    CHECK_TAP_R(g10.y,  1,  0)
+    CHECK_TAP_R(g01.x, -1,  1)
+    CHECK_TAP_R(g01.y,  0,  1)
+    CHECK_TAP_R(g11.y,  1,  1)
+    #undef CHECK_TAP_R
+    bool dmvOk = true;
+    vec2 mvRaw = sanitizeMv(mvUvAtRaw(rp + bestOff), dmvOk);
+    outMvPack = dmvOk ? packHalf2x16(mvRaw) : NOMV;
+    outBestDep = best;
+    dmv[i] = outMvPack;
+    ddC[i] = best;
+}
+
+void splatKvFwd(ivec2 q, uint fPack, float depVal) {
+    if (fPack == NOMV) return;
+    vec2 mvd = unpackHalf2x16(fPack);
+    bool finOk = true;
+    mvd = sanitizeMv(mvd, finOk);
+    if (!finOk) return;
+    uint k = keyBits(depVal);
+    uint v = packHalf2x16(mvd);
+    if (v == NOMV) return;
+    uint64_t kv = (uint64_t(k) << 32) | uint64_t(v);
+    vec2 dstPos = vec2(q) + mvd * vec2(pc.sz);
+    ivec2 t0 = ivec2(floor(dstPos));
+    vec2 fr = dstPos - vec2(t0);
+    int nx = (fr.x > 0.28) ? 1 : 0;
+    int ny = (fr.y > 0.28) ? 1 : 0;
+    if (fr.x > 0.72) { t0.x += 1; nx = 0; }
+    if (fr.y > 0.72) { t0.y += 1; ny = 0; }
+    for (int oy = 0; oy <= ny; oy++) {
+        for (int ox = 0; ox <= nx; ox++) {
+            ivec2 t = t0 + ivec2(ox, oy);
+            if (t.x < 0 || t.y < 0 || t.x >= pc.sz.x || t.y >= pc.sz.y) continue;
+            int j = idx(t);
+            if (kv > kvFwd[j]) atomicMax(kvFwd[j], kv);
+        }
+    }
+}
+
 void splat64(ivec2 q, int field, int keysrc, float amount, bool second, bool isMode3) {
     int i = idx(q);
     bool useB = (field != 0 && (pc.which & 1) != 0);
@@ -250,23 +324,34 @@ void splat64(ivec2 q, int field, int keysrc, float amount, bool second, bool isM
 void main() {
     ivec2 q = ivec2(gl_GlobalInvocationID.xy);
     bool inBounds = (q.x < pc.sz.x && q.y < pc.sz.y);
-    int activeMode = (SPEC_MODE != 0u) ? int(SPEC_MODE) : pc.mode;
+    bool specNoCut = (SPEC_MODE == 130u);
+    bool specGm0 = (SPEC_MODE == 131u);
+    int activeMode = (SPEC_MODE != 0u) ? ((specNoCut || specGm0) ? 13 : int(SPEC_MODE)) : pc.mode;
 
     if (activeMode == 13) {
-        bool fuseBridge = ((pc.pad & 2) != 0);
+        bool fuseBridge = specNoCut ? false : (specGm0 ? true : ((pc.pad & 2) != 0));
+        bool gm0Ms = specNoCut ? false : (specGm0 ? true : ((pc.pad & 32) != 0));
+        // Wave 3.3: whole-WG 1-in-16 subsampling (WG.x & 3 == 0 && WG.y & 3 == 0) for gm0Ms uCut stats.
+        bool doCut = fuseBridge && (!gm0Ms || (((gl_WorkGroupID.x & 3u) == 0u) && ((gl_WorkGroupID.y & 3u) == 0u)));
         uvec4 localStats = uvec4(0u);
-        if (!fuseBridge && !inBounds) {
+        if (!doCut && !inBounds) {
             return;
         }
 
         if (inBounds) {
             int i = idx(q);
+            int pixCnt = pc.sz.x * pc.sz.y;
+            int sliceIdx = (pc.which >> 1) & 3;
+            int kvIdx = sliceIdx * pixCnt + i;
             uint tBits = uint(pc.pad) >> 16u;
             float tSplat = (tBits > 0u) ? clamp(float(tBits) * (1.0 / 65535.0), 0.01, 0.99) : 0.5;
-            uint64_t p0 = kv1[i], p1 = kv2[i];
+            uint64_t p0 = kv1[kvIdx], p1 = kv2[kvIdx];
             if ((pc.pad & 8) != 0) {
-                kv1[i] = uint64_t(0);
-                kv2[i] = uint64_t(0);
+                kv1[kvIdx] = uint64_t(0);
+                kv2[kvIdx] = uint64_t(0);
+            }
+            if ((pc.pad & 256) != 0) {
+                kvFwd[i] = uint64_t(0);
             }
             uint k0 = uint(p0 >> 32), m0 = uint(p0 & uint64_t(0xFFFFFFFFu));
             uint k1 = uint(p1 >> 32), m1 = uint(p1 & uint64_t(0xFFFFFFFFu));
@@ -361,7 +446,7 @@ void main() {
             imageStore(uGameMvTex,  q, vec4(s0, s1));
             imageStore(uGameValTex, q, vec4(conf0, conf1, 0.0, 0.0));
 
-            if (fuseBridge) {
+            if (doCut) {
                 bool isHdr = ((pc.pad & 4) != 0);
                 bool isPq  = ((pc.pad & 16) != 0);
                 vec2 invS3 = 1.0 / vec2(pc.sz);
@@ -403,23 +488,25 @@ void main() {
                     isBroken ? 1u : 0u
                 );
 
-                uint base4 = uint(i) * 3u;
-                uS3In.data[base4 + 0u] = uvec4(
-                    packHalf2x16(vec2(gw0.r, gw0.g)),
-                    packHalf2x16(vec2(gw0.b, gw1.r)),
-                    packHalf2x16(vec2(gw1.g, gw1.b)),
-                    packHalf2x16(vec2(ml0.r, ml0.g)));
-                uS3In.data[base4 + 1u] = uvec4(
-                    packHalf2x16(vec2(ml0.b, ml1.r)),
-                    packHalf2x16(vec2(ml1.g, ml1.b)),
-                    packHalf2x16(vec2(v0,    v1)),
-                    packHalf2x16(vec2(c0.r,  c0.g)));
-                uS3In.data[base4 + 2u] = uvec4(
-                    packHalf2x16(vec2(c0.b,  c1.r)),
-                    packHalf2x16(vec2(c1.g,  c1.b)),
-                    packHalf2x16(vec2(dy01,  abs(ygw0 - ygw1))),
-                    packHalf2x16(vec2(abs(ygw0 - yml0), warpErr)));
-            } else if ((pc.pad & 1) != 0) {
+                if (!gm0Ms) {
+                    uint base4 = uint(i) * 3u;
+                    uS3In.data[base4 + 0u] = uvec4(
+                        packHalf2x16(vec2(gw0.r, gw0.g)),
+                        packHalf2x16(vec2(gw0.b, gw1.r)),
+                        packHalf2x16(vec2(gw1.g, gw1.b)),
+                        packHalf2x16(vec2(ml0.r, ml0.g)));
+                    uS3In.data[base4 + 1u] = uvec4(
+                        packHalf2x16(vec2(ml0.b, ml1.r)),
+                        packHalf2x16(vec2(ml1.g, ml1.b)),
+                        packHalf2x16(vec2(v0,    v1)),
+                        packHalf2x16(vec2(c0.r,  c0.g)));
+                    uS3In.data[base4 + 2u] = uvec4(
+                        packHalf2x16(vec2(c0.b,  c1.r)),
+                        packHalf2x16(vec2(c1.g,  c1.b)),
+                        packHalf2x16(vec2(dy01,  abs(ygw0 - ygw1))),
+                        packHalf2x16(vec2(abs(ygw0 - yml0), warpErr)));
+                }
+            } else if (!specNoCut && !specGm0 && !fuseBridge && (pc.pad & 1) != 0) {
                 splCpu[i] = uvec4(
                     ok0 ? packHalf2x16(-mv0) : NOMV,
                     ok1 ? packHalf2x16(-mv1) : NOMV,
@@ -428,7 +515,7 @@ void main() {
             }
         }
 
-        if (fuseBridge) {
+        if (doCut) {
             // 16x8 WG: zero-LM, zero-barrier direct subgroup leader atomicAdd (1 subgroup on a740, 2 on a830!)
             uvec4 sgSum = subgroupAdd(localStats);
             if (subgroupElect()) {
@@ -444,7 +531,50 @@ void main() {
     if (!inBounds) return;
     int i = idx(q);
 
-    if (activeMode == 9) {
+    if (activeMode == 93) {
+        if ((pc.pad & 2) != 0 && i == 0) {
+            uCut.sumDy = 0u;
+            uCut.sumWarpErr = 0u;
+            uCut.sumWeber = 0u;
+            uCut.brokenCnt = 0u;
+        }
+        if (pc.which != 0) ddP[i] = ddC[i];
+        else dilate(1, q);
+        uint mvPack = NOMV;
+        float bestDep = 0.0;
+        dilate0Ret(q, mvPack, bestDep);
+        splatKvFwd(q, mvPack, bestDep);
+    } else if (activeMode == 60) {
+        uint64_t pack = kvFwd[i];
+        uint k = uint(pack >> 32);
+        uint m = uint(pack & uint64_t(0xFFFFFFFFu));
+        bool ok = (k >= 1u && m != NOMV);
+        if (ok) {
+            fB[i] = m ^ 0x80008000u;
+            vB[i] = 1u;
+        } else {
+            float far = (pc.rev != 0) ? -1e30 : 1e30;
+            float bd = -far; uint bf = 0u; bool got = false;
+            for (int dy = -1; dy <= 1; dy++) {
+                for (int dx = -1; dx <= 1; dx++) {
+                    if (dx == 0 && dy == 0) continue;
+                    ivec2 n = q + ivec2(dx, dy) * 8;
+                    if (n.x < 0 || n.y < 0 || n.x >= pc.sz.x || n.y >= pc.sz.y) continue;
+                    int j = idx(n);
+                    uint64_t pj = kvFwd[j];
+                    uint kj = uint(pj >> 32);
+                    uint mj = uint(pj & uint64_t(0xFFFFFFFFu));
+                    if (kj < 1u || mj == NOMV) continue;
+                    float dd = ddP[j];
+                    bool better = (pc.rev != 0) ? (dd < bd) : (dd > bd);
+                    if (!got || better) { bd = dd; bf = mj ^ 0x80008000u; }
+                    got = true;
+                }
+            }
+            fB[i] = got ? bf : 0u;
+            vB[i] = got ? 3u : 0u;
+        }
+    } else if (activeMode == 9) {
         if ((pc.pad & 2) != 0 && i == 0) {
             uCut.sumDy = 0u;
             uCut.sumWarpErr = 0u;
@@ -454,8 +584,10 @@ void main() {
         if (pc.which != 0) ddP[i] = ddC[i];
         else dilate(1, q);
         dilate(0, q);
-        kv1[i] = uint64_t(0);
-        kv2[i] = uint64_t(0);
+        if ((pc.pad & 64) == 0) {
+            kv1[i] = uint64_t(0);
+            kv2[i] = uint64_t(0);
+        }
     } else if (activeMode == 3) {
         splat64(q, 0, 0, 1.0, false, true);
     } else if (activeMode == 10) {

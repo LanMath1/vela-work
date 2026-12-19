@@ -416,9 +416,13 @@ def _refresh_gamescope_limits_sync():
     fps, refresh = 0, 0
     cur_disp = os.environ.get("DISPLAY")
     displays = []
-    for d in (cur_disp, ":1", ":0"):
+    # Probe game Xwayland (:1) before Decky's Steam UI display (:0). If :1 responds cleanly,
+    # trust its GAMESCOPE_FPS_LIMIT (missing = 0 / uncapped) and never import :0's stale limit.
+    for d in (":1", cur_disp, ":0"):
         if d and d not in displays:
             displays.append(d)
+    got_fps = False
+    got_refresh = False
     for disp in displays:
         try:
             env = {**os.environ, "DISPLAY": disp}
@@ -437,9 +441,22 @@ def _refresh_gamescope_limits_sync():
                     m = re.search(r"=\s*(\d+)", line)
                     if m:
                         found_refresh = int(m.group(1))
-            if found_fps is not None or found_refresh is not None:
+            if disp == ":1":
                 fps = found_fps or 0
-                refresh = found_refresh or 0
+                got_fps = True
+                if found_refresh is not None:
+                    refresh = found_refresh
+                    got_refresh = True
+                if got_fps and got_refresh:
+                    break
+                continue
+            if not got_fps and (found_fps is not None or found_refresh is not None):
+                fps = found_fps or 0
+                got_fps = True
+            if not got_refresh and found_refresh is not None:
+                refresh = found_refresh
+                got_refresh = True
+            if got_fps and got_refresh:
                 break
         except (OSError, subprocess.SubprocessError):
             continue
@@ -1183,6 +1200,31 @@ class NpuExtra:
         except (OSError, ValueError):
             return None
 
+    def has_anticheat_override(self, appid):
+        st = self.read(str(appid))
+        return bool(isinstance(st, dict) and st.get("anticheat_override") is True)
+
+    def set_anticheat_override(self, appid, enabled):
+        appid = str(appid)
+        flag = bool(enabled)
+        st = self.read(appid)
+        if not isinstance(st, dict):
+            st = {}
+        has_active = bool(st.get("tokens") or st.get("fg") or str(st.get("sr") or "off").lower() != "off")
+        if flag:
+            st["anticheat_override"] = True
+            self._write(appid, st)
+        elif has_active:
+            st.pop("anticheat_override", None)
+            self._write(appid, st)
+        else:
+            try:
+                os.remove(self._state_path(appid))
+            except OSError:
+                pass
+        self.log(f"npu_extra: {appid} anticheat_override={int(flag)}")
+        return flag
+
     def _write(self, appid, st):
         os.makedirs(self.dir, exist_ok=True)
         tmp = self._state_path(appid) + ".tmp"
@@ -1324,12 +1366,24 @@ class NpuExtra:
         return launchopts.empty_record()
 
     @staticmethod
+    def _strip_managed_env(launch_options, drop):
+        if not drop:
+            return launch_options
+        cleaned = launchopts.remove(launch_options, {"env": drop, "args": [], "cmd": False})
+        if cleaned.strip() == launchopts.CMD:
+            return ""
+        return cleaned
+
+    @staticmethod
     def clean_orphaned_sr(launch_options):
         """Strip orphaned VELA_NPUSR* (+ accompanying WSI bypass) tokens left in Steam launch options after state removal (VELA-2WACV2)."""
         if not isinstance(launch_options, str) or "VELA_NPUSR" not in launch_options:
             return launch_options
         before = _before_cmd_words(launch_options)
-        has_npusr = any((launchopts.env_name(tok) or "").startswith("VELA_NPUSR") for tok in before)
+        has_npusr = any(
+            (n == "VELA_NPUSR" or n.startswith("VELA_NPUSR_"))
+            for n in (launchopts.env_name(tok) or "" for tok in before)
+        )
         if not has_npusr:
             return launch_options
         drop = []
@@ -1338,12 +1392,25 @@ class NpuExtra:
             if name and (name == "VELA_NPUSR" or name.startswith("VELA_NPUSR_")
                          or tok in ("ENABLE_GAMESCOPE_WSI=1", "GAMESCOPE_WSI_FORCE_BYPASS=1")):
                 drop.append(tok)
-        if not drop:
+        return NpuExtra._strip_managed_env(launch_options, drop)
+
+    @staticmethod
+    def clean_orphaned_fg(launch_options):
+        """Strip orphaned VELA_NPUFG* / VELA_FG_* / VELA_ANTI_LAG tokens left in Steam launch options after state drift or removal."""
+        if not isinstance(launch_options, str):
             return launch_options
-        cleaned = launchopts.remove(launch_options, {"env": drop, "args": [], "cmd": False})
-        if cleaned.strip() == launchopts.CMD:
-            return ""
-        return cleaned
+        if "VELA_FG" not in launch_options and "VELA_NPUFG" not in launch_options and "VELA_ANTI_LAG" not in launch_options:
+            return launch_options
+        drop = []
+        for tok in _before_cmd_words(launch_options):
+            name = launchopts.env_name(tok)
+            if name and (
+                name == "VELA_NPUFG" or name.startswith("VELA_NPUFG_")
+                or name == "VELA_FG" or name.startswith("VELA_FG_")
+                or name == "VELA_ANTI_LAG"
+            ):
+                drop.append(tok)
+        return NpuExtra._strip_managed_env(launch_options, drop)
 
     def apply(self, appid, launch_options, sr=None, fg=None, fg_mult=None, fg_cap=None,
               sr_res=None, sr_temporal=None, sr_sharp=None, fg_quality=None,
@@ -1545,27 +1612,39 @@ class NpuExtra:
         had = bool(st.get("tokens"))
         if not tokens:
             if not had:
-                return self.clean_orphaned_sr(launch_options) if new_sr == "off" else launch_options
+                return self.clean_orphaned_fg(self.clean_orphaned_sr(launch_options))
             if launch_options is None or launch_options == st.get("launch_set"):
                 restored = st.get("launch_prev") or ""
             else:
                 restored = launchopts.remove(launch_options, self.record(st))
-            restored = self.clean_orphaned_sr(restored)
-            try:
-                os.remove(self._state_path(appid))
-            except OSError:
-                pass
+            restored = self.clean_orphaned_fg(self.clean_orphaned_sr(restored))
+            if st.get("anticheat_override") is True:
+                self._write(appid, {"anticheat_override": True})
+            else:
+                try:
+                    os.remove(self._state_path(appid))
+                except OSError:
+                    pass
             self.sync_manifests()
             self.log(f"npu_extra: {appid} off, launch: {restored}")
             return restored
 
+        prev_ac_ov = bool(st.get("anticheat_override") is True)
         if had:
+            prev_rec = self.record(st)
+            base = launchopts.remove(launch_options or "", prev_rec)
+            base = self.clean_orphaned_fg(self.clean_orphaned_sr(base))
             if launch_options is not None:
-                st["launch_prev"] = launchopts.remove(launch_options, self.record(st))
-            new, rec = launchopts.replace(launch_options or "", self.record(st), tokens)
+                st["launch_prev"] = base
+            new, rec = launchopts.add(base, tokens)
+            if prev_rec.get("cmd") and not rec["cmd"] and launchopts.CMD in launchopts.words(base):
+                rec["cmd"] = True
         else:
-            st = {"launch_prev": launch_options, "installed_at": time.time()}
-            new, rec = launchopts.add(launch_options or "", tokens)
+            base = self.clean_orphaned_fg(self.clean_orphaned_sr(launch_options)) if isinstance(launch_options, str) else launch_options
+            st = {"launch_prev": base, "installed_at": time.time()}
+            if prev_ac_ov:
+                st["anticheat_override"] = True
+            new, rec = launchopts.add(base or "", tokens)
 
         st.update({
             "sr": new_sr,
@@ -1826,9 +1905,9 @@ class NpuExtra:
             base_fps = float(fg_tel.get("baseFps") or 0.0) if tel_active else 0.0
             exceeding_atom = tel_active and (shown_fps > gs_fps + 3.0 or base_fps > (gs_fps / max(2, mult_num)) + 3.0)
             pinned_to_cap = tel_active and ((gs_fps - 4.0) <= shown_fps <= (gs_fps + 3.0)) and (base_fps >= (gs_fps / eff_mult_div) - 3.0)
-            # When FrameGen telemetry is active on a >gs_fps Hz display (e.g. 120 Hz panel with stale GAMESCOPE_FPS_LIMIT=60),
+            # When display is at >gs_fps Hz (e.g. 120 Hz panel with stale GAMESCOPE_FPS_LIMIT=60),
             # suppress the cap warning unless live telemetry confirms output is actively pinned near gs_fps.
-            stale_high_hz = bool(tel_active and gs_refresh > gs_fps and not pinned_to_cap)
+            stale_high_hz = bool(gs_refresh > gs_fps and not pinned_to_cap)
             over_cap = (fg_cap > 0 and fg_cap * mult_num > gs_fps + 5)
             over_tfps = (fg_target_fps > 0 and fg_target_fps > gs_fps + 5)
             low_gs = (mult_num >= 3 and gs_fps <= 60)
@@ -1911,4 +1990,5 @@ class NpuExtra:
             "conflicts": conflicts,
             "sr_telemetry": sr_tel,
             "fg_telemetry": fg_tel,
+            "anticheat_override": bool(st.get("anticheat_override", False)),
         }

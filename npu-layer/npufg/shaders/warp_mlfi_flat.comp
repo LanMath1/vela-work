@@ -1,0 +1,59 @@
+#version 450
+// Stage 4.3A: Minimal 0-LDS 3-Tier RIFE Flat-Tile Warp (exact mix(ml0, ml1, t) on proven flat low-SAD uniform-flow tiles).
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+layout(local_size_x = 16, local_size_y = 8) in;
+
+layout(constant_id = 0) const uint SPEC_IS_3X  = 0u;
+layout(constant_id = 1) const uint SPEC_ADVECT = 0u;
+
+layout(set = 0, binding = 0) uniform mediump sampler2D uImg0;
+layout(set = 0, binding = 1) uniform mediump sampler2D uImg1;
+layout(set = 0, binding = 2) uniform sampler2D uFlowTex;
+layout(set = 0, binding = 4) writeonly uniform image2D uOut;
+layout(set = 0, binding = 14, std430) readonly buffer WarpTileList {
+    uint tiles[];
+} uWarpTiles;
+
+layout(push_constant) uniform PC {
+    int outW;
+    int outH;
+    int swapRB;
+    int flags;
+    float t;
+    int mvW;
+    int mvH;
+} pc;
+
+void main() {
+    uint tilesX = uint((pc.outW + 15) >> 4);
+    uint cIdx = uWarpTiles.tiles[gl_WorkGroupID.x];
+    uint ty = cIdx / tilesX;
+    uint tx = cIdx - ty * tilesX;
+    ivec2 gid = ivec2(int(tx * 16u + gl_LocalInvocationID.x), int(ty * 8u + gl_LocalInvocationID.y));
+    if (gid.x >= pc.outW || gid.y >= pc.outH) return;
+
+    vec2 invSz = 1.0 / vec2(float(pc.outW), float(pc.outH));
+    vec2 uv = (vec2(gid) + 0.5) * invSz;
+    vec4 fl = textureLod(uFlowTex, uv, 0.0);
+    vec2 fl0 = fl.xy;
+    vec2 fl1 = fl.zw;
+    if (SPEC_IS_3X != 0u) {
+        vec2 v = fl1 - fl0;
+        if (SPEC_ADVECT != 0u) {
+            float dtHalf = pc.t - 0.5;
+            if (dot(v, v) * (dtHalf * dtHalf) > 2.5e-7) {
+                vec2 uvA = clamp(uv - dtHalf * v, vec2(0.0), vec2(1.0));
+                vec4 flA = textureLod(uFlowTex, uvA, 0.0);
+                v = flA.zw - flA.xy;
+            }
+        }
+        fl0 = -pc.t * v;
+        fl1 = (1.0 - pc.t) * v;
+    }
+    f16vec3 c0 = f16vec3(textureLod(uImg0, uv + fl0, 0.0).rgb);
+    f16vec3 c1 = f16vec3(textureLod(uImg1, uv + fl1, 0.0).rgb);
+    f16vec3 outRgb = clamp(mix(c0, c1, float16_t(pc.t)), f16vec3(0.0), f16vec3(1.0));
+    if (pc.swapRB != 0) outRgb = outRgb.bgr;
+    imageStore(uOut, gid, vec4(vec3(outRgb), 1.0));
+}

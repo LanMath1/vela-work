@@ -6,12 +6,20 @@
 
 layout(local_size_x = 16, local_size_y = 8) in;
 layout(constant_id = 0) const uint SPEC_HDR_MODE = 3u; // 0: SDR, 1: scRGB, 2: PQ, 3: dynamic pc.isHdrFloat
+#if defined(PACK_WRITE_HALF) && PACK_WRITE_HALF
+layout(constant_id = 1) const uint SPEC_WRITE_HALF = 1u; // default 1 when compiled with -DPACK_WRITE_HALF=1 (overridable to 0)
+#else
+layout(constant_id = 1) const uint SPEC_WRITE_HALF = 0u;
+#endif
 
 layout(set = 0, binding = 0) uniform mediump sampler2D uImg;
 layout(set = 0, binding = 1, std430) writeonly buffer QrgbBuf {
     uint data[];
 } uOut;
 layout(set = 0, binding = 2, rgba8) writeonly uniform image2D uLumaOut;
+#if defined(PACK_WRITE_HALF) && PACK_WRITE_HALF
+layout(set = 0, binding = 3, rgba8) writeonly uniform image2D uHalfOut;
+#endif
 
 layout(push_constant) uniform PC {
     int isHdrFloat; // 0: SDR, 1: linear scRGB FP16, 2: HDR10 PQ ST.2084
@@ -48,6 +56,15 @@ void main() {
         c1 = clamp(c1, f16vec3(0.0), f16vec3(1.0));
         c2 = clamp(c2, f16vec3(0.0), f16vec3(1.0));
         c3 = clamp(c3, f16vec3(0.0), f16vec3(1.0));
+#if defined(PACK_WRITE_HALF) && PACK_WRITE_HALF
+        if (SPEC_WRITE_HALF != 0u) {
+            ivec2 hgid = gid * 2;
+            imageStore(uHalfOut, hgid + ivec2(0, 0), vec4(vec3(c0), 1.0));
+            imageStore(uHalfOut, hgid + ivec2(1, 0), vec4(vec3(c1), 1.0));
+            imageStore(uHalfOut, hgid + ivec2(0, 1), vec4(vec3(c2), 1.0));
+            imageStore(uHalfOut, hgid + ivec2(1, 1), vec4(vec3(c3), 1.0));
+        }
+#endif
     }
     f16vec3 c = (c0 + c1 + c2 + c3) * float16_t(0.25);
 
@@ -64,7 +81,10 @@ void main() {
     float16_t y = clamp(dot(c, lw), float16_t(0.0), float16_t(1.0));
     float16_t co = clamp((cChr.r - cChr.b) * float16_t(0.5) + float16_t(0.5), float16_t(0.0), float16_t(1.0));
     float16_t cg = clamp((cChr.g - float16_t(0.5) * (cChr.r + cChr.b)) * float16_t(0.5) + float16_t(0.5), float16_t(0.0), float16_t(1.0));
-    float16_t thin = clamp(satMax, float16_t(0.0), float16_t(1.0));
+    f16vec3 d01 = abs(c1 - c0), d23 = abs(c3 - c2), d02 = abs(c2 - c0), d13 = abs(c3 - c1);
+    float16_t intraG = max(max(max(d01.r, max(d01.g, d01.b)), max(d23.r, max(d23.g, d23.b))),
+                           max(max(d02.r, max(d02.g, d02.b)), max(d13.r, max(d13.g, d13.b))));
+    float16_t thin = clamp(intraG, float16_t(0.0), float16_t(1.0));
     imageStore(uLumaOut, gid, vec4(float(y), float(co), float(cg), float(thin)));
 
     if (pc.writeQrgb != 0) {
