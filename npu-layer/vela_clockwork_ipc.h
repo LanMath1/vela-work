@@ -74,7 +74,8 @@ struct alignas(64) VelaClockworkShm {
   std::atomic<uint32_t> srEmaGpuUs;
   std::atomic<uint32_t> srUnpackUs;
   std::atomic<uint32_t> srAutoBudget;
-  uint8_t pad3[8];
+  std::atomic<uint32_t> srCreatingVirtSwap; // >0 while npusr is creating an upscaled virtualized swapchain
+  uint8_t pad3[4];
 };
 
 static_assert(sizeof(VelaClockworkShm) == 256, "VelaClockworkShm size must match 4 cachelines");

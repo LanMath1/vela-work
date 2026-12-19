@@ -554,6 +554,14 @@ struct SwapState {
   uint32_t virtCursor = 0;
   std::vector<uint32_t> virtToReal;
   std::vector<bool> virtBusy;
+  std::vector<int> virtPackSlot;
+  std::vector<int> virtUnpackSlot;
+  std::vector<uint64_t> virtPackGen;
+  std::vector<uint64_t> virtUnpackGen;
+  std::atomic<uint64_t> packSubmitGen[2]{};
+  std::atomic<uint64_t> packDoneGen[2]{};
+  std::atomic<uint64_t> unpackSubmitGen[2]{};
+  std::atomic<uint64_t> unpackDoneGen[2]{};
   VkImage outTmpImg[2] = {};
   VkDeviceMemory outTmpMem[2] = {};
   VkImageView outTmpView[2] = {};
@@ -702,6 +710,7 @@ struct SwapState {
   bool wroteBypassStatus = false;
   double lastNpuErrLogMs = -1e9;
   int srKickSlot = 0;
+  uint64_t srKickPackGen = 0;
   VkFence srWaitUnpack = VK_NULL_HANDLE;
   uint64_t srTargetFgSeq = 0;
   double srLastNpuMs = 0.0;
@@ -1050,10 +1059,16 @@ static void waitSrAsync(SwapState* s) {
   s->srCv.wait(lk, [&] { return !s->srPending || s->srStop; });
 }
 
-static void kickSrAsync(SwapState* s, int slot, VkFence waitUnpack, uint64_t targetFgSeq = 0ULL) {
+static inline void advanceAtomicMax(std::atomic<uint64_t>& a, uint64_t val) {
+  uint64_t cur = a.load(std::memory_order_acquire);
+  while (cur < val && !a.compare_exchange_weak(cur, val, std::memory_order_acq_rel, std::memory_order_acquire)) {}
+}
+
+static void kickSrAsync(SwapState* s, int slot, VkFence waitUnpack, uint64_t targetFgSeq = 0ULL, uint64_t packGen = 0ULL) {
   {
     std::lock_guard<std::mutex> lk(s->srMu);
     s->srKickSlot = slot;
+    s->srKickPackGen = packGen;
     s->srWaitUnpack = waitUnpack;
     s->srTargetFgSeq = targetFgSeq;
     s->srDone = false;
@@ -1106,6 +1121,7 @@ static void srWorkerLoop(DevData* d, SwapState* s) {
   pinWorkerOffPrimeCore();
   while (true) {
     int slot = 0;
+    uint64_t kickPackGen = 0;
     VkFence waitUnp = VK_NULL_HANDLE;
     uint64_t targetFgSeq = 0ULL;
     {
@@ -1113,6 +1129,7 @@ static void srWorkerLoop(DevData* d, SwapState* s) {
       s->srCv.wait(lk, [&] { return s->srStop || s->srPending; });
       if (s->srStop) break;
       slot = s->srKickSlot;
+      kickPackGen = s->srKickPackGen;
       waitUnp = s->srWaitUnpack;
       targetFgSeq = s->srTargetFgSeq;
     }
@@ -1121,6 +1138,9 @@ static void srWorkerLoop(DevData* d, SwapState* s) {
     VkFence fences[2] = { s->fencePack[slot], waitUnp };
     uint32_t fCnt = (waitUnp != VK_NULL_HANDLE) ? 2u : 1u;
     VkResult wfRc = d->waitFences(d->dev, fCnt, fences, VK_TRUE, 1000000000ULL);
+    if (wfRc == VK_SUCCESS && slot >= 0 && slot < 2 && kickPackGen > 0ULL) {
+      advanceAtomicMax(s->packDoneGen[slot], kickPackGen);
+    }
     {
       std::lock_guard<std::mutex> lk(s->srMu);
       if (s->srStop) {
@@ -2436,6 +2456,10 @@ static void teardownSwapState(DevData* d, SwapState* s) {
     s->srWorker.join();
   }
   if (d->devWaitIdle) d->devWaitIdle(d->dev);
+  for (int i = 0; i < 2; i++) {
+    advanceAtomicMax(s->packDoneGen[i], s->packSubmitGen[i].load(std::memory_order_acquire));
+    advanceAtomicMax(s->unpackDoneGen[i], s->unpackSubmitGen[i].load(std::memory_order_acquire));
+  }
   destroyExtraWave3Resources(d, s);
   destroyPostAaResources(d, s);
   destroyEnhanceResources(d, s);
@@ -3450,15 +3474,25 @@ static bool initSwapNpu(DevData* d, SwapState* s, const VkSwapchainCreateInfoKHR
   }
   s->preAA = (s->edgeAA >= 1) ? 1 : 0;
 
-  /* Create virtual render images decoupled from FG's 8-image real swapchain (-9.9..17.6 MiB VRAM!).
+  /* Create virtual render images decoupled from FG's real swapchain (-9.9..17.6 MiB VRAM!),
+   * matching origCI->minImageCount exactly for strict engines (id Tech 6, DOOM, Hades, UE4).
    * Only MUTABLE_FORMAT when sRGB; pass VkImageFormatListCreateInfo so Turnip keeps ~2.2x UBWC! */
   uint32_t nReal = (uint32_t)s->realImgs.size();
-  uint32_t capVirt = s->fgEnvPresent ? 4u : 3u;
-  uint32_t wantVirt = std::max<uint32_t>(origCI->minImageCount, capVirt);
+  uint32_t wantVirt = std::max<uint32_t>(1u, origCI->minImageCount);
   uint32_t nVirt = std::min<uint32_t>(nReal, wantVirt);
   if (nVirt == 0) nVirt = nReal;
   s->virtToReal.assign(nVirt, 0u);
   s->virtBusy.assign(nVirt, false);
+  s->virtPackSlot.assign(nVirt, -1);
+  s->virtUnpackSlot.assign(nVirt, -1);
+  s->virtPackGen.assign(nVirt, 0ULL);
+  s->virtUnpackGen.assign(nVirt, 0ULL);
+  for (int i = 0; i < 2; i++) {
+    s->packSubmitGen[i].store(0ULL, std::memory_order_relaxed);
+    s->packDoneGen[i].store(0ULL, std::memory_order_relaxed);
+    s->unpackSubmitGen[i].store(0ULL, std::memory_order_relaxed);
+    s->unpackDoneGen[i].store(0ULL, std::memory_order_relaxed);
+  }
   s->virtCursor = 0u;
   s->dbgLog = (getenv("VELA_NPUSR_DEBUG") && atoi(getenv("VELA_NPUSR_DEBUG")) != 0);
   VkFormat sampFmt = toUnorm(s->fmt);
@@ -3938,8 +3972,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_CreateSwapchain(VkDevice dev, const VkS
                       pCI->imageFormat == VK_FORMAT_A2R10G10B10_UNORM_PACK32);
   bool fmtBlitOk = !is10BitSwap || hasFormatFeature(d, pCI->imageFormat, VK_FORMAT_FEATURE_BLIT_DST_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT);
   if (!standbyOff) {
-    LOGF("vkCreateSwapchainKHR req %ux%u fmt=%d cs=%d usage=0x%x (15x=%d hdrPq=%d scRgb=%d surf=%ux%u max=%ux%u disp=%ux%u gs=%d)",
+    LOGF("vkCreateSwapchainKHR req %ux%u fmt=%d cs=%d usage=0x%x minImg=%u (15x=%d hdrPq=%d scRgb=%d surf=%ux%u max=%ux%u disp=%ux%u gs=%d)",
          inW, inH, (int)pCI->imageFormat, (int)pCI->imageColorSpace, (unsigned)pCI->imageUsage,
+         (unsigned)pCI->minImageCount,
          (int)want15x, (int)isHdr10Pq, (int)isScRgb, surfW, surfH, maxW, maxH, dispW, dispH, (int)isGamescope);
     if (isHdrFloat) {
       logHdrFloatBypass(pCI->imageFormat, pCI->imageColorSpace, inW, inH);
@@ -4169,6 +4204,23 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_CreateSwapchain(VkDevice dev, const VkS
     }
   }
 
+  struct SrCreatingVirtGuard {
+    VelaClockworkShm* cw = nullptr;
+    void release() {
+      if (cw) {
+        cw->srCreatingVirtSwap.fetch_sub(1u, std::memory_order_acq_rel);
+        cwDetach(cw);
+        cw = nullptr;
+      }
+    }
+    ~SrCreatingVirtGuard() { release(); }
+  } virtCreateGuard;
+  if (wantUpscale) {
+    if (VelaClockworkShm* cw = cwAttachOrCreate()) {
+      cw->srCreatingVirtSwap.fetch_add(1u, std::memory_order_acq_rel);
+      virtCreateGuard.cw = cw;
+    }
+  }
   VkResult r = d->createSwapchain(dev, &modCI, pA, pSC);
   if (r != VK_SUCCESS && wantUpscale && (addedStorage || addedMutable)) {
     addedStorage = false;
@@ -4180,6 +4232,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_CreateSwapchain(VkDevice dev, const VkS
     modCI.pNext = pCI->pNext;
     r = d->createSwapchain(dev, &modCI, pA, pSC);
   }
+  virtCreateGuard.release();
   if (r != VK_SUCCESS && wantUpscale) {
     /* Fallback to original createInfo if surface rejected 2x extent */
     LOGF("createSwapchain %ux%u rejected (rc=%d) -> fallback to %ux%u", outW, outH, (int)r, inW, inH);
@@ -4363,21 +4416,66 @@ static VkResult handleAcquireResult(DevData* d, SwapState* s, VkResult r, uint32
   return r;
 }
 
-static void mapAcquiredIndexToVirt(SwapState* s, VkResult r, uint32_t* pIdx) {
+static void mapAcquiredIndexToVirt(DevData* d, SwapState* s, VkResult r, uint32_t* pIdx) {
   if (!s || !s->active || !pIdx) return;
   if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) return;
-  std::lock_guard<std::mutex> alk(s->acqMu);
-  uint32_t nVirt = (uint32_t)s->virtToReal.size();
-  if (nVirt == 0 || nVirt >= s->realImgs.size()) return;
+  int needPackSl = -1, needUnpSl = -1;
+  uint64_t needPackGen = 0ULL, needUnpGen = 0ULL;
+  uint32_t chosen = 0u;
   uint32_t realIdx = *pIdx;
-  uint32_t chosen = s->virtCursor % nVirt;
-  for (uint32_t k = 0; k < nVirt; k++) {
-    uint32_t cand = (s->virtCursor + k) % nVirt;
-    if (!s->virtBusy[cand]) { chosen = cand; break; }
+  uint32_t nVirt = 0u;
+  {
+    std::lock_guard<std::mutex> alk(s->acqMu);
+    nVirt = (uint32_t)s->virtToReal.size();
+    if (nVirt == 0 || nVirt >= s->realImgs.size()) return;
+    chosen = s->virtCursor % nVirt;
+    bool foundIdle = false;
+    for (uint32_t k = 0; k < nVirt; k++) {
+      uint32_t cand = (s->virtCursor + k) % nVirt;
+      if (s->virtBusy[cand]) continue;
+      int ps = (cand < s->virtPackSlot.size()) ? s->virtPackSlot[cand] : -1;
+      uint64_t pg = (cand < s->virtPackGen.size()) ? s->virtPackGen[cand] : 0ULL;
+      int us = (cand < s->virtUnpackSlot.size()) ? s->virtUnpackSlot[cand] : -1;
+      uint64_t ug = (cand < s->virtUnpackGen.size()) ? s->virtUnpackGen[cand] : 0ULL;
+      bool pOk = (ps < 0 || ps >= 2 || s->packDoneGen[ps].load(std::memory_order_acquire) >= pg);
+      bool uOk = (us < 0 || us >= 2 || s->unpackDoneGen[us].load(std::memory_order_acquire) >= ug);
+      if (pOk && uOk) { chosen = cand; foundIdle = true; break; }
+    }
+    if (!foundIdle) {
+      for (uint32_t k = 0; k < nVirt; k++) {
+        uint32_t cand = (s->virtCursor + k) % nVirt;
+        if (!s->virtBusy[cand]) { chosen = cand; break; }
+      }
+    }
+    needPackSl = (chosen < s->virtPackSlot.size()) ? s->virtPackSlot[chosen] : -1;
+    needPackGen = (chosen < s->virtPackGen.size()) ? s->virtPackGen[chosen] : 0ULL;
+    needUnpSl = (chosen < s->virtUnpackSlot.size()) ? s->virtUnpackSlot[chosen] : -1;
+    needUnpGen = (chosen < s->virtUnpackGen.size()) ? s->virtUnpackGen[chosen] : 0ULL;
+    s->virtBusy[chosen] = true;
+    s->virtToReal[chosen] = realIdx;
+    s->virtCursor = (chosen + 1u) % nVirt;
   }
-  s->virtBusy[chosen] = true;
-  s->virtToReal[chosen] = realIdx;
-  s->virtCursor = (chosen + 1u) % nVirt;
+  bool waitPack = (needPackSl >= 0 && needPackSl < 2 &&
+                   s->packDoneGen[needPackSl].load(std::memory_order_acquire) < needPackGen);
+  bool waitUnp = (needUnpSl >= 0 && needUnpSl < 2 &&
+                  s->unpackDoneGen[needUnpSl].load(std::memory_order_acquire) < needUnpGen);
+  if ((waitPack || waitUnp) && d && d->waitFences) {
+    std::lock_guard<std::mutex> opLk(s->opMu);
+    if (s->active) {
+      if (waitPack && s->fencePack[needPackSl] != VK_NULL_HANDLE &&
+          s->packDoneGen[needPackSl].load(std::memory_order_acquire) < needPackGen) {
+        if (d->waitFences(d->dev, 1, &s->fencePack[needPackSl], VK_TRUE, 1000000000ULL) == VK_SUCCESS) {
+          advanceAtomicMax(s->packDoneGen[needPackSl], needPackGen);
+        }
+      }
+      if (waitUnp && s->fenceUnpack[needUnpSl] != VK_NULL_HANDLE &&
+          s->unpackDoneGen[needUnpSl].load(std::memory_order_acquire) < needUnpGen) {
+        if (d->waitFences(d->dev, 1, &s->fenceUnpack[needUnpSl], VK_TRUE, 1000000000ULL) == VK_SUCCESS) {
+          advanceAtomicMax(s->unpackDoneGen[needUnpSl], needUnpGen);
+        }
+      }
+    }
+  }
   if (s->dbgLog && !s->loggedFrame0) {
     LOGF("Frame0 acquire map: realIdx=%u -> virtIdx=%u (nVirt=%u nReal=%zu rc=%d)",
          realIdx, chosen, nVirt, s->realImgs.size(), (int)r);
@@ -4452,7 +4550,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_AcquireNextImage(VkDevice dev, VkSwapch
   }
   VkResult r = d->acquireNextImage(dev, sc, timeout, sem, fence, pIdx);
   if (s) {
-    mapAcquiredIndexToVirt(s.get(), r, pIdx);
+    mapAcquiredIndexToVirt(d, s.get(), r, pIdx);
     return handleAcquireResult(d, s.get(), r, pIdx, "acquireNextImage");
   }
   return r;
@@ -4470,7 +4568,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_AcquireNextImage2(VkDevice dev, const V
   }
   VkResult r = d->acquireNextImage2(dev, pInfo, pIdx);
   if (s) {
-    mapAcquiredIndexToVirt(s.get(), r, pIdx);
+    mapAcquiredIndexToVirt(d, s.get(), r, pIdx);
     return handleAcquireResult(d, s.get(), r, pIdx, "acquireNextImage2");
   }
   return r;
@@ -4617,18 +4715,51 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
 
   uint32_t vIdx = pPI->pImageIndices[0];
   uint32_t idx = vIdx;
-  if (s->virtImgs.size() < s->realImgs.size()) {
+  bool isVirtMapped = (s->virtImgs.size() < s->realImgs.size());
+  if (isVirtMapped) {
     std::lock_guard<std::mutex> alk(s->acqMu);
     if (vIdx < s->virtToReal.size()) {
       idx = s->virtToReal[vIdx];
-      s->virtBusy[vIdx] = false;
     }
   }
   if (vIdx >= s->virtImgs.size() || idx >= s->realImgs.size()) {
+    if (isVirtMapped && vIdx < s->virtBusy.size()) {
+      std::lock_guard<std::mutex> alk(s->acqMu);
+      s->virtBusy[vIdx] = false;
+    }
     LOGF("queuePresent OOB index vIdx=%u (nVirt=%zu) idx=%u (nReal=%zu) -> passthrough",
          vIdx, s->virtImgs.size(), idx, s->realImgs.size());
     return d->queuePresent(q, pPI);
   }
+  struct VirtBusyReleaseGuard {
+    SwapState* s = nullptr;
+    uint32_t vIdx = 0;
+    bool active = false;
+    void release() {
+      if (active && s) {
+        active = false;
+        std::lock_guard<std::mutex> alk(s->acqMu);
+        if (vIdx < s->virtBusy.size()) s->virtBusy[vIdx] = false;
+      }
+    }
+    ~VirtBusyReleaseGuard() { release(); }
+  } virtRelease{s, vIdx, isVirtMapped};
+  auto recordVirtReaderPack = [&](int sl, uint64_t g) {
+    if (!isVirtMapped) return;
+    std::lock_guard<std::mutex> alk(s->acqMu);
+    if (vIdx < s->virtPackSlot.size()) {
+      s->virtPackSlot[vIdx] = sl;
+      s->virtPackGen[vIdx] = g;
+    }
+  };
+  auto recordVirtReaderUnpack = [&](int pSlot, uint64_t g) {
+    if (!isVirtMapped) return;
+    std::lock_guard<std::mutex> alk(s->acqMu);
+    if (vIdx < s->virtUnpackSlot.size()) {
+      s->virtUnpackSlot[vIdx] = pSlot;
+      s->virtUnpackGen[vIdx] = g;
+    }
+  };
   if (!s->loggedFrame0) {
     s->loggedFrame0 = true;
     if (s->dbgLog) {
@@ -4986,13 +5117,17 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
   /* Ensure semDone[idx] and cbUnpack[p] are completely idle before reuse (eliminates WSI semaphore race) */
   auto waitUnpackSlotReady = [&](int pSlot) {
     if (s->unpackInFlight[pSlot]) {
-      d->waitFences(d->dev, 1, &s->fenceUnpack[pSlot], VK_TRUE, 1000000000ULL);
+      if (d->waitFences(d->dev, 1, &s->fenceUnpack[pSlot], VK_TRUE, 1000000000ULL) == VK_SUCCESS) {
+        advanceAtomicMax(s->unpackDoneGen[pSlot], s->unpackSubmitGen[pSlot].load(std::memory_order_acquire));
+      }
       s->unpackInFlight[pSlot] = false;
     }
     if (idx < s->imgLastParity.size()) {
       int lp = s->imgLastParity[idx];
       if (lp >= 0 && lp != pSlot && s->unpackInFlight[lp]) {
-        d->waitFences(d->dev, 1, &s->fenceUnpack[lp], VK_TRUE, 1000000000ULL);
+        if (d->waitFences(d->dev, 1, &s->fenceUnpack[lp], VK_TRUE, 1000000000ULL) == VK_SUCCESS) {
+          advanceAtomicMax(s->unpackDoneGen[lp], s->unpackSubmitGen[lp].load(std::memory_order_acquire));
+        }
         s->unpackInFlight[lp] = false;
       }
     }
@@ -5060,6 +5195,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, wCnt, wSems,
                     wStagesPtr, 1, &s->cbUnpack[pSlot], 1, &sigSem};
     d->queueSubmit(q, 1, &si, s->fenceUnpack[pSlot]);
+    uint64_t ug = s->unpackSubmitGen[pSlot].fetch_add(1ULL, std::memory_order_acq_rel) + 1ULL;
+    recordVirtReaderUnpack(pSlot, ug);
     s->unpackInFlight[pSlot] = true;
     if (idx < s->imgLastParity.size()) s->imgLastParity[idx] = pSlot;
   };
@@ -5544,6 +5681,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
     VkSubmitInfo siE{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, pPI->waitSemaphoreCount, pPI->pWaitSemaphores,
                      wStagesPtr, 1, &cb, 1, &sigSem};
     d->queueSubmit(q, 1, &siE, s->fenceUnpack[p]);
+    uint64_t ug = s->unpackSubmitGen[p].fetch_add(1ULL, std::memory_order_acq_rel) + 1ULL;
+    recordVirtReaderUnpack(p, ug);
     s->unpackInFlight[p] = true;
     if (idx < s->imgLastParity.size()) s->imgLastParity[idx] = p;
 
@@ -5574,9 +5713,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
 
   /* Helper to record GPU pack (vImg -> npuBuf[in[slot]], with fused R16F L0 luma output when T-NPUSR v2 active!) */
   int hdrPqPackBit = s->isHdr10Pq ? 2 : 0;
+  uint64_t lastPackGen[2] = {0ULL, 0ULL};
   auto submitPack = [&](int sl, VkSemaphore sigPackSem) {
     if (s->packInFlight[sl]) {
-      d->waitFences(d->dev, 1, &s->fencePack[sl], VK_TRUE, 1000000000ULL);
+      if (d->waitFences(d->dev, 1, &s->fencePack[sl], VK_TRUE, 1000000000ULL) == VK_SUCCESS) {
+        advanceAtomicMax(s->packDoneGen[sl], s->packSubmitGen[sl].load(std::memory_order_acquire));
+      }
       s->packInFlight[sl] = false;
       if (s->pqLutStageSlot == sl && s->pqLutStageBuf != VK_NULL_HANDLE) {
         d->destroyBuffer(d->dev, s->pqLutStageBuf, nullptr); s->pqLutStageBuf = VK_NULL_HANDLE;
@@ -5759,6 +5901,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
                      (sigPackSem != VK_NULL_HANDLE) ? 1u : 0u,
                      (sigPackSem != VK_NULL_HANDLE) ? &sigPackSem : nullptr};
     d->queueSubmit(q, 1, &si1, s->fencePack[sl]);
+    uint64_t pg = s->packSubmitGen[sl].fetch_add(1ULL, std::memory_order_acq_rel) + 1ULL;
+    lastPackGen[sl] = pg;
+    recordVirtReaderPack(sl, pg);
     s->packInFlight[sl] = true;
   };
 
@@ -6120,6 +6265,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
                      (waitPackSem != VK_NULL_HANDLE) ? &wPackStage : nullptr,
                      1, &s->cbUnpack[p], 1, &sigSem};
     d->queueSubmit(q, 1, &si2, s->fenceUnpack[p]);
+    if (doScRgbPipe || wantCompare) {
+      uint64_t ug = s->unpackSubmitGen[p].fetch_add(1ULL, std::memory_order_acq_rel) + 1ULL;
+      recordVirtReaderUnpack(p, ug);
+    }
     s->unpackInFlight[p] = true;
     if (idx < s->imgLastParity.size()) s->imgLastParity[idx] = p;
   };
@@ -6162,6 +6311,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
       submitPack(0, VK_NULL_HANDLE);
       submitFlow(0);
       VkResult wfRc = d->waitFences(d->dev, 1, &s->fencePack[0], VK_TRUE, 1000000000ULL);
+      if (wfRc == VK_SUCCESS) advanceAtomicMax(s->packDoneGen[0], s->packSubmitGen[0].load(std::memory_order_acquire));
       s->packInFlight[0] = false;
       double tn0 = now_ms();
       int rc = -1;
@@ -6254,12 +6404,15 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
     submitPack(0, VK_NULL_HANDLE);
     submitFlow(0);
     VkResult wfRc = d->waitFences(d->dev, 1, &s->fencePack[0], VK_TRUE, 1000000000ULL);
+    if (wfRc == VK_SUCCESS) advanceAtomicMax(s->packDoneGen[0], s->packSubmitGen[0].load(std::memory_order_acquire));
     s->packInFlight[0] = false;
     double t1 = now_ms();
     waitMs = t1 - t0;
     int prevP = p ^ 1;
     if (s->unpackInFlight[prevP]) {
-      d->waitFences(d->dev, 1, &s->fenceUnpack[prevP], VK_TRUE, 1000000000ULL);
+      if (d->waitFences(d->dev, 1, &s->fenceUnpack[prevP], VK_TRUE, 1000000000ULL) == VK_SUCCESS) {
+        advanceAtomicMax(s->unpackDoneGen[prevP], s->unpackSubmitGen[prevP].load(std::memory_order_acquire));
+      }
       s->unpackInFlight[prevP] = false;
     }
     fsr4npu_stats nst{};
@@ -6307,7 +6460,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
    * cbPack -> RIFE NPU -> cbWarp critical path isn't stalled by ~0.45 ms of cbFlow! */
   if (!fgLive) {
     if (deferKickSl >= 0) {
-      kickSrAsync(s, deferKickSl, deferKickFence, 0ULL);
+      kickSrAsync(s, deferKickSl, deferKickFence, 0ULL, lastPackGen[deferKickSl]);
       deferKickSl = -1;
     }
     if (deferFlowSl >= 0) {
@@ -6315,6 +6468,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
       deferFlowSl = -1;
     }
   }
+  virtRelease.release();
   VkPresentInfoKHR pi = *pPI;
   uint32_t realPresentIdx = idx;
   pi.pImageIndices = &realPresentIdx;
@@ -6325,7 +6479,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
                           s->cw->fgActiveNow.load(std::memory_order_acquire) != 0 &&
                           s->cw->fgBypassNow.load(std::memory_order_acquire) == 0)
                          ? s->cw->fgPresentSeq.load(std::memory_order_acquire) : 0ULL;
-  if (deferKickSl >= 0) kickSrAsync(s, deferKickSl, deferKickFence, targetFgSeq);
+  if (deferKickSl >= 0) kickSrAsync(s, deferKickSl, deferKickFence, targetFgSeq, lastPackGen[deferKickSl]);
   if (deferFlowSl >= 0) submitFlow(deferFlowSl);
   return pr;
 }

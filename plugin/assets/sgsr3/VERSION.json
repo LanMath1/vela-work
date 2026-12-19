@@ -94,14 +94,14 @@
   ],
   "fsr4vk_npu": true,
   "npu_layer": "assets/npu/libVkLayer_VELA_npu.so md5 7ec286ded9df88b52632fc8dea71fee9 (VK_LAYER_VELA_npu v0.24.0: unified launcher skip, fsr4dev handshake decoupled from spoof_on, safe BDA/NV_low_latency strip, adaptive thermal + 3-tier HMX sleep, VelaVkPipeCache)",
-  "npu_fg_layer": "assets/npu/libVkLayer_VELA_npufg.so md5 57f566c3750c19748e4d162fa96a5c2d (VK_LAYER_VELA_npufg v0.32.0: Wave 4.5 pacing + CRT 100Hz/50FPS guard, HUD mask debug fix, FIFO VSync backpressure detection, loader callback init)",
-  "npu_sr_layer": "assets/npu/libVkLayer_VELA_npusr.so md5 d1fffd4e969cc36f9939343b0fb492bf (VK_LAYER_VELA_npusr v0.32.0: mutable format & format-list forwarding, vkReleaseSwapchainImages hook, loader callback init, dummyLuma layout fix, 1440x900->2880x1800 & 1920x1080->2560x1440 d2s2 support)",
+  "npu_fg_layer": "assets/npu/libVkLayer_VELA_npufg.so md5 12130f26117cc7eb86266ce61c243dae (VK_LAYER_VELA_npufg v0.32.1: strict swapchain image-count virtualization for Wolfenstein II/DOOM/strict Vulkan games, DXVK/VKD3D zero-overhead bypass, NPUSR double-virtualization guard)",
+  "npu_sr_layer": "assets/npu/libVkLayer_VELA_npusr.so md5 fa6f7f0ea010b340b7b52a521e7cb972 (VK_LAYER_VELA_npusr v0.32.1: exact minImageCount virtual swapchain with reader-idle WAR-safe slot tracking and srCreatingVirtSwap IPC handshake)",
   "fsr3_live": true,
   "dittosr_live": true,
   "vk_live": true,
   "anf_live": true,
   "npu_system": "Vela NPU package 44 (dev fsr4npud + 2.47.0.260601)",
-  "version": "0.32.0",
-  "panel": "Vela 0.32.0: fixed :1/:0 Gamescope limit reading, CRT low-Hz and FIFO VSync hints, per-game offline anti-cheat override, Retroid Pocket Duo Q-7790 experimental support, high-res CuNNy SR models, and MetalFX integration",
+  "version": "0.32.1",
+  "panel": "Vela 0.32.1: strict swapchain image-count compatibility for Wolfenstein II, DOOM, and other strict Vulkan games across Universal Upscaling and Frame Generation",
   "staticfsr": "dxgi.dll md5 24aea9601ff64a9c99dcc80f9c8b5261 (the Resident Evil 4 FSR 2 interceptor, built from interceptor/ of the Vela repository: Level-A hardening + g_cal bounds fix)"
 }

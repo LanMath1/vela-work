@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.32.1 (2026-12-20)
+
+- **Fixed startup crashes in Wolfenstein II and other strict Vulkan games:**
+  - Fixed an immediate startup crash in **Wolfenstein II: The New Colossus** (and similar strict Vulkan games such as **DOOM**, **Wolfenstein: Youngblood**, **Metro Exodus**, and **Hades**) when using **Universal Upscaling**, **Frame Generation**, or both together.
+  - Games that require an exact number of display frames now launch cleanly with sharp upscaled visuals, accurate colors, and smooth frame generation, without adding any extra overhead to regular DirectX games.
+- *Uses NPU Package 44 (no NPU reinstall needed if you already have Package 44; Package 43 continues to work without the new 1440p/1800p modes). Available via the in-panel NPU updater or `install-vela-npu.sh`.*
+
 ## 0.32.0 (2026-12-19)
 
 - **Fixed Universal Upscaling freezes and crashes:**
